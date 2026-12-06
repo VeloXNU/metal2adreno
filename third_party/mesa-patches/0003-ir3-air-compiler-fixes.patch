@@ -1,0 +1,131 @@
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -953,6 +953,8 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+                  uint32_t align_offset, bool offset_is_const,
+                  enum gl_access_qualifier access, const void *cb_data)
+ {
++   const struct ir3_compiler *compiler = cb_data;
++
+    align = nir_combined_align(align, align_offset);
+    assert(util_is_power_of_two_nonzero(align));
+ 
+@@ -969,6 +971,29 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+ 
+    if (intrin == nir_intrinsic_load_ubo)
+       bit_size = 32;
++
++   /* ldib/stib scale the offset by the texel size of the IBO descriptor, while
++    * lower_offset_for_ssbo() scales it by the size of the access. A driver with
++    * no narrower descriptor to point them at must therefore stay on dwords:
++    * otherwise a 16-bit access reads and writes at twice the byte offset it was
++    * given and an 8-bit one at four times -- and an 8-bit store is emitted as a
++    * typed R8 store, which a 32-bit descriptor does not describe at all.
++    *
++    * nir_lower_mem_access_bit_sizes turns what is left into a dword load plus a
++    * shift, or a store into the pair of 32-bit atomics it keeps for this, so the
++    * narrow access still happens -- it happens through a descriptor that exists.
++    */
++   if ((intrin == nir_intrinsic_load_ssbo || intrin == nir_intrinsic_store_ssbo) &&
++       ((bit_size == 16 && (!compiler || !compiler->options.storage_16bit)) ||
++        (bit_size == 8 && (!compiler || !compiler->options.storage_8bit)))) {
++      bit_size = 32;
++      /* Below a dword of alignment the pass reads with a mask and a shift and
++       * writes with a pair of atomics, and both of those work a dword at a
++       * time -- so ask for one, however many narrow components there were.
++       */
++      if (align < 4)
++         bytes = MIN2(bytes, 4);
++   }
+ 
+    return (nir_mem_access_size_align){
+       .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)),
+@@ -1092,6 +1117,12 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+                nir_var_mem_global | nir_var_mem_shared |
+                nir_var_function_temp | nir_var_mem_ssbo,
+       .callback = ir3_mem_access_size_align,
++      /* so the callback can ask which descriptors this driver writes */
++      .cb_data = (void *)so->compiler,
++      /* a narrow store the callback widened becomes an iand/ior pair of 32-bit
++       * atomics; threads that share a dword then do not lose each other's bytes
++       */
++      .may_lower_unaligned_stores_to_atomics = true,
+    };
+ 
+    progress |= OPT(s, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1104,7 +1104,16 @@ ir3_max_const(const struct ir3_shader_variant *v)
+    } else if (safe_constlen) {
+       return compiler->max_const_safe - safe_shared_consts_size;
+    } else if (v->type == MESA_SHADER_FRAGMENT) {
+-      return compiler->max_const_frag - shared_consts_size;
++      /* Where a fragment shader may fill the whole pipeline's const space
++       * (max_const_frag == max_const_pipeline), a large one does, with pushed
++       * UBO ranges and its preamble: any const of another stage then makes
++       * ir3_trim_constlen swap it for its safe_constlen variant, which reads
++       * its uniforms from memory. Leave the other stages the share a safe
++       * variant would leave them.
++       */
++      uint32_t others = compiler->max_const_frag == compiler->max_const_pipeline ?
++         compiler->max_const_safe - safe_shared_consts_size : 0;
++      return compiler->max_const_frag - shared_consts_size - others;
+    } else {
+       return compiler->max_const_geom - shared_consts_size_geom;
+    }
+--- a/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
++++ b/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
+@@ -126,6 +126,27 @@ ir3_nir_try_propagate_bit_shift(nir_builder *b, nir_def *offset, int32_t shift)
+    return new_offset;
+ }
+ 
++/* Whether `(c + x) >> shift` and `(x >> shift) + (c >> shift)` are the same
++ * number for every x, which is what moving the shift inside the add assumes.
++ *
++ * They are not, twice over. A constant whose low `shift` bits are set loses
++ * them to `c >> shift`, so the offset comes out short. Worse, a negative
++ * constant -- a struct field reached through `buf[i - 1]`, which is ordinary
++ * code -- is a subtraction, and `(x - 4) >> 2` borrows from the bits above
++ * while `(x >> 2) + (0xfffffffc >> 2)` adds 0x3fffffff and does not: the two
++ * differ by 2^30 and the SSBO read lands outside the buffer, where a6xx
++ * returns zero without saying so.
++ *
++ * So split only a constant that is a whole number of elements and cannot be a
++ * subtraction. Everything else keeps the shift outside the add, which is what
++ * the code did before the folding was added and is always right.
++ */
++static bool
++shift_splits_over_iadd(uint32_t c, int shift)
++{
++   return (c & BITFIELD_MASK(shift)) == 0 && c < (1u << 31);
++}
++
+ static nir_def *
+ create_shift(nir_builder *b, nir_def *offset, int shift)
+ {
+@@ -138,7 +159,9 @@ create_shift(nir_builder *b, nir_def *offset, int shift)
+       nir_alu_instr *offset_instr = nir_instr_as_alu(offset->parent_instr);
+ 
+       if (offset_instr->op == nir_op_iadd &&
+-          nir_src_is_const(offset_instr->src[0].src)) {
++          nir_src_is_const(offset_instr->src[0].src) &&
++          shift_splits_over_iadd(
++             nir_src_as_const_value(offset_instr->src[0].src)->u32, shift)) {
+          nir_def *new_shift = ir3_nir_try_propagate_bit_shift(
+             b, offset_instr->src[1].src.ssa, -shift);
+ 
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -408,6 +408,13 @@ emit_alu_cov(struct ir3_context *ctx, nir_alu_instr *alu)
+          set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+       else if (rounding_mode == nir_rounding_mode_rtz)
+          set_cat1_round(cov.rpts, nrpt, ROUND_ZERO);
++      else
++         /* Nothing declared a mode, and the field defaults to ROUND_ZERO,
++          * which is truncation. IEEE-754, GLSL and OpenCL all require
++          * round-to-nearest-even here, so ask for it rather than letting the
++          * hardware's own default stand.
++          */
++         set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+    }
+ 
+    return cov;

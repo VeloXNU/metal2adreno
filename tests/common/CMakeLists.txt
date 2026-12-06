@@ -1,0 +1,19 @@
+add_library(m2a_test_common STATIC
+    m2a_test_harness.c
+    m2a_pixel_diff.c
+    m2a_scenario_runner.c
+    m2a_render_scenarios.c
+)
+target_include_directories(m2a_test_common
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/include"
+        "${CMAKE_SOURCE_DIR}/src"
+)
+target_link_libraries(m2a_test_common
+    PUBLIC
+        m2a_core
+        m2a_hw_a7xx
+        m
+)
+m2a_apply_c11_flags(m2a_test_common)

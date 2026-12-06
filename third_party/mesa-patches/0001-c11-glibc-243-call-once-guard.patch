@@ -1,0 +1,35 @@
+--- a/src/c11/threads.h
++++ b/src/c11/threads.h
+@@ -118,8 +118,12 @@ typedef pthread_cond_t  cnd_t;
+ typedef pthread_t       thrd_t;
+ typedef pthread_key_t   tss_t;
+ typedef pthread_mutex_t mtx_t;
++#  if defined(__GLIBC__) && __GLIBC_USE(ISOC23) && !defined(__cplusplus)
++#    define C11_LIBC_HAS_CALL_ONCE 1
++#  else
+ typedef pthread_once_t  once_flag;
+-#  define ONCE_FLAG_INIT PTHREAD_ONCE_INIT
++#    define ONCE_FLAG_INIT PTHREAD_ONCE_INIT
++#  endif
+ #  ifdef PTHREAD_DESTRUCTOR_ITERATIONS
+ #    define TSS_DTOR_ITERATIONS PTHREAD_DESTRUCTOR_ITERATIONS
+ #  else
+--- a/src/c11/impl/threads_posix.c
++++ b/src/c11/impl/threads_posix.c
+@@ -44,6 +44,8 @@ impl_thrd_routine(void *p)
+ }
+ 
+ 
++#ifndef C11_LIBC_HAS_CALL_ONCE
++
+ /*--------------- 7.25.2 Initialization functions ---------------*/
+ // 7.25.2.1
+ void
+@@ -51,6 +53,7 @@ call_once(once_flag *flag, void (*func)(void))
+ {
+     pthread_once(flag, func);
+ }
++#endif
+ 
+ 
+ /*------------- 7.25.3 Condition variable functions -------------*/

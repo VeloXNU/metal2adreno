@@ -1,0 +1,88 @@
+--- /dev/null
++++ b/src/util/u_qsort.c
+@@ -0,0 +1,52 @@
++/*
++ * Copyright © 2020 Intel Corporation
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++#include "u_qsort.h"
++
++static _Thread_local int (*tl_qsort_r_compar)(const void *, const void *, void *);
++static _Thread_local void *tl_qsort_r_arg;
++
++static int
++qsort_r_compar(const void *a, const void *b)
++{
++   return tl_qsort_r_compar(a, b, tl_qsort_r_arg);
++}
++
++void
++util_tls_qsort_r(void *base, size_t nmemb, size_t size,
++                 int (*compar)(const void *, const void *, void *),
++                 void *arg)
++{
++   tl_qsort_r_compar = compar;
++   tl_qsort_r_arg = arg;
++   qsort(base, nmemb, size, qsort_r_compar);
++}
++
++int
++util_qsort_adapter(void *ctx, const void *elem1, const void *elem2)
++{
++   struct util_qsort_adapter_data *data =
++      (struct util_qsort_adapter_data *)ctx;
++   return data->compar(elem1, elem2, data->args);
++}
++
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -86,7 +86,7 @@ files_mesa_util = files(
+   'perf/u_trace_priv.h',
+   'u_process.c',
+   'u_process.h',
+-  'u_qsort.cpp',
++  'u_qsort.c',
+   'u_qsort.h',
+   'rwlock.c',
+   'rwlock.h',
+@@ -118,10 +118,6 @@ files_mesa_util = files(
+   'string_buffer.h',
+   'strndup.h',
+   'strtod.c',
+   'strtod.h',
+-  'texcompress_astc_luts.cpp',
+-  'texcompress_astc_luts.h',
+-  'texcompress_astc_luts_wrap.cpp',
+-  'texcompress_astc_luts_wrap.h',
+   'timespec.h',
+   'u_atomic.c',
+   'u_atomic.h',
+--- a/src/freedreno/fdl/meson.build
++++ b/src/freedreno/fdl/meson.build
+@@ -7,7 +7,6 @@ libfreedreno_layout = static_library(
+     'fd5_layout.c',
+     'fd6_format_table.c',
+     'fd6_layout.c',
+-    'fd6_tiled_memcpy.cc',
+     'fd6_view.c',
+     'freedreno_layout.c',
+     'freedreno_lrz_layout.c',

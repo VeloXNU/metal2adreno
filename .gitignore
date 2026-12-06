@@ -1,0 +1,36 @@
+# Build outputs & CMake / Ninja / Xcode / Android NDK artifacts
+build/
+build-*/
+cmake-build-*/
+out/
+.cache/
+*.o
+*.obj
+*.a
+*.la
+*.lo
+*.dylib
+*.so
+*.dSYM/
+compile_commands.json
+.ninja_deps
+.ninja_log
+
+# Corpus, generated golden buffers, temporary test outputs & runtime artifacts
+corpus/
+tests/tier2_render/macos_golden/goldens/
+tests/tier2_render/android_kgsl/out/
+*.rd
+*.cff
+*.metallib
+!tests/common/shaders/**/*.metallib
+*.air
+!tests/tier1_offline/fixtures/**/*.air
+*.spv
+
+# OS & editor junk
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

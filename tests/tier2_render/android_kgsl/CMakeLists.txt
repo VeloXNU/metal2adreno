@@ -1,0 +1,39 @@
+add_executable(m2a_kgsl_runner
+    m2a_kgsl_runner.c
+    m2a_kgsl_pack.c
+)
+target_include_directories(m2a_kgsl_runner
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/include"
+        "${CMAKE_SOURCE_DIR}/src"
+        "${CMAKE_SOURCE_DIR}/tests/common"
+        "${CMAKE_SOURCE_DIR}/tests/tier2_render/diff_pack"
+)
+target_link_libraries(m2a_kgsl_runner
+    PRIVATE
+        m2a_core
+        m2a_hw_a7xx
+        m2a_transport_kgsl
+        m2a_test_common
+)
+m2a_apply_c11_flags(m2a_kgsl_runner)
+
+add_executable(m2a_cb_replay_kgsl
+    "${CMAKE_SOURCE_DIR}/tools/m2a_cb_replay.c"
+)
+target_include_directories(m2a_cb_replay_kgsl
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/include"
+        "${CMAKE_SOURCE_DIR}/src"
+)
+target_compile_definitions(m2a_cb_replay_kgsl PRIVATE M2A_REPLAY_KGSL=1)
+target_link_libraries(m2a_cb_replay_kgsl
+    PRIVATE
+        m2a_core
+        m2a_hw_common
+        m2a_hw_a7xx
+        m2a_transport_kgsl
+        Threads::Threads
+        m
+)
+m2a_apply_c11_flags(m2a_cb_replay_kgsl)
