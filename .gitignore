@@ -34,3 +34,7 @@ tests/tier2_render/android_kgsl/out/
 *~
 .vscode/
 .idea/
+
+# Python bytecode
+__pycache__/
+*.pyc
