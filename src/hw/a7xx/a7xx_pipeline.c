@@ -101,8 +101,8 @@ m2a_status_t a7xx_rasterizer_cso_bake(struct a7xx_rasterizer_cso *out,
     m2a_cs_write_reg32(&cs, M2A_REG_A7XX_PC_RASTER_CNTL, raster_cntl);
     m2a_cs_write_reg32(&cs, M2A_REG_A7XX_PC_RASTER_CNTL_V2, raster_cntl);
 
-    /* RB_RENDER_CNTL: raster_mode=TYPE_TILED (1<<8), raster_direction=LR_TB (0<<9). */
-    m2a_cs_write_reg32(&cs, M2A_REG_A7XX_RB_RENDER_CNTL, (1u << 8));
+    /* RB_RENDER_CNTL: raster_mode=TYPE_TILED (0<<8), raster_direction=LR_TB (0<<9). */
+    m2a_cs_write_reg32(&cs, M2A_REG_A7XX_RB_RENDER_CNTL, 0u);
     m2a_cs_write_reg32(&cs, M2A_REG_A7XX_GRAS_SU_RENDER_CNTL, 0u);
     m2a_cs_write_reg32(&cs, M2A_REG_A7XX_PC_DGEN_SU_CONSERVATIVE_RAS_CNTL, 0u);
     m2a_cs_write_reg32(&cs, M2A_REG_A7XX_GRAS_SU_CONSERVATIVE_RAS_CNTL, 0u);
@@ -169,12 +169,16 @@ m2a_status_t a7xx_blend_cso_bake(struct a7xx_blend_cso *out,
         m2a_cs_emit(&cs, f32_to_u32(desc->blend_constants[i]));
     }
 
+    uint8_t active_write_mask = 0u;
     for (uint32_t i = 0u; i < num_rts; i++) {
         if (i < desc->mrt_count) {
             const struct a7xx_blend_attachment_desc *att = &desc->attachments[i];
             uint32_t wmask = att->write_mask_none
                                  ? 0u
                                  : (att->write_mask ? (att->write_mask & 0xfu) : 0xfu);
+            if (wmask != 0u) {
+                active_write_mask |= (uint8_t)(1u << i);
+            }
             uint32_t mrt_ctrl = (att->blend_enable ? 3u : 0u) |
                                 (12u << 3) | /* ROP_COPY = 12 */
                                 (wmask << 7);
@@ -194,6 +198,7 @@ m2a_status_t a7xx_blend_cso_bake(struct a7xx_blend_cso *out,
         }
     }
 
+    out->active_write_mask = active_write_mask;
     out->pm4_dwords = m2a_cs_dwords(&cs);
     return out->pm4_dwords > 0u ? M2A_OK : M2A_ERR_NO_MEM;
 }
@@ -373,6 +378,23 @@ m2a_status_t a7xx_viewport_scissor_cso_bake(struct a7xx_viewport_scissor_cso *ou
             min_y = 1u;
             max_x = 0u;
             max_y = 0u;
+        } else {
+            uint64_t end_x64 = (uint64_t)sc->x + (uint64_t)sc->width;
+            uint64_t end_y64 = (uint64_t)sc->y + (uint64_t)sc->height;
+            uint32_t ex = (end_x64 > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)end_x64;
+            uint32_t ey = (end_y64 > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)end_y64;
+            if (!out->scissor_valid) {
+                out->scissor_min_x = sc->x;
+                out->scissor_min_y = sc->y;
+                out->scissor_max_x = ex;
+                out->scissor_max_y = ey;
+                out->scissor_valid = true;
+            } else {
+                if (sc->x < out->scissor_min_x) out->scissor_min_x = sc->x;
+                if (sc->y < out->scissor_min_y) out->scissor_min_y = sc->y;
+                if (ex > out->scissor_max_x) out->scissor_max_x = ex;
+                if (ey > out->scissor_max_y) out->scissor_max_y = ey;
+            }
         }
         m2a_cs_emit(&cs, (min_x & 0x7fffu) | ((min_y & 0x7fffu) << 16));
         m2a_cs_emit(&cs, (max_x & 0x7fffu) | ((max_y & 0x7fffu) << 16));
@@ -1126,9 +1148,19 @@ m2a_status_t a7xx_graphics_pipeline_bake(struct a7xx_graphics_pipeline *out,
                                     desc->vs.num_driver_params > 0u &&
                                     desc->vs.constlen_vec4 > desc->vs.driver_params_dst_vec4);
     out->vs_driver_params_dst_vec4 = desc->vs.driver_params_dst_vec4;
+    uint8_t written_mrt_mask = 0u;
     for (uint32_t i = 0u; i < desc->mrt_count; i++) {
         out->mrt_formats[i] = desc->mrt_formats[i];
+        uint32_t rt_aliased = (desc->fs.aliased_components >> (i * 4u)) & 0xfu;
+        if (desc->mrt_formats[i] != M2A_FMT_NONE &&
+            (desc->fs.mrt_regid[i] != M2A_A7XX_REG_INVALID || rt_aliased != 0u)) {
+            written_mrt_mask |= (uint8_t)(1u << i);
+        }
     }
+    out->written_mrt_mask = written_mrt_mask;
+    out->fbfetch_mrt_mask = desc->fs.uses_fb_fetch
+                                ? (desc->fs.fbfetch_mrt_mask ? desc->fs.fbfetch_mrt_mask : 0xffu)
+                                : 0u;
 
     struct m2a_cs cs;
     init_blob_cs(&cs, out->prog_blob, (uint32_t)(sizeof(out->prog_blob) / sizeof(out->prog_blob[0])));
@@ -1584,6 +1616,7 @@ void a7xx_fs_desc_apply_shader_bin(struct a7xx_fs_desc *fs,
     fs->frag_face = fs_bin->frag_face;
     fs->fragcoord_compmask = fs_bin->fragcoord_compmask;
     fs->uses_fb_fetch = fs_bin->uses_fbfetch;
+    fs->fbfetch_mrt_mask = fs_bin->fbfetch_mrt_mask;
     fs->dual_src_blend = fs_bin->dual_src_blend;
     fs->per_samp = fs_bin->per_samp;
     fs->has_kill = fs_bin->has_kill;

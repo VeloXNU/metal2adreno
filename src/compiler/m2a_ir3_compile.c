@@ -576,6 +576,66 @@ m2a_opt_fold_const_scratch(struct nir_shader *nir)
     return progress;
 }
 
+static bool
+nir_has_unsupported_float_atomic(const nir_shader *nir)
+{
+    if (!nir) {
+        return false;
+    }
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) {
+                    continue;
+                }
+                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                switch (intr->intrinsic) {
+                case nir_intrinsic_ssbo_atomic:
+                case nir_intrinsic_shared_atomic:
+                case nir_intrinsic_global_atomic:
+                case nir_intrinsic_image_atomic:
+                case nir_intrinsic_bindless_image_atomic: {
+                    nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+                    if (aop == nir_atomic_op_fadd ||
+                        aop == nir_atomic_op_fmin ||
+                        aop == nir_atomic_op_fmax) {
+                        return true;
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool
+nir_exceeds_spill_budget(const nir_shader *nir, uint64_t max_pairs)
+{
+    if (!nir || max_pairs == 0ULL) {
+        return false;
+    }
+    nir_foreach_function_impl(impl, nir) {
+        uint64_t blocks = 0ULL;
+        uint64_t defs = 0ULL;
+        nir_foreach_block(block, impl) {
+            blocks++;
+            nir_foreach_instr(instr, block) {
+                if (nir_instr_def(instr) != NULL) {
+                    defs++;
+                }
+            }
+        }
+        if (blocks > 0ULL && defs > (max_pairs / blocks)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static enum m2a_shader_stage
 to_m2a_stage(gl_shader_stage stage)
 {
@@ -588,20 +648,24 @@ to_m2a_stage(gl_shader_stage stage)
     }
 }
 
-m2a_status_t
-m2a_ir3_compile_variant(struct m2a_compiler_ctx *ctx,
-                        void *mem_ctx,
-                        struct nir_shader *nir,
-                        const char *label,
-                        struct ir3_shader_variant **out_variant,
-                        char *err_buf,
-                        size_t err_cap)
+static m2a_status_t
+compile_variant_internal(struct m2a_compiler_ctx *ctx,
+                         void *mem_ctx,
+                         struct nir_shader *nir,
+                         const char *label,
+                         uint8_t *out_fbfetch_mrt_mask,
+                         struct ir3_shader_variant **out_variant,
+                         char *err_buf,
+                         size_t err_cap)
 {
     if (!ctx || !ctx->compiler || !mem_ctx || !nir || !out_variant) {
         set_err(err_buf, err_cap, "invalid compiler argument");
         return M2A_ERR_INVALID_ARG;
     }
     *out_variant = NULL;
+    if (out_fbfetch_mrt_mask) {
+        *out_fbfetch_mrt_mask = 0u;
+    }
 
     enum m2a_shader_stage stage = to_m2a_stage(nir->info.stage);
     if (stage == M2A_SHADER_STAGE_NONE) {
@@ -634,7 +698,17 @@ m2a_ir3_compile_variant(struct m2a_compiler_ctx *ctx,
         (void)nir_remove_dead_variables(nir, nir_var_function_temp, NULL);
     }
 
-    (void)m2a_nir_lower_a7xx(nir, &ctx->lower_opts);
+    struct m2a_lower_a7xx_options lower_opts = ctx->lower_opts;
+    uint8_t lowered_fb_mask = 0u;
+    lower_opts.out_fbfetch_mrt_mask = &lowered_fb_mask;
+    (void)m2a_nir_lower_a7xx(nir, &lower_opts);
+    if (out_fbfetch_mrt_mask) {
+        uint8_t info_mask =
+            (nir->info.stage == MESA_SHADER_FRAGMENT)
+                ? (uint8_t)((nir->info.outputs_read >> FRAG_RESULT_DATA0) & 0xffULL)
+                : 0u;
+        *out_fbfetch_mrt_mask = (uint8_t)(lowered_fb_mask | info_mask);
+    }
 
     nir_lower_system_values(nir);
     nir_lower_compute_system_values(nir, NULL);
@@ -663,6 +737,16 @@ m2a_ir3_compile_variant(struct m2a_compiler_ctx *ctx,
         (void)nir_lower_scratch_to_var(nir);
     }
     mark_fs_quad_helper_invocations(nir);
+    if (nir_has_unsupported_float_atomic(nir)) {
+        set_err(err_buf, err_cap, "float atomic unsupported on ir3");
+        return M2A_ERR_UNSUPPORTED;
+    }
+    bool is_comp_stage =
+        (stage == M2A_SHADER_STAGE_COMPUTE);
+    if (nir_exceeds_spill_budget(nir, is_comp_stage ? 128000000ULL : 384000000ULL)) {
+        set_err(err_buf, err_cap, "shader exceeds pre-finalize ir3 spill matrix budget");
+        return M2A_ERR_UNSUPPORTED;
+    }
     ir3_finalize_nir(ctx->compiler, &s_opts.nir_options, nir);
 
     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -724,6 +808,11 @@ m2a_ir3_compile_variant(struct m2a_compiler_ctx *ctx,
     shader->variants = v;
     shader->variant_count = 1u;
 
+    if (nir_exceeds_spill_budget(nir, is_comp_stage ? 16777216ULL : 256000000ULL)) {
+        set_err(err_buf, err_cap, "shader exceeds post-finalize ir3 spill matrix budget");
+        return M2A_ERR_UNSUPPORTED;
+    }
+
     int ret = ir3_compile_shader_nir(ctx->compiler, shader, v);
     if (ret != 0) {
         set_err(err_buf, err_cap, "ir3_compile_shader_nir failed");
@@ -741,6 +830,19 @@ m2a_ir3_compile_variant(struct m2a_compiler_ctx *ctx,
     v->bin = assembled;
     *out_variant = v;
     return M2A_OK;
+}
+
+m2a_status_t
+m2a_ir3_compile_variant(struct m2a_compiler_ctx *ctx,
+                        void *mem_ctx,
+                        struct nir_shader *nir,
+                        const char *label,
+                        struct ir3_shader_variant **out_variant,
+                        char *err_buf,
+                        size_t err_cap)
+{
+    return compile_variant_internal(ctx, mem_ctx, nir, label, NULL,
+                                    out_variant, err_buf, err_cap);
 }
 
 m2a_status_t
@@ -762,7 +864,9 @@ m2a_ir3_compile_nir(struct m2a_compiler_ctx *ctx,
         return M2A_ERR_NO_MEM;
     }
     struct ir3_shader_variant *v = NULL;
-    m2a_status_t st = m2a_ir3_compile_variant(ctx, tmp_ctx, nir, NULL, &v, err_buf, err_cap);
+    uint8_t fbfetch_mrt_mask = 0u;
+    m2a_status_t st = compile_variant_internal(ctx, tmp_ctx, nir, NULL,
+                                               &fbfetch_mrt_mask, &v, err_buf, err_cap);
     if (st != M2A_OK) {
         ralloc_free(tmp_ctx);
         return st;
@@ -816,6 +920,9 @@ m2a_ir3_compile_nir(struct m2a_compiler_ctx *ctx,
     bin->bindless_ubo         = v->bindless_ubo || (bin->num_ubos > 0u);
     bin->early_preamble       = v->early_preamble;
     bin->uses_fbfetch         = v->fs.uses_fbfetch_output;
+    bin->fbfetch_mrt_mask     = fbfetch_mrt_mask
+                                    ? fbfetch_mrt_mask
+                                    : (bin->uses_fbfetch ? 0xffu : 0u);
     bin->dual_src_blend       = v->dual_src_blend;
     bin->writes_pos           = v->writes_pos;
     bin->writes_smask         = v->writes_smask;
@@ -1256,6 +1363,78 @@ m2a_compile_metallib_fn(struct m2a_compiler_ctx *ctx,
 {
     return m2a_compile_metallib_fn_linked(ctx, data, size, fn_name, fc_values, num_fc,
                                           NULL, 0u, out_bin, err_buf, err_cap);
+}
+
+m2a_status_t
+m2a_ir3_compile_clear3d_shaders(struct m2a_compiler_ctx *ctx,
+                                struct m2a_shader_bin **out_vs,
+                                struct m2a_shader_bin **out_fs,
+                                char *err_buf,
+                                size_t err_cap)
+{
+    if (!ctx || !ctx->compiler || !out_vs || !out_fs) {
+        set_err(err_buf, err_cap, "invalid clear3d compiler argument");
+        return M2A_ERR_INVALID_ARG;
+    }
+    *out_vs = NULL;
+    *out_fs = NULL;
+
+    const struct nir_shader_compiler_options *nir_opts =
+        m2a_compiler_get_nir_options(ctx);
+    if (!nir_opts) {
+        set_err(err_buf, err_cap, "missing nir options for clear3d");
+        return M2A_ERR_INVALID_ARG;
+    }
+
+    nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, nir_opts, "m2a_clear3d_vs");
+    vb.shader->info.internal = false;
+    nir_variable *in_pos = nir_variable_create(vb.shader, nir_var_shader_in,
+                                               glsl_vec4_type(), "in_pos");
+    in_pos->data.location = VERT_ATTRIB_GENERIC0;
+    in_pos->data.driver_location = 0;
+    nir_variable *out_pos = nir_variable_create(vb.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "gl_Position");
+    out_pos->data.location = VARYING_SLOT_POS;
+    out_pos->data.driver_location = 0;
+    nir_store_var(&vb, out_pos, nir_load_var(&vb, in_pos), 0xf);
+    nir_assign_io_var_locations(vb.shader, nir_var_shader_in,
+                                &vb.shader->num_inputs, MESA_SHADER_VERTEX);
+    nir_assign_io_var_locations(vb.shader, nir_var_shader_out,
+                                &vb.shader->num_outputs, MESA_SHADER_VERTEX);
+    nir_shader_gather_info(vb.shader, vb.impl);
+
+    struct m2a_shader_bin *vs_bin = NULL;
+    m2a_status_t rc = m2a_ir3_compile_nir(ctx, vb.shader, &vs_bin, err_buf, err_cap);
+    ralloc_free(vb.shader);
+    if (rc != M2A_OK || !vs_bin) {
+        m2a_shader_bin_free(vs_bin);
+        return (rc != M2A_OK) ? rc : M2A_ERR_UNSUPPORTED;
+    }
+
+    nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, nir_opts, "m2a_clear3d_fs");
+    fb.shader->info.internal = false;
+    nir_variable *out_col = nir_variable_create(fb.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "out_color");
+    out_col->data.location = FRAG_RESULT_DATA0;
+    out_col->data.driver_location = 0;
+    nir_def *clear_col = nir_load_const_ir3(&fb, 4, 32, nir_imm_int(&fb, 0), .base = 0);
+    nir_store_var(&fb, out_col, clear_col, 0xf);
+    nir_assign_io_var_locations(fb.shader, nir_var_shader_out,
+                                &fb.shader->num_outputs, MESA_SHADER_FRAGMENT);
+    nir_shader_gather_info(fb.shader, fb.impl);
+
+    struct m2a_shader_bin *fs_bin = NULL;
+    rc = m2a_ir3_compile_nir(ctx, fb.shader, &fs_bin, err_buf, err_cap);
+    ralloc_free(fb.shader);
+    if (rc != M2A_OK || !fs_bin) {
+        m2a_shader_bin_free(vs_bin);
+        m2a_shader_bin_free(fs_bin);
+        return (rc != M2A_OK) ? rc : M2A_ERR_UNSUPPORTED;
+    }
+
+    *out_vs = vs_bin;
+    *out_fs = fs_bin;
+    return M2A_OK;
 }
 
 void

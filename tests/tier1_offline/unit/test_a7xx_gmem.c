@@ -2,12 +2,14 @@
 #include "test_suites.h"
 
 #include "hw/a7xx/a7xx_bindless.h"
+#include "hw/a7xx/a7xx_blit.h"
 #include "hw/a7xx/a7xx_gmem.h"
 #include "hw/a7xx/a7xx_render.h"
 #include "m2a/m2a.h"
 #include "m2a/m2a_compiler.h"
 #include "m2a_a750_shaders.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,6 +37,26 @@ static bool gmem_cs_has_pkt4(const uint32_t *words, uint32_t count, uint32_t reg
             uint32_t base = (w >> 8) & 0x3ffffu;
             if (reg >= base && reg < base + n) {
                 return true;
+            }
+            i += n;
+        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            i += (w & 0x3fffu);
+        }
+    }
+    return false;
+}
+
+static bool gmem_cs_has_pkt4_val(const uint32_t *words, uint32_t count, uint32_t reg, uint32_t val) {
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t w = words[i];
+        if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            uint32_t n = w & 0x7fu;
+            uint32_t base = (w >> 8) & 0x3ffffu;
+            if (reg >= base && reg < base + n) {
+                uint32_t idx = i + 1u + (reg - base);
+                if (idx < count && words[idx] == val) {
+                    return true;
+                }
             }
             i += n;
         } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
@@ -135,6 +157,19 @@ static void test_gmem_partitioner_bounds_and_alignments(void) {
     M2A_ASSERT(a7xx_gmem_partition(&chip, 384u, 256u, 1u, 2u, r_cpp1, false, &cfg) == M2A_OK);
     M2A_ASSERT(cfg.tile_align_w == 192u);
     M2A_ASSERT((cfg.tile_align_w % 64u) == 0u);
+
+    /* 5. force_multi_bin must not split an already multi-bin layout (1404x2238 -> 1x14 = 14 bins). */
+    struct a7xx_gmem_attach_req reqs_4_8[2] = {
+        {.cpp = 4u, .samples = 1u},
+        {.cpp = 8u, .samples = 1u},
+    };
+    M2A_ASSERT(a7xx_gmem_partition(&chip, 1404u, 2238u, 1u, 2u, reqs_4_8, true, &cfg) == M2A_OK);
+    M2A_ASSERT_EQ_U64(cfg.nbins, 14ULL);
+    M2A_ASSERT_EQ_U64(cfg.nbins_x, 1ULL);
+    M2A_ASSERT_EQ_U64(cfg.nbins_y, 14ULL);
+    M2A_ASSERT_EQ_U64(cfg.bin_w, 1440ULL);
+    M2A_ASSERT_EQ_U64(cfg.bin_h, 160ULL);
+    M2A_ASSERT(cfg.hw_binning);
 }
 
 static void test_gmem_bv_br_markers_memoryless_dontcare(void) {
@@ -259,7 +294,10 @@ static void test_gmem_bv_br_markers_memoryless_dontcare(void) {
     m2a_cmdbuf_release(cb_inspect);
 
     uint32_t dw = m2a_cs_dwords(&inspect_cs);
+    M2A_ASSERT(gmem_cs_has_pkt4_val(rast.pm4_blob, rast.pm4_dwords,
+                                    M2A_REG_A7XX_RB_RENDER_CNTL, 0u));
     M2A_ASSERT(gmem_cs_has_pkt4(ib_words, dw, M2A_REG_A7XX_RB_CCU_CNTL2));
+    M2A_ASSERT(!gmem_cs_has_pkt4(ib_words, dw, M2A_REG_A7XX_RB_CCU_CNTL));
     M2A_ASSERT(gmem_cs_has_pkt4(ib_words, dw, M2A_REG_A7XX_VPC_ATTR_BUF_BASE_GMEM));
     M2A_ASSERT(gmem_cs_has_pkt4(ib_words, dw, M2A_REG_A7XX_VSC_BIN_SIZE));
     M2A_ASSERT(gmem_cs_has_pkt4(ib_words, dw, M2A_REG_A7XX_RB_RAS_MSAA_CNTL));
@@ -285,12 +323,58 @@ static void test_gmem_bv_br_markers_memoryless_dontcare(void) {
     M2A_ASSERT(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SKIP_IB2_ENABLE_LOCAL, 0xffffffffu, 1u) == 1u);
     M2A_ASSERT(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SKIP_IB2_ENABLE_GLOBAL, 0xffffffffu, 1u) == nbins);
     M2A_ASSERT(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SET_BIN_DATA5_OFFSET, 0u, 0u) == nbins);
-    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SET_VISIBILITY_OVERRIDE, 0xffffffffu, 0u) == 1u + nbins);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SET_VISIBILITY_OVERRIDE, 0xffffffffu, 0u) == 1u);
     M2A_ASSERT(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SET_MARKER, 0x1fu,
                                       M2A_A7XX_RM_BIN_END_OF_DRAWS | M2A_A7XX_RM_USES_GMEM) == nbins);
     M2A_ASSERT(gmem_cs_count_vgt_blit(ib_words, dw, 2u) == 2u * nbins); /* CLEAR */
     M2A_ASSERT(gmem_cs_count_vgt_blit(ib_words, dw, 3u) == 0u);          /* LOAD */
     M2A_ASSERT(gmem_cs_count_vgt_blit(ib_words, dw, 0u) == 1u * nbins);  /* STORE (resolve only) */
+    uint32_t pre_resolve_wfis = 0u;
+    uint32_t post_resolve_wfis = 0u;
+    bool seen_draw_ib = false;
+    bool seen_wfi_since_ib = false;
+    bool seen_resolve = false;
+    bool seen_wfi_since_resolve = false;
+    for (uint32_t i = 0u; i < dw; i++) {
+        uint32_t w = ib_words[i];
+        if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            i += (w & 0x7fu);
+        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            uint32_t n = w & 0x3fffu;
+            uint32_t op = (w >> 16) & 0x7fu;
+            if (op == M2A_CP_INDIRECT_BUFFER) {
+                seen_draw_ib = true;
+                seen_wfi_since_ib = false;
+            } else if (op == M2A_CP_WAIT_FOR_IDLE) {
+                if (seen_draw_ib) {
+                    seen_wfi_since_ib = true;
+                }
+                if (seen_resolve) {
+                    seen_wfi_since_resolve = true;
+                }
+            } else if (op == M2A_CP_SET_MARKER && n > 0u && i + 1u < dw) {
+                uint32_t mrk = ib_words[i + 1u] & 0x1fu;
+                if (mrk == (M2A_A7XX_RM_BIN_RESOLVE | M2A_A7XX_RM_USES_GMEM)) {
+                    if (seen_draw_ib && seen_wfi_since_ib) {
+                        pre_resolve_wfis++;
+                    }
+                    seen_draw_ib = false;
+                    seen_wfi_since_ib = false;
+                    seen_resolve = true;
+                    seen_wfi_since_resolve = false;
+                } else if (mrk == M2A_A7XX_RM_BIN_RENDER_END) {
+                    if (seen_resolve && seen_wfi_since_resolve) {
+                        post_resolve_wfis++;
+                    }
+                    seen_resolve = false;
+                    seen_wfi_since_resolve = false;
+                }
+            }
+            i += n;
+        }
+    }
+    M2A_ASSERT_EQ_U64(pre_resolve_wfis, 0ULL);
+    M2A_ASSERT_EQ_U64(post_resolve_wfis, 0ULL);
     free(ib_words);
 
     /* 2) Submit real CB through FakeA750Transport to verify BV/BR/IB2/VSC zero-fault execution */
@@ -437,6 +521,7 @@ static void test_gmem_fbfetch_set5_and_ubwc4_msaa(void) {
     pass.colors[0].format = M2A_FMT_RGBA8_UNORM;
     pass.colors[0].load_op = A7XX_LOAD_CLEAR; pass.colors[0].store_op = A7XX_STORE_STORE;
     pass.uses_fb_fetch = true;
+    pass.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
     pass.chip = m2a_device_chip_info(dev);
 
     struct a7xx_render_encoder *enc = NULL;
@@ -444,7 +529,7 @@ static void test_gmem_fbfetch_set5_and_ubwc4_msaa(void) {
     M2A_ASSERT(enc->use_gmem);
     M2A_ASSERT(enc->fb_desc_bo != NULL);
     M2A_ASSERT((enc->gfx.set_mask & (1u << 5)) != 0u);
-    M2A_ASSERT(enc->gfx.set_iova[5] == enc->fb_desc_bo->iova);
+    M2A_ASSERT(enc->gfx.set_iova[5] == enc->fb_desc_bo->iova + enc->fb_desc_off);
     a7xx_render_bind_pipeline(enc, &pipe);
     a7xx_render_bind_vertex_input(enc, &vi);
     a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
@@ -1496,19 +1581,29 @@ static void test_gmem_12rp_coalesced_single_ib_and_resolve_wfi(void) {
     M2A_ASSERT(m2a_device_create(real_tops, fctx, &dcfg, &dev) == M2A_OK);
     const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
 
-    /* Check FD750 magic_raw (0x930a=0, 0x960a=1) in a7xx_hw_emit_init_hw. */
+    /* Check FD750 magic_raw (0x930a=0, 0x960a=1) and static RB_CCU_CNTL (0x68) in a7xx_hw_emit_init_hw. */
     struct m2a_bo *init_bo = NULL;
-    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &init_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, false, &init_bo) == M2A_OK);
     struct m2a_cs init_cs;
     M2A_ASSERT(m2a_cs_init(&init_cs, init_bo) == M2A_OK);
     a7xx_hw_emit_init_hw(&init_cs, chip);
-    uint32_t r930a = 99u, r960a = 99u;
+    uint32_t r930a = 99u, r960a = 99u, ccu_cntl = 99u;
     M2A_ASSERT(gmem_find_pkt4_last((const uint32_t *)m2a_bo_cpu_map(init_bo),
                                    m2a_cs_dwords(&init_cs), 0x930au, &r930a));
     M2A_ASSERT(gmem_find_pkt4_last((const uint32_t *)m2a_bo_cpu_map(init_bo),
                                    m2a_cs_dwords(&init_cs), 0x960au, &r960a));
+    M2A_ASSERT(gmem_find_pkt4_last((const uint32_t *)m2a_bo_cpu_map(init_bo),
+                                   m2a_cs_dwords(&init_cs), M2A_REG_A7XX_RB_CCU_CNTL, &ccu_cntl));
     M2A_ASSERT_EQ_U64(r930a, 0u);
     M2A_ASSERT_EQ_U64(r960a, 1u);
+    M2A_ASSERT_EQ_U64(ccu_cntl, (2u << 2) | (3u << 5));
+    m2a_bo_sync_cache(init_bo, 0ULL, (uint64_t)m2a_cs_dwords(&init_cs) * 4ULL, M2A_CACHE_CLEAN);
+    uint64_t init_qid = 0ULL;
+    uint32_t init_qslot = 0u;
+    M2A_ASSERT(real_tops->queue_create(fctx, 0u, &init_qslot, &init_qid) == M2A_OK);
+    struct m2a_ib init_ib = { .iova = init_bo->iova, .dwords = m2a_cs_dwords(&init_cs), .flags = 0u };
+    M2A_ASSERT(real_tops->submit(fctx, init_qid, &init_ib, 1u, NULL, 0u, NULL, 0u, NULL) == M2A_OK);
+    real_tops->queue_destroy(fctx, init_qslot, init_qid);
     m2a_bo_release(init_bo);
 
     /* Negative check: CCU_RESOLVE_CLEAN without WFI before CP_THREAD_CONTROL must fault. */
@@ -1638,8 +1733,9 @@ static void test_gmem_12rp_coalesced_single_ib_and_resolve_wfi(void) {
     M2A_ASSERT(m2a_cmdbuf_commit(cb, &epoch) == M2A_OK);
     M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
     M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+    M2A_ASSERT(!m2a_cmdbuf_did_coalesce(cb));
     M2A_ASSERT_EQ_U64(m2a_fake_a750_submit_count(fctx), 1ULL);
-    M2A_ASSERT_EQ_U64(m2a_fake_a750_last_submit_ib_count(fctx), 1ULL);
+    M2A_ASSERT_EQ_U64(m2a_fake_a750_last_submit_ib_count(fctx), 2ULL);
 
     m2a_cmdbuf_release(cb);
     m2a_bo_release(rt_bo);
@@ -1686,6 +1782,9 @@ static uint32_t count_pkt7_op(const uint32_t *words, uint32_t count, uint32_t ta
     }
     return hits;
 }
+
+static bool cs_has_set_draw_state_gid(const uint32_t *words, uint32_t count,
+                                      uint32_t gid, uint32_t enable_mask);
 
 static void test_gmem_fbfetch_barrier_and_descriptor_swap_swiz(void) {
     struct m2a_fake_a750_config fcfg;
@@ -1793,7 +1892,8 @@ static void test_gmem_fbfetch_barrier_and_descriptor_swap_swiz(void) {
     M2A_ASSERT(enc->fb_desc_bo != NULL);
 
     /* Verify GMEM FB-fetch descriptor swap & alpha swizzle. */
-    const uint32_t *fb_descs = (const uint32_t *)m2a_bo_cpu_map(enc->fb_desc_bo);
+    const uint32_t *fb_descs =
+        (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->fb_desc_bo) + enc->fb_desc_off);
     M2A_ASSERT(fb_descs != NULL);
     /* Color 0: BGRA8_SRGB -> TILE_2, sRGB=1, swiz3=W(3), swap=WZYX(0). */
     M2A_ASSERT_EQ_U64(fb_descs[0] & 0x3u, (uint64_t)A7XX_TILE_2);
@@ -1813,24 +1913,34 @@ static void test_gmem_fbfetch_barrier_and_descriptor_swap_swiz(void) {
     a7xx_render_bind_viewport_scissor(enc, &vp);
     a7xx_render_bind_vertex_input(enc, &vi);
     a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
-    /* Draw 0 (non-FB-fetch) and Draw 1 (non-FB-fetch): neither emits FB-fetch barrier. */
+    /* Draw 0 (non-FB-fetch) and Draw 1 (non-FB-fetch): run NO_FLUSH (0 gid=10 emissions);
+     * Draw 2 (FB-fetch) sets FLUSH_PER_OVERLAP in Group 0 so 0 SW CCU/UCHE barriers. */
     a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
     a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
-    /* Draw 2 (FB-fetch): emits only CACHE_INVALIDATE7 + WFI in IB2. */
     a7xx_render_bind_pipeline(enc, &pipe_fb);
     a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
 
     const uint32_t *dcs_words = (const uint32_t *)enc->draw_cs.start;
     uint32_t dcs_dw = m2a_cs_dwords(&enc->draw_cs);
-    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_words, dcs_dw, M2A_VGT_CACHE_INVALIDATE7), 1ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_words, dcs_dw, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
     M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_words, dcs_dw, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_words, dcs_dw, M2A_CP_WAIT_FOR_IDLE), 0ULL);
     M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_words, dcs_dw, M2A_VGT_CCU_INVALIDATE_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_words, dcs_dw, M2A_CP_WAIT_MEM_WRITES), 0ULL);
     M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_words, dcs_dw, M2A_VGT_CCU_RESOLVE_CLEAN), 0ULL);
     M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_words, dcs_dw, M2A_VGT_CACHE_CLEAN), 0ULL);
     M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_words, dcs_dw, M2A_CP_CCHE_INVALIDATE), 0ULL);
     M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_words, dcs_dw, M2A_CP_WAIT_FOR_ME), 0ULL);
+    M2A_ASSERT(!cs_has_set_draw_state_gid(dcs_words, dcs_dw, 10u, M2A_A7XX_DS_GMEM));
+    M2A_ASSERT(!cs_has_set_draw_state_gid(dcs_words, dcs_dw, 10u, M2A_A7XX_DS_ALL));
+    M2A_ASSERT(enc->gmem_overlap_state_iova == 0ULL);
 
-    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    struct a7xx_rp_end_stats fb_st;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &fb_st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(fb_st.fb_raw_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(fb_st.fb_war_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(fb_st.gmem_nf_draws, 2ULL);
+    M2A_ASSERT_EQ_U64(fb_st.gmem_ov_draws, 0ULL);
     M2A_ASSERT(m2a_cmdbuf_commit(cb, NULL) == M2A_OK);
     M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
     struct m2a_fake_fault_info fi;
@@ -2371,6 +2481,7 @@ static void test_gmem_b1_b4_alias_rcmp_f0(void) {
     M2A_ASSERT_EQ_U64(m2a_cmdbuf_ib_count(cb), 2ULL);
     M2A_ASSERT(m2a_cmdbuf_commit(cb, NULL) == M2A_OK);
     M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    M2A_ASSERT(!m2a_cmdbuf_did_coalesce(cb));
     M2A_ASSERT_EQ_U64(m2a_fake_a750_last_submit_ib_count(fctx), 1ULL);
     m2a_cmdbuf_release(cb);
 
@@ -2654,6 +2765,7 @@ static void test_gmem_b5_b8_state_and_cso_pingpong(void) {
     M2A_ASSERT_EQ_U64(m2a_cmdbuf_ib_count(cb), 12ULL);
     M2A_ASSERT(m2a_cmdbuf_commit(cb, NULL) == M2A_OK);
     M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    M2A_ASSERT(!m2a_cmdbuf_did_coalesce(cb));
     M2A_ASSERT_EQ_U64(m2a_fake_a750_last_submit_ib_count(fctx), 1ULL);
     m2a_cmdbuf_release(cb);
 
@@ -2680,6 +2792,7 @@ static void test_gmem_b5_b8_state_and_cso_pingpong(void) {
 }
 
 struct ubo_stage_spy_ctx {
+    pthread_mutex_t                lock;
     void                          *inner_ctx;
     const struct m2a_transport_ops *inner_ops;
     struct m2a_bo                 *mapped_bos[32];
@@ -2695,8 +2808,12 @@ static m2a_status_t spy_query_caps(void *ctx, struct m2a_gpu_caps *out) {
 static m2a_status_t spy_bo_alloc(void *ctx, uint64_t bytes, uint32_t flags, struct m2a_bo *out) {
     (void)ctx;
     m2a_status_t st = g_ubo_spy->inner_ops->bo_alloc(g_ubo_spy->inner_ctx, bytes, flags, out);
-    if (st == M2A_OK && g_ubo_spy->mapped_count < 32u) {
-        g_ubo_spy->mapped_bos[g_ubo_spy->mapped_count++] = out;
+    if (st == M2A_OK) {
+        pthread_mutex_lock(&g_ubo_spy->lock);
+        if (g_ubo_spy->mapped_count < 32u) {
+            g_ubo_spy->mapped_bos[g_ubo_spy->mapped_count++] = out;
+        }
+        pthread_mutex_unlock(&g_ubo_spy->lock);
     }
     return st;
 }
@@ -2730,11 +2847,13 @@ static void spy_bo_sync_cache(void *ctx, struct m2a_bo *bo,
 }
 static void spy_bo_free(void *ctx, struct m2a_bo *bo) {
     (void)ctx;
+    pthread_mutex_lock(&g_ubo_spy->lock);
     for (uint32_t i = 0u; i < g_ubo_spy->mapped_count; i++) {
         if (g_ubo_spy->mapped_bos[i] == bo) {
             g_ubo_spy->mapped_bos[i] = NULL;
         }
     }
+    pthread_mutex_unlock(&g_ubo_spy->lock);
     g_ubo_spy->inner_ops->bo_free(g_ubo_spy->inner_ctx, bo);
 }
 static m2a_status_t spy_queue_create(void *ctx, uint32_t priority,
@@ -2764,8 +2883,10 @@ static uint64_t spy_read_timestamp(void *ctx) {
     return g_ubo_spy->inner_ops->read_timestamp(g_ubo_spy->inner_ctx);
 }
 
-static const uint8_t *spy_ptr_for_iova(const struct ubo_stage_spy_ctx *spy, uint64_t iova,
+static const uint8_t *spy_ptr_for_iova(struct ubo_stage_spy_ctx *spy, uint64_t iova,
                                        uint64_t bytes) {
+    const uint8_t *res = NULL;
+    pthread_mutex_lock(&spy->lock);
     for (uint32_t i = 0u; i < spy->mapped_count; i++) {
         struct m2a_bo *bo = spy->mapped_bos[i];
         if (!bo) {
@@ -2773,10 +2894,12 @@ static const uint8_t *spy_ptr_for_iova(const struct ubo_stage_spy_ctx *spy, uint
         }
         if (iova >= bo->iova && iova + bytes <= bo->iova + bo->logical_size) {
             const uint8_t *p = (const uint8_t *)m2a_bo_cpu_map(bo);
-            return p ? p + (iova - bo->iova) : NULL;
+            res = p ? p + (iova - bo->iova) : NULL;
+            break;
         }
     }
-    return NULL;
+    pthread_mutex_unlock(&spy->lock);
+    return res;
 }
 
 static void test_ubo_stage_aligned_bounce_and_commit_refresh(void) {
@@ -2788,6 +2911,7 @@ static void test_ubo_stage_aligned_bounce_and_commit_refresh(void) {
 
     struct ubo_stage_spy_ctx spy;
     memset(&spy, 0, sizeof(spy));
+    pthread_mutex_init(&spy.lock, NULL);
     spy.inner_ctx = fctx;
     spy.inner_ops = inner_ops;
     g_ubo_spy = &spy;
@@ -2916,10 +3040,71 @@ static void test_ubo_stage_aligned_bounce_and_commit_refresh(void) {
     M2A_ASSERT(staged124 != NULL);
     M2A_ASSERT(memcmp(staged124, updated, sizeof(updated)) == 0);
 
+    /* Whole-tail phase-coalesced chunk reuse on 128 KiB buffer + pre-commit refresh. */
+    struct m2a_bo *big_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 131072ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, false, &big_bo) == M2A_OK);
+    uint8_t *big = (uint8_t *)m2a_bo_cpu_map(big_bo);
+    M2A_ASSERT(big != NULL);
+    for (uint32_t i = 0u; i < 131072u; i++) {
+        big[i] = (uint8_t)((i * 13u + 5u) & 0xffu);
+    }
+
+    struct m2a_cmdbuf *cb2 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb2) == M2A_OK);
+
+    uint64_t iova16 = 0ULL, span16 = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_stage_aligned_ubo(cb2, big_bo, 16ULL, 131072ULL - 16ULL, &iova16, &span16) == M2A_OK);
+    M2A_ASSERT_EQ_U64(iova16 & 0x3fULL, 0ULL);
+    M2A_ASSERT_EQ_U64(span16, M2A_A7XX_UBO_MAX_STAGE_BYTES);
+
+    uint64_t iova80 = 0ULL, span80 = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_stage_aligned_ubo(cb2, big_bo, 80ULL, 131072ULL - 80ULL, &iova80, &span80) == M2A_OK);
+    M2A_ASSERT_EQ_U64(iova80, iova16 + 64ULL);
+    M2A_ASSERT_EQ_U64(span80, M2A_A7XX_UBO_MAX_STAGE_BYTES);
+
+    uint64_t iova144 = 0ULL, span144 = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_stage_aligned_ubo(cb2, big_bo, 144ULL, 131072ULL - 144ULL, &iova144, &span144) == M2A_OK);
+    M2A_ASSERT_EQ_U64(iova144, iova16 + 128ULL);
+
+    uint64_t iova32720 = 0ULL, span32720 = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_stage_aligned_ubo(cb2, big_bo, 32720ULL, 131072ULL - 32720ULL, &iova32720, &span32720) == M2A_OK);
+    M2A_ASSERT_EQ_U64(iova32720, iova16 + 32704ULL);
+
+    uint64_t iova32 = 0ULL, span32 = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_stage_aligned_ubo(cb2, big_bo, 32ULL, 131072ULL - 32ULL, &iova32, &span32) == M2A_OK);
+    M2A_ASSERT_EQ_U64(iova32 & 0x3fULL, 0ULL);
+    M2A_ASSERT(iova32 != iova16 && iova32 != iova16 + 16ULL);
+
+    uint8_t big_upd[64];
+    for (uint32_t i = 0u; i < 64u; i++) {
+        big_upd[i] = (uint8_t)(0x55u ^ i);
+    }
+    memcpy(big + 80u, big_upd, sizeof(big_upd));
+
+    struct m2a_bo *ib_bo2 = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 256ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, false, &ib_bo2) == M2A_OK);
+    struct m2a_cs ib_cs2;
+    M2A_ASSERT(m2a_cs_init(&ib_cs2, ib_bo2) == M2A_OK);
+    a7xx_emit_nop(&ib_cs2, 0u);
+    m2a_bo_sync_cache(ib_bo2, 0ULL, 4ULL, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_cmdbuf_add_ib(cb2, ib_bo2, m2a_cs_dwords(&ib_cs2)) == M2A_OK);
+    m2a_bo_release(ib_bo2);
+
+    M2A_ASSERT(m2a_cmdbuf_commit(cb2, NULL) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb2, UINT64_MAX) == M2A_OK);
+
+    const uint8_t *staged80 = spy_ptr_for_iova(&spy, iova80, 64ULL);
+    M2A_ASSERT(staged80 != NULL);
+    M2A_ASSERT(memcmp(staged80, big_upd, sizeof(big_upd)) == 0);
+
+    m2a_cmdbuf_release(cb2);
+    m2a_bo_release(big_bo);
+
     m2a_cmdbuf_release(cb);
     m2a_queue_destroy(q);
     m2a_device_destroy(dev);
     m2a_fake_a750_destroy(fctx);
+    pthread_mutex_destroy(&spy.lock);
     g_ubo_spy = NULL;
 }
 
@@ -3296,8 +3481,6 @@ static void test_w31_hw_binning_and_new_formats(void) {
     struct a7xx_graphics_pipeline_desc pd;
     memset(&pd, 0, sizeof(pd));
     fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
-    pd.vs.input_count = 0u;
-    pd.vs.output_count = 1u;
     fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
     pd.prim_type = A7XX_PRIM_TRILIST;
     pd.samples = 4u;
@@ -3355,8 +3538,8 @@ static void test_w31_hw_binning_and_new_formats(void) {
     M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(bin_words, bdw, M2A_CP_SET_MARKER, 0x1fu,
                                              M2A_A7XX_RM_BIN_END_OF_DRAWS | M2A_A7XX_RM_USES_GMEM),
                       nbins);
-    /* 2 per-tile WFIs (after clear/load + after store) + 6 RP-level WFIs. */
-    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(bin_words, bdw, M2A_CP_WAIT_FOR_IDLE), 2u * nbins + 6u);
+    /* 0 per-tile WFIs on non-fb-fetch + 2 RP-level WFIs (Turnip single-WFI begin_flush + binning; end WFI deferred). */
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(bin_words, bdw, M2A_CP_WAIT_FOR_IDLE), 2u);
     m2a_cmdbuf_release(cb_bin);
     free(bin_words);
 
@@ -3937,7 +4120,7 @@ static void test_w34_default_gmem_visibility_override_unless_forced(void) {
     uint32_t dw = m2a_cs_dwords(&cs_def);
     M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(words, dw, M2A_CP_SET_BIN_DATA5_OFFSET), 0u);
     M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(words, dw, M2A_CP_SKIP_IB2_ENABLE_LOCAL), 0u);
-    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(words, dw, M2A_CP_SET_VISIBILITY_OVERRIDE, 0x1u, 0x1u), nbins);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(words, dw, M2A_CP_SET_VISIBILITY_OVERRIDE, 0x1u, 0x1u), 1u);
 
     /* 2. Explicit force_hw_binning = true keeps VSC binning active. */
     memset(words, 0, 32768u * sizeof(uint32_t));
@@ -4057,8 +4240,8 @@ static void test_w35_gmem_tile_clear_resolve_clean_and_wfi(void) {
     M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(ib_words, ib_dw, M2A_CP_EVENT_WRITE7,
                                              M2A_CP_EVENT_WRITE7_0_EVENT__MASK,
                                              M2A_VGT_CCU_RESOLVE_CLEAN),
-                      nbins + 1u);
-    M2A_ASSERT(gmem_cs_count_pkt7(ib_words, ib_dw, M2A_CP_WAIT_FOR_IDLE) >= 2u * nbins);
+                      1u);
+    M2A_ASSERT(gmem_cs_count_pkt7(ib_words, ib_dw, M2A_CP_WAIT_FOR_IDLE) >= 1u);
 
     m2a_bo_sync_cache(ib_bo, 0ULL, (uint64_t)ib_dw * 4ULL, M2A_CACHE_CLEAN);
     M2A_ASSERT(m2a_cmdbuf_add_ib(cb, ib_bo, ib_dw) == M2A_OK);
@@ -4072,26 +4255,6 @@ static void test_w35_gmem_tile_clear_resolve_clean_and_wfi(void) {
     m2a_queue_destroy(q);
     m2a_device_destroy(dev);
     m2a_fake_a750_destroy(fctx);
-}
-
-static bool gmem_cs_has_pkt4_val(const uint32_t *words, uint32_t count, uint32_t reg, uint32_t val) {
-    for (uint32_t i = 0u; i < count; i++) {
-        uint32_t w = words[i];
-        if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
-            uint32_t n = w & 0x7fu;
-            uint32_t base = (w >> 8) & 0x3ffffu;
-            if (reg >= base && reg < base + n) {
-                uint32_t idx = i + 1u + (reg - base);
-                if (idx < count && words[idx] == val) {
-                    return true;
-                }
-            }
-            i += n;
-        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
-            i += (w & 0x3fffu);
-        }
-    }
-    return false;
 }
 
 static void test_w51_d32_float_s8_uint_separate_stencil_and_sc_cntl(void) {
@@ -4223,7 +4386,7 @@ static void test_w51_d32_float_s8_uint_separate_stencil_and_sc_cntl(void) {
     a7xx_render_bind_blend(enc, &blend_cso);
     a7xx_render_bind_depth_stencil(enc, &ds_cso);
     a7xx_render_bind_vertex_input(enc, &vi_cso);
-    /* Consecutive fb=1 draws should not emit extra CP CACHE_INVALIDATE7 stalls in IB2. */
+    /* Consecutive GMEM fb=1 draws rely on HW FLUSH_PER_OVERLAP -> 0 SW CCU/UCHE barriers. */
     a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
     a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
     const uint32_t *dcs_words = (const uint32_t *)m2a_bo_cpu_map(enc->draw_cs_bo);
@@ -4231,6 +4394,10 @@ static void test_w51_d32_float_s8_uint_separate_stencil_and_sc_cntl(void) {
     M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(dcs_words, dcs_dw, M2A_CP_EVENT_WRITE7,
                                              M2A_CP_EVENT_WRITE7_0_EVENT__MASK,
                                              M2A_VGT_CACHE_INVALIDATE7),
+                      0u);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(dcs_words, dcs_dw, M2A_CP_EVENT_WRITE7,
+                                             M2A_CP_EVENT_WRITE7_0_EVENT__MASK,
+                                             M2A_VGT_CCU_CLEAN_COLOR),
                       0u);
     M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
 
@@ -4265,6 +4432,4360 @@ static void test_w51_d32_float_s8_uint_separate_stencil_and_sc_cntl(void) {
     m2a_fake_a750_destroy(fctx);
 }
 
+static void test_p2_multi_ib_native_and_overflow_coalesce(void) {
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+    const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
+
+    struct a7xx_tex_desc td;
+    memset(&td, 0, sizeof(td));
+    td.format = M2A_FMT_BGRA8_UNORM;
+    td.type = A7XX_TEX_TYPE_2D;
+    td.width = 128u;
+    td.height = 128u;
+    td.mip_levels = 1u;
+    td.array_layers = 1u;
+    td.samples = 1u;
+    td.usage_flags = M2A_TEX_USAGE_RENDER_TARGET;
+    struct a7xx_tex_layout rt_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_l, &td, chip) == M2A_OK);
+    struct m2a_bo *rt_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, true, &rt_bo) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    for (uint32_t i = 0u; i < 8u; i++) {
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 128u;
+        rp.height = 128u;
+        rp.color_count = 1u;
+        rp.colors[0].bo = rt_bo;
+        rp.colors[0].layout = &rt_l;
+        rp.colors[0].format = M2A_FMT_BGRA8_UNORM;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR;
+        rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.colors[0].samples = 1u;
+        rp.chip = chip;
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        M2A_ASSERT(enc->use_gmem);
+        M2A_ASSERT(enc->vsc_bo == NULL);
+        M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    }
+    M2A_ASSERT_EQ_U64(m2a_cmdbuf_ib_count(cb), 8ULL);
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, NULL) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    M2A_ASSERT(!m2a_cmdbuf_did_coalesce(cb));
+    M2A_ASSERT_EQ_U64(m2a_fake_a750_last_submit_ib_count(fctx), 1ULL);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+    m2a_cmdbuf_release(cb);
+
+    /* Overflow (> M2A_MAX_NATIVE_IBS = 128) still falls back to coalescing safely. */
+    struct m2a_bo *nop_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, false, &nop_bo) == M2A_OK);
+    struct m2a_cs ncs;
+    M2A_ASSERT(m2a_cs_init(&ncs, nop_bo) == M2A_OK);
+    a7xx_emit_thread_control_ex(&ncs, M2A_CP_SET_THREAD_BR, false, true);
+    a7xx_emit_wait_for_idle(&ncs);
+    m2a_bo_sync_cache(nop_bo, 0ULL, (uint64_t)m2a_cs_dwords(&ncs) * 4ULL, M2A_CACHE_CLEAN);
+
+    struct m2a_cmdbuf *cb_over = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb_over) == M2A_OK);
+    uint32_t over_cnt = M2A_MAX_NATIVE_IBS + 2u;
+    for (uint32_t i = 0u; i < over_cnt; i++) {
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb_over, nop_bo, m2a_cs_dwords(&ncs)) == M2A_OK);
+    }
+    M2A_ASSERT_EQ_U64(m2a_cmdbuf_ib_count(cb_over), over_cnt);
+    M2A_ASSERT(m2a_cmdbuf_commit(cb_over, NULL) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb_over, UINT64_MAX) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_did_coalesce(cb_over));
+    M2A_ASSERT_EQ_U64(m2a_fake_a750_last_submit_ib_count(fctx), 1ULL);
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_cmdbuf_release(cb_over);
+    m2a_bo_release(nop_bo);
+    m2a_bo_release(rt_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p2_gmem_direct_small_load_and_ds_dontcare(void) {
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+    const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
+
+    /* 1. <512x512 tiled target with LoadActionLoad routes to GMEM Direct (no binning). */
+    struct a7xx_tex_desc ctd;
+    memset(&ctd, 0, sizeof(ctd));
+    ctd.format = M2A_FMT_BGRA8_UNORM;
+    ctd.type = A7XX_TEX_TYPE_2D;
+    ctd.width = 256u;
+    ctd.height = 256u;
+    ctd.mip_levels = 1u;
+    ctd.array_layers = 1u;
+    ctd.samples = 1u;
+    ctd.usage_flags = M2A_TEX_USAGE_RENDER_TARGET;
+    struct a7xx_tex_layout c_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&c_l, &ctd, chip) == M2A_OK);
+    M2A_ASSERT(c_l.tile_mode != A7XX_TILE_LINEAR);
+
+    struct a7xx_tex_desc dtd = ctd;
+    dtd.format = M2A_FMT_D32_FLOAT_S8_UINT;
+    dtd.usage_flags = M2A_TEX_USAGE_RENDER_TARGET;
+    struct a7xx_tex_layout ds_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&ds_l, &dtd, chip) == M2A_OK);
+
+    struct m2a_bo *c_bo = NULL;
+    struct m2a_bo *ds_bo = NULL;
+    struct m2a_bo *ib_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, c_l.total_size, M2A_BO_GPU_READ_WRITE, false, &c_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, ds_l.total_size, M2A_BO_GPU_READ_WRITE, false, &ds_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 262144ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, false, &ib_bo) == M2A_OK);
+
+    struct m2a_render_pass pass;
+    memset(&pass, 0, sizeof(pass));
+    pass.width = 256u;
+    pass.height = 256u;
+    pass.color_count = 1u;
+    pass.colors[0].bo = c_bo;
+    pass.colors[0].layout = &c_l;
+    pass.colors[0].format = M2A_FMT_BGRA8_UNORM;
+    pass.colors[0].load_op = A7XX_LOAD_LOAD;
+    pass.colors[0].store_op = A7XX_STORE_STORE;
+    pass.colors[0].samples = 1u;
+    pass.has_ds = true;
+    pass.ds.bo = ds_bo;
+    pass.ds.layout = &ds_l;
+    pass.ds.format = M2A_FMT_D32_FLOAT_S8_UINT;
+    pass.ds.depth_load_op = A7XX_LOAD_CLEAR;
+    pass.ds.stencil_load_op = A7XX_LOAD_CLEAR;
+    pass.ds.store_op = A7XX_STORE_STORE;
+    pass.ds.separate_ds_store_ops = true;
+    pass.ds.depth_store_op = A7XX_STORE_STORE;
+    pass.ds.stencil_store_op = A7XX_STORE_DONT_CARE;
+    pass.ds.clear_depth = 1.0f;
+    pass.ds.samples = 1u;
+    pass.mode_pref = A7XX_RP_MODE_AUTO;
+    pass.chip = chip;
+
+    bool use_gmem = false;
+    struct a7xx_gmem_config gcfg;
+    M2A_ASSERT(a7xx_render_plan_gmem(&pass, chip, &use_gmem, &gcfg) == M2A_OK);
+    M2A_ASSERT(use_gmem);
+
+    struct m2a_cs cs;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    pass.cs = &cs;
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &pass, &enc) == M2A_OK);
+    M2A_ASSERT(enc->use_gmem);
+    M2A_ASSERT(enc->vsc_bo == NULL);
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+
+    const uint32_t *ib_w = (const uint32_t *)m2a_bo_cpu_map(ib_bo);
+    uint32_t ib_dw = m2a_cs_dwords(&cs);
+    /* Color (buf 0) and Depth (buf 8) resolved; Stencil (buf 9, STORE_DONT_CARE) skipped! */
+    M2A_ASSERT(gmem_cs_has_pkt4_val(ib_w, ib_dw, M2A_REG_A7XX_RB_BLIT_INFO, 0u));
+    M2A_ASSERT(gmem_cs_has_pkt4_val(ib_w, ib_dw, M2A_REG_A7XX_RB_BLIT_INFO,
+                                    0u | (1u << 2) | (1u << 3) | (8u << 12)));
+    M2A_ASSERT(!gmem_cs_has_pkt4_val(ib_w, ib_dw, M2A_REG_A7XX_RB_BLIT_INFO,
+                                     0u | (1u << 2) | (1u << 3) | (9u << 12)));
+
+    /* 2. Linear target whose alloc_size only covers height=85 (not aligned 88) falls back to SYSMEM. */
+    struct a7xx_tex_desc oob_td = {
+        .format = M2A_FMT_BGRA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 96u, .height = 85u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_LINEAR | M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout oob_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&oob_l, &oob_td, chip) == M2A_OK);
+    struct m2a_bo *oob_bo = NULL;
+    /* 96 * 4 = 384 B/row; 85 rows = 32,640 B <= 32,768 B, whereas aligned 88 rows = 33,792 B > 32,768 B. */
+    M2A_ASSERT(m2a_bo_alloc(dev, 32768ULL, M2A_BO_GPU_READ_WRITE, false, &oob_bo) == M2A_OK);
+    struct m2a_render_pass oob_pass;
+    memset(&oob_pass, 0, sizeof(oob_pass));
+    oob_pass.width = 96u;
+    oob_pass.height = 85u;
+    oob_pass.color_count = 1u;
+    oob_pass.colors[0].bo = oob_bo;
+    oob_pass.colors[0].layout = &oob_l;
+    oob_pass.colors[0].format = M2A_FMT_BGRA8_UNORM;
+    oob_pass.colors[0].load_op = A7XX_LOAD_CLEAR;
+    oob_pass.colors[0].store_op = A7XX_STORE_STORE;
+    oob_pass.colors[0].samples = 1u;
+    oob_pass.mode_pref = A7XX_RP_MODE_AUTO;
+    oob_pass.chip = chip;
+    bool oob_gmem = true;
+    M2A_ASSERT(a7xx_render_plan_gmem(&oob_pass, chip, &oob_gmem, &gcfg) == M2A_OK);
+    M2A_ASSERT(!oob_gmem);
+
+    m2a_bo_release(oob_bo);
+    m2a_cmdbuf_release(cb);
+    m2a_bo_release(ib_bo);
+    m2a_bo_release(ds_bo);
+    m2a_bo_release(c_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p3_bo_pool_lru_and_large_best_fit(void) {
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+
+    struct m2a_device_config dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.bo_pool_max_bytes = 32ULL * 1024ULL * 1024ULL;
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, &dcfg, &dev) == M2A_OK);
+
+    /* 1. Fill pool with older 8 MiB BO + 20 MiB BO, then release 12 MiB BO pushing over 32 MiB.
+     * Global LRU must evict the older 8 MiB BO first instead of the hot 20 MiB BO. */
+    struct m2a_bo *b8 = NULL;
+    struct m2a_bo *b20 = NULL;
+    struct m2a_bo *b12 = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 8ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, true, &b8) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 20ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, true, &b20) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 12ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, true, &b12) == M2A_OK);
+    m2a_bo_release(b8);
+    m2a_bo_release(b20);
+    m2a_bo_release(b12);
+
+    struct m2a_bo_pool_stats ps;
+    memset(&ps, 0, sizeof(ps));
+    m2a_bo_pool_get_stats(dev, &ps);
+    M2A_ASSERT_EQ_U64(ps.evict_count, 1ULL);
+    M2A_ASSERT_EQ_U64(ps.pooled_bytes, 32ULL * 1024ULL * 1024ULL);
+
+    /* Re-allocating 20 MiB must be a pool hit (was not evicted!). */
+    uint64_t hits_before = ps.hit_count;
+    struct m2a_bo *b20_reuse = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 20ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, true, &b20_reuse) == M2A_OK);
+    m2a_bo_pool_get_stats(dev, &ps);
+    M2A_ASSERT_EQ_U64(ps.hit_count, hits_before + 1ULL);
+    m2a_bo_release(b20_reuse);
+
+    /* 2. >4 MiB best-fit reuse: 18 MiB request reuses pooled 20 MiB BO (<=25% slack). */
+    struct m2a_bo *b18 = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 18ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, true, &b18) == M2A_OK);
+    M2A_ASSERT(b18->alloc_size >= 18ULL * 1024ULL * 1024ULL);
+    m2a_bo_pool_get_stats(dev, &ps);
+    M2A_ASSERT_EQ_U64(ps.hit_count, hits_before + 2ULL);
+    m2a_bo_release(b18);
+
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p3_deferred_sysmem_demotion_and_oob(void) {
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+    const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
+
+    struct a7xx_tex_desc ctd;
+    memset(&ctd, 0, sizeof(ctd));
+    ctd.format = M2A_FMT_BGRA8_UNORM;
+    ctd.type = A7XX_TEX_TYPE_2D;
+    ctd.width = 512u;
+    ctd.height = 512u;
+    ctd.mip_levels = 1u;
+    ctd.array_layers = 1u;
+    ctd.samples = 1u;
+    ctd.usage_flags = M2A_TEX_USAGE_RENDER_TARGET;
+    struct a7xx_tex_layout c_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&c_l, &ctd, chip) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt_bo = NULL, *ib_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, c_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 262144ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, false, &ib_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_fbfetch_bindless_bin, sizeof(fs_fbfetch_bindless_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_fbfetch_bindless_bin), M2A_CACHE_CLEAN);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_BGRA8_UNORM;
+    pd.chip = chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+    struct a7xx_blend_desc bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.mrt_count = 1u;
+    bd.sample_mask = 0xffffu;
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid;
+    memset(&vid, 0, sizeof(vid));
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd;
+    memset(&dsd, 0, sizeof(dsd));
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+
+    /* Case 1: 1-draw AUTO tiled DONT_CARE + STORE no-DS pass demotes to Direct SYSMEM! */
+    struct m2a_cs cs;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    struct m2a_render_pass rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.width = 512u;
+    rp.height = 512u;
+    rp.color_count = 1u;
+    rp.colors[0].bo = rt_bo;
+    rp.colors[0].layout = &c_l;
+    rp.colors[0].format = M2A_FMT_BGRA8_UNORM;
+    rp.colors[0].load_op = A7XX_LOAD_DONT_CARE;
+    rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.colors[0].samples = 1u;
+    rp.mode_pref = A7XX_RP_MODE_AUTO;
+    rp.chip = chip;
+    rp.cs = &cs;
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    M2A_ASSERT(enc->use_gmem);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    M2A_ASSERT(a7xx_render_can_demote_sysmem(enc));
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+
+    const uint32_t *ib_w = (const uint32_t *)m2a_bo_cpu_map(ib_bo);
+    uint32_t ib_dw = m2a_cs_dwords(&cs);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_DIRECT_RENDER) == 1u);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_BIN_RESOLVE | M2A_A7XX_RM_USES_GMEM) == 0u);
+
+    /* Case 2: Small (<1.5M px) 6-draw AUTO tiled pass demotes; large (>=1.5M px) <=2 demotes, >2 stays GMEM. */
+    rp.width = 256u;
+    rp.height = 256u;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    for (uint32_t d = 0u; d < 6u; d++) {
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    }
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_OK);
+    M2A_ASSERT(a7xx_render_can_demote_sysmem(enc));
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    ib_dw = m2a_cs_dwords(&cs);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_DIRECT_RENDER) == 1u);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_BIN_RESOLVE | M2A_A7XX_RM_USES_GMEM) == 0u);
+
+    struct a7xx_tex_desc ltd;
+    memset(&ltd, 0, sizeof(ltd));
+    ltd.format = M2A_FMT_BGRA8_UNORM;
+    ltd.type = A7XX_TEX_TYPE_2D;
+    ltd.width = 1600u;
+    ltd.height = 1000u;
+    ltd.mip_levels = 1u;
+    ltd.array_layers = 1u;
+    ltd.samples = 1u;
+    ltd.usage_flags = M2A_TEX_USAGE_RENDER_TARGET;
+    struct a7xx_tex_layout large_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&large_l, &ltd, chip) == M2A_OK);
+    struct m2a_bo *large_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, large_l.total_size, M2A_BO_GPU_READ_WRITE, false, &large_bo) == M2A_OK);
+    rp.width = 1600u;
+    rp.height = 1000u;
+    rp.colors[0].bo = large_bo;
+    rp.colors[0].layout = &large_l;
+
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_OK);
+    M2A_ASSERT(a7xx_render_can_demote_sysmem(enc));
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    ib_dw = m2a_cs_dwords(&cs);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_DIRECT_RENDER) == 1u);
+
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    for (uint32_t d = 0u; d < 2u; d++) {
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    }
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_DRAWS);
+    M2A_ASSERT(!a7xx_render_can_demote_sysmem(enc));
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    ib_dw = m2a_cs_dwords(&cs);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_DIRECT_RENDER) == 0u);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_BIN_RESOLVE | M2A_A7XX_RM_USES_GMEM) >= 1u);
+    m2a_bo_release(large_bo);
+    rp.width = 512u;
+    rp.height = 512u;
+    rp.colors[0].bo = rt_bo;
+    rp.colors[0].layout = &c_l;
+
+    /* Case 3: LoadActionLoad demotes cleanly; FORCE_GMEM/has_ds/fb_fetch report expected reasons. */
+    rp.colors[0].load_op = A7XX_LOAD_LOAD;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_OK);
+    M2A_ASSERT(a7xx_render_can_demote_sysmem(enc));
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    ib_dw = m2a_cs_dwords(&cs);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_DIRECT_RENDER) == 1u);
+
+    rp.uses_fb_fetch = true;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    for (uint32_t d = 0u; d < 97u; d++) {
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    }
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_FB_FETCH);
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    rp.uses_fb_fetch = false;
+
+    rp.has_ds = true;
+    rp.ds.bo = rt_bo;
+    rp.ds.layout = &c_l;
+    rp.ds.format = M2A_FMT_D32_FLOAT;
+    rp.ds.depth_load_op = A7XX_LOAD_DONT_CARE;
+    rp.ds.depth_store_op = A7XX_STORE_DONT_CARE;
+    rp.ds.stencil_load_op = A7XX_LOAD_DONT_CARE;
+    rp.ds.stencil_store_op = A7XX_STORE_DONT_CARE;
+    rp.ds.separate_ds_store_ops = true;
+    rp.ds.samples = 1u;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_HAS_DS);
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    rp.has_ds = false;
+
+    /* Case 5: 0-draw LOAD_CLEAR + STORE_STORE tiled pass demotes to Direct SYSMEM (2D clear). */
+    rp.colors[0].load_op = A7XX_LOAD_CLEAR;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    M2A_ASSERT(enc->use_gmem);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_OK);
+    M2A_ASSERT(a7xx_render_can_demote_sysmem(enc));
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    ib_dw = m2a_cs_dwords(&cs);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_DIRECT_RENDER) == 1u);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_BIN_RESOLVE | M2A_A7XX_RM_USES_GMEM) == 0u);
+
+    /* Case 6: Memoryless attachment reports A7XX_DEMOTE_MSAA_MEMLESS. */
+    rp.colors[0].bo = NULL;
+    rp.colors[0].memoryless = true;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_MSAA_MEMLESS);
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    rp.colors[0].memoryless = false;
+    rp.colors[0].bo = rt_bo;
+
+    /* Case A: Dead memoryless attachment (MRT1 unwritten, STORE_DONT_CARE) allows SYSMEM demotion. */
+    rp.color_count = 2u;
+    rp.colors[0].load_op = A7XX_LOAD_DONT_CARE;
+    rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.colors[1].bo = NULL;
+    rp.colors[1].layout = NULL;
+    rp.colors[1].format = M2A_FMT_RGBA16_FLOAT;
+    rp.colors[1].load_op = A7XX_LOAD_DONT_CARE;
+    rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+    rp.colors[1].samples = 1u;
+    rp.colors[1].memoryless = true;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_OK);
+    struct a7xx_rp_end_stats rp_stats;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &rp_stats) == M2A_OK);
+    M2A_ASSERT(!rp_stats.used_gmem);
+    ib_dw = m2a_cs_dwords(&cs);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_DIRECT_RENDER) == 1u);
+
+    /* Case B: 0-draw memoryless-only discard pass is completely elided (0 PM4 dwords). */
+    rp.color_count = 1u;
+    rp.colors[0].bo = NULL;
+    rp.colors[0].memoryless = true;
+    rp.colors[0].load_op = A7XX_LOAD_CLEAR;
+    rp.colors[0].store_op = A7XX_STORE_DONT_CARE;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &rp_stats) == M2A_OK);
+    M2A_ASSERT(rp_stats.noop_skipped);
+    M2A_ASSERT(!rp_stats.used_gmem);
+    M2A_ASSERT_EQ_U64(m2a_cs_dwords(&cs), 0u);
+
+    /* Case C: 1800x2880 fb_fetch with 2 dead memoryless attachments shrinks 35 -> 8 tiles & repacks fb_desc. */
+    struct a7xx_tex_desc fb_td;
+    memset(&fb_td, 0, sizeof(fb_td));
+    fb_td.format = M2A_FMT_BGRA8_UNORM;
+    fb_td.type = A7XX_TEX_TYPE_2D;
+    fb_td.width = 1800u;
+    fb_td.height = 2880u;
+    fb_td.mip_levels = 1u;
+    fb_td.array_layers = 1u;
+    fb_td.samples = 1u;
+    fb_td.usage_flags = M2A_TEX_USAGE_RENDER_TARGET;
+    struct a7xx_tex_layout fb_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&fb_l, &fb_td, chip) == M2A_OK);
+    struct m2a_bo *fb_rt_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, fb_l.total_size, M2A_BO_GPU_READ_WRITE, false, &fb_rt_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc fb_pd = pd;
+    fb_pd.mrt_count = 3u;
+    fb_pd.mrt_formats[0] = M2A_FMT_BGRA8_UNORM;
+    fb_pd.mrt_formats[1] = M2A_FMT_RGBA16_FLOAT;
+    fb_pd.mrt_formats[2] = M2A_FMT_R32_FLOAT;
+    fb_pd.fs.uses_fb_fetch = true;
+    fb_pd.fs.fbfetch_mrt_mask = 0x1u;
+    struct a7xx_graphics_pipeline fb_pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&fb_pipe, &fb_pd) == M2A_OK);
+    M2A_ASSERT_EQ_U64(fb_pipe.written_mrt_mask, 0x1u);
+
+    struct m2a_render_pass fb_rp;
+    memset(&fb_rp, 0, sizeof(fb_rp));
+    fb_rp.width = 1800u;
+    fb_rp.height = 2880u;
+    fb_rp.color_count = 3u;
+    fb_rp.colors[0].bo = fb_rt_bo;
+    fb_rp.colors[0].layout = &fb_l;
+    fb_rp.colors[0].format = M2A_FMT_BGRA8_UNORM;
+    fb_rp.colors[0].load_op = A7XX_LOAD_DONT_CARE;
+    fb_rp.colors[0].store_op = A7XX_STORE_STORE;
+    fb_rp.colors[0].samples = 1u;
+    fb_rp.colors[1].format = M2A_FMT_RGBA16_FLOAT;
+    fb_rp.colors[1].load_op = A7XX_LOAD_DONT_CARE;
+    fb_rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+    fb_rp.colors[1].samples = 1u;
+    fb_rp.colors[1].memoryless = true;
+    fb_rp.colors[2].format = M2A_FMT_R32_FLOAT;
+    fb_rp.colors[2].load_op = A7XX_LOAD_DONT_CARE;
+    fb_rp.colors[2].store_op = A7XX_STORE_DONT_CARE;
+    fb_rp.colors[2].samples = 1u;
+    fb_rp.colors[2].memoryless = true;
+    fb_rp.uses_fb_fetch = true;
+    fb_rp.mode_pref = A7XX_RP_MODE_AUTO;
+    fb_rp.chip = chip;
+    fb_rp.cs = &cs;
+
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &fb_rp, &enc) == M2A_OK);
+    M2A_ASSERT_EQ_U64(enc->gmem.nbins, 35u);
+    a7xx_render_bind_pipeline(enc, &fb_pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    for (uint32_t d = 0u; d < 25u; d++) {
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    }
+    M2A_ASSERT(enc->fb_desc_bo != NULL);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_FB_FETCH);
+    const uint32_t *fb_desc_w =
+        (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->fb_desc_bo) + enc->fb_desc_off);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &rp_stats) == M2A_OK);
+    M2A_ASSERT(rp_stats.used_gmem);
+    M2A_ASSERT_EQ_U64(rp_stats.orig_nbins, 35u);
+    M2A_ASSERT_EQ_U64(rp_stats.final_nbins, 8u);
+    M2A_ASSERT_EQ_U64(rp_stats.pruned_memless_count, 2u);
+    M2A_ASSERT_EQ_U64(((fb_desc_w[2] >> 7) & 0x3fffffu), 480u * 4u);
+    M2A_ASSERT_EQ_U64(fb_desc_w[16 + 4], 0u);
+    M2A_ASSERT_EQ_U64(fb_desc_w[32 + 4], 0u);
+
+    /* Case D: Small (<1.5M px) single-live-MRT AUTO fb_fetch (<=96 draws, <=8 fb_fetch draws) demotes to SYSMEM,
+     * repacks SYSMEM fb_desc, and uses FLUSH_PER_OVERLAP (gid=10 M2A_A7XX_DS_ALL) with 0 SW barriers;
+     * >=1.5M px (1800x2880), 2 live MRTs, or >8 fb_fetch draws stay in GMEM (A7XX_DEMOTE_FB_FETCH). */
+    struct a7xx_tex_desc fb_sm_td = fb_td;
+    fb_sm_td.width = 512u;
+    fb_sm_td.height = 512u;
+    struct a7xx_tex_layout fb_sm_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&fb_sm_l, &fb_sm_td, chip) == M2A_OK);
+    struct m2a_render_pass fb_sm_rp = fb_rp;
+    fb_sm_rp.width = 512u;
+    fb_sm_rp.height = 512u;
+    fb_sm_rp.colors[0].layout = &fb_sm_l;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &fb_sm_rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &fb_pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_OK);
+    M2A_ASSERT(enc->fb_desc_bo != NULL);
+    const uint32_t *dcs_d_w = (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->draw_cs_bo) + enc->draw_cs_off);
+    uint32_t dcs_d_dw = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_d_w, dcs_d_dw, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_d_w, dcs_d_dw, M2A_VGT_CCU_INVALIDATE_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_d_w, dcs_d_dw, M2A_VGT_CACHE_FLUSH7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_d_w, dcs_d_dw, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_d_w, dcs_d_dw, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+    fb_desc_w =
+        (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->fb_desc_bo) + enc->fb_desc_off);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &rp_stats) == M2A_OK);
+    M2A_ASSERT(!rp_stats.used_gmem);
+    M2A_ASSERT_EQ_U64(rp_stats.fb_raw_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(rp_stats.fb_war_barriers, 0ULL);
+    M2A_ASSERT((fb_desc_w[0] & 0x3u) != A7XX_TILE_2);
+    ib_dw = m2a_cs_dwords(&cs);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_DIRECT_RENDER) == 1u);
+    M2A_ASSERT(gmem_cs_count_pkt7_val(ib_w, ib_dw, M2A_CP_SET_MARKER, 0xffu,
+                                      M2A_A7XX_RM_BIN_RESOLVE | M2A_A7XX_RM_USES_GMEM) == 0u);
+
+    /* Sub-check (GPU v2): 1800x2880 single-live-MRT AUTO fb_fetch with 28 draws (2 fb_fetch draws)
+     * now ALSO stays in GMEM (A7XX_DEMOTE_FB_FETCH) alongside 58 draws (3 fb_fetch). */
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &fb_rp, &enc) == M2A_OK);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    for (uint32_t d = 0u; d < 26u; d++) {
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    }
+    a7xx_render_bind_pipeline(enc, &fb_pipe);
+    for (uint32_t d = 0u; d < 2u; d++) {
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    }
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_FB_FETCH);
+    M2A_ASSERT(!enc->fbfetch_demote_possible);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &rp_stats) == M2A_OK);
+    M2A_ASSERT(rp_stats.used_gmem);
+
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &fb_rp, &enc) == M2A_OK);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    for (uint32_t d = 0u; d < 55u; d++) {
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    }
+    a7xx_render_bind_pipeline(enc, &fb_pipe);
+    for (uint32_t d = 0u; d < 3u; d++) {
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    }
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_FB_FETCH);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &rp_stats) == M2A_OK);
+    M2A_ASSERT(rp_stats.used_gmem);
+
+    fb_rp.color_count = 2u;
+    fb_rp.colors[1].memoryless = false;
+    fb_rp.colors[1].bo = fb_rt_bo;
+    fb_rp.colors[1].layout = &fb_l;
+    fb_rp.colors[1].format = M2A_FMT_BGRA8_UNORM;
+    fb_rp.colors[1].store_op = A7XX_STORE_STORE;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &fb_rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &fb_pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    const uint32_t *dcs_2_w = (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->draw_cs_bo) + enc->draw_cs_off);
+    uint32_t dcs_2_dw = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_2_w, dcs_2_dw, M2A_VGT_CACHE_FLUSH7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_2_w, dcs_2_dw, M2A_VGT_CCU_INVALIDATE_COLOR), 0ULL);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_FB_FETCH);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &rp_stats) == M2A_OK);
+    M2A_ASSERT(rp_stats.used_gmem);
+
+    /* Sub-check: 1 backed + 1 live memoryless (w=3, r=3) clears fbfetch_demote_possible on draw 0
+     * and emits 0 M2A_VGT_CACHE_FLUSH7 across back-to-back draws. */
+    struct a7xx_graphics_pipeline_desc fb2_pd = fb_pd;
+    fb2_pd.mrt_count = 2u;
+    fb2_pd.fs.mrt_regid[1] = fb2_pd.fs.mrt_regid[0];
+    fb2_pd.fs.fbfetch_mrt_mask = 0x3u;
+    struct a7xx_graphics_pipeline fb2_pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&fb2_pipe, &fb2_pd) == M2A_OK);
+    M2A_ASSERT_EQ_U64(fb2_pipe.written_mrt_mask, 0x3u);
+    struct a7xx_blend_desc fb2_bd = bd;
+    fb2_bd.mrt_count = 2u;
+    fb2_bd.attachments[1].write_mask = 0xfu;
+    struct a7xx_blend_cso fb2_blend;
+    M2A_ASSERT(a7xx_blend_cso_bake(&fb2_blend, &fb2_bd) == M2A_OK);
+    fb_rp.colors[1].memoryless = true;
+    fb_rp.colors[1].bo = NULL;
+    fb_rp.colors[1].layout = NULL;
+    fb_rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+    M2A_ASSERT(m2a_cs_init(&cs, ib_bo) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &fb_rp, &enc) == M2A_OK);
+    M2A_ASSERT(enc->fbfetch_demote_possible);
+    a7xx_render_bind_pipeline(enc, &fb2_pipe);
+    a7xx_render_bind_blend(enc, &fb2_blend);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    M2A_ASSERT(!enc->fbfetch_demote_possible);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    const uint32_t *dcs_m_w = (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->draw_cs_bo) + enc->draw_cs_off);
+    uint32_t dcs_m_dw = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_m_w, dcs_m_dw, M2A_VGT_CACHE_FLUSH7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_m_w, dcs_m_dw, M2A_VGT_CCU_INVALIDATE_COLOR), 0ULL);
+    M2A_ASSERT(a7xx_render_demote_reason(enc) == A7XX_DEMOTE_MSAA_MEMLESS);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &rp_stats) == M2A_OK);
+    M2A_ASSERT(rp_stats.used_gmem);
+    m2a_bo_release(fb_rt_bo);
+
+    memset(&rp.colors[1], 0, sizeof(rp.colors[1]));
+    rp.color_count = 1u;
+    rp.colors[0].memoryless = false;
+    rp.colors[0].bo = rt_bo;
+    rp.colors[0].store_op = A7XX_STORE_STORE;
+
+    /* Case 4: Linear resolve_bo OOB falls back to SYSMEM + raw linear blit OOB rejected. */
+    struct m2a_bo *small_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_WRITE, false, &small_bo) == M2A_OK);
+    struct m2a_blit_op oob_blit;
+    memset(&oob_blit, 0, sizeof(oob_blit));
+    oob_blit.kind = A7XX_BLIT_CLEAR_COLOR;
+    oob_blit.chip = chip;
+    oob_blit.dst_bo = small_bo;
+    oob_blit.dst_offset = 0ULL;
+    oob_blit.dst_format = M2A_FMT_BGRA8_UNORM;
+    oob_blit.dst_pitch = 1024u;
+    oob_blit.width = 256u;
+    oob_blit.height = 5u; /* 4*1024 + 256*4 = 5120 > 4096 */
+    M2A_ASSERT(a7xx_blit_emit_cs(&cs, NULL, &oob_blit) == M2A_ERR_INVALID_ARG);
+
+    m2a_bo_release(small_bo);
+    m2a_cmdbuf_release(cb);
+    m2a_bo_release(ib_bo);
+    m2a_bo_release(rt_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p5vis3_war_barrier_and_rgb10a2_2d_ifmt(void) {
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device_config dcfg = {0};
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, &dcfg, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+    const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *vb_bo = NULL;
+    struct m2a_bo *rt_bo = NULL, *lin_src = NULL, *lin_dst = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, false, &vb_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(vb_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_layout rt_l;
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA16_FLOAT, .type = A7XX_TEX_TYPE_2D,
+        .width = 64u, .height = 64u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET | M2A_TEX_USAGE_SHADER_READ | M2A_TEX_USAGE_ALLOW_UBWC,
+    };
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_l, &td, chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 110592ULL, M2A_BO_GPU_READ_WRITE, false, &lin_src) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 110592ULL, M2A_BO_GPU_READ_WRITE, false, &lin_dst) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.prim_type = A7XX_PRIM_TRISTRIP;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA16_FLOAT;
+    pd.chip = chip;
+
+    struct a7xx_graphics_pipeline pipe_nofb, pipe_fb;
+    pd.fs.uses_fb_fetch = false;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_nofb, &pd) == M2A_OK);
+    pd.fs.uses_fb_fetch = true;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_fb, &pd) == M2A_OK);
+
+    struct a7xx_rasterizer_cso rast_cso;
+    struct a7xx_blend_cso blend_cso;
+    struct a7xx_depth_stencil_cso ds_cso;
+    struct a7xx_viewport_scissor_cso vp_cso;
+    struct a7xx_vertex_input_cso vi_cso;
+    struct a7xx_rasterizer_desc rd = {.cull_mode = A7XX_CULL_NONE, .polygon_mode = A7XX_POLY_FILL, .line_width = 1.0f};
+    struct a7xx_blend_desc bd = {.mrt_count = 1u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+    vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 64u, 64u};
+    struct a7xx_vertex_input_desc vid = {.binding_count = 1u, .attrib_count = 2u};
+    vid.bindings[0].stride = 32u;
+    vid.attribs[0] = (struct a7xx_vertex_attrib_desc){0u, 0u, M2A_FMT_RGBA32_FLOAT, 0u};
+    vid.attribs[1] = (struct a7xx_vertex_attrib_desc){1u, 0u, M2A_FMT_RGBA32_FLOAT, 16u};
+    M2A_ASSERT(a7xx_rasterizer_cso_bake(&rast_cso, &rd) == M2A_OK);
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+
+    struct m2a_render_pass rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.width = 64u;
+    rp.height = 64u;
+    rp.color_count = 1u;
+    rp.colors[0].bo = rt_bo;
+    rp.colors[0].layout = &rt_l;
+    rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+    rp.colors[0].load_op = A7XX_LOAD_CLEAR;
+    rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.uses_fb_fetch = true;
+    rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+    rp.chip = chip;
+
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_rasterizer(enc, &rast_cso);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+
+    /* Draw 0 (fb=0) -> Draw 1 (fb=1) -> Draw 2 (fb=0 WAR write): pure GMEM emits 0 RAW/WAR WFIs,
+     * keeping Draw 0 at NO_FLUSH and emitting gid=10 FLUSH_PER_OVERLAP on WAR Draw 2. */
+    a7xx_render_bind_pipeline(enc, &pipe_nofb);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+    a7xx_render_draw(enc, 4u, 1u, 0u, 0u);
+
+    a7xx_render_bind_pipeline(enc, &pipe_fb);
+    a7xx_render_draw(enc, 4u, 1u, 0u, 0u);
+    uint32_t dw_after_d1 = m2a_cs_dwords(&enc->draw_cs);
+
+    a7xx_render_bind_pipeline(enc, &pipe_nofb);
+    a7xx_render_draw(enc, 4u, 1u, 0u, 0u);
+    const uint32_t *dcs_w = (const uint32_t *)m2a_bo_cpu_map(enc->draw_cs_bo);
+    uint32_t dw_after_d2 = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w, dw_after_d2, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w, dw_after_d2, M2A_VGT_CCU_INVALIDATE_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w, dw_after_d2, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w, dw_after_d2, M2A_CP_WAIT_MEM_WRITES), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w, dw_after_d1, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w, dw_after_d2, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+    M2A_ASSERT(cs_has_set_draw_state_gid(dcs_w + dw_after_d1, dw_after_d2 - dw_after_d1, 10u, M2A_A7XX_DS_GMEM));
+    struct a7xx_rp_end_stats end_st_5366;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &end_st_5366) == M2A_OK);
+    M2A_ASSERT_EQ_U64(end_st_5366.fb_raw_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(end_st_5366.fb_war_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(end_st_5366.gmem_nf_draws, 1ULL);
+    M2A_ASSERT_EQ_U64(end_st_5366.gmem_ov_draws, 1ULL);
+
+    /* RGB10A2_UNORM linear->linear 2D blit: RB_2D_BLIT_CNTL.ifmt=3 (FLOAT16), SP_2D_DST_FORMAT=98. */
+    struct m2a_bo *blit_cs_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED,
+                            true, &blit_cs_bo) == M2A_OK);
+    struct m2a_cs bcs;
+    M2A_ASSERT(m2a_cs_init(&bcs, blit_cs_bo) == M2A_OK);
+    struct m2a_blit_op bop;
+    memset(&bop, 0, sizeof(bop));
+    bop.kind = A7XX_BLIT_COPY_TEX;
+    bop.chip = chip;
+    bop.cs = &bcs;
+    bop.src_bo = lin_src;
+    bop.src_format = M2A_FMT_RGB10A2_UNORM;
+    bop.src_pitch = 768u;
+    bop.dst_bo = lin_dst;
+    bop.dst_format = M2A_FMT_RGB10A2_UNORM;
+    bop.dst_pitch = 768u;
+    bop.width = 138u;
+    bop.height = 138u;
+    bop.flush_after = true;
+    a7xx_hw_emit_blit(cb, &bop);
+
+    const uint32_t *bw = (const uint32_t *)m2a_bo_cpu_map(blit_cs_bo);
+    uint32_t bdw = m2a_cs_dwords(&bcs);
+    uint32_t rb_blit_cntl = 0u, sp_dst_fmt = 0u;
+    M2A_ASSERT(gmem_cs_find_pkt4(bw, bdw, M2A_REG_A7XX_RB_2D_BLIT_CNTL, &rb_blit_cntl));
+    M2A_ASSERT_EQ_U64((rb_blit_cntl >> 24) & 0x1fu, 3ULL);
+    M2A_ASSERT(gmem_cs_find_pkt4(bw, bdw, M2A_REG_A7XX_SP_2D_DST_FORMAT, &sp_dst_fmt));
+    M2A_ASSERT_EQ_U64((sp_dst_fmt >> 3) & 0xffu, 98ULL);
+    m2a_bo_sync_cache(blit_cs_bo, 0ULL, (uint64_t)bdw * 4ULL, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_cmdbuf_add_ib(cb, blit_cs_bo, bdw) == M2A_OK);
+
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, NULL) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_bo_release(blit_cs_bo);
+    m2a_cmdbuf_release(cb);
+    m2a_bo_release(vb_bo);
+    m2a_bo_release(lin_dst);
+    m2a_bo_release(lin_src);
+    m2a_bo_release(rt_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_linear_rgba16f_pitch_wrap_forces_sysmem(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    struct m2a_bo rt_bo;
+    memset(&rt_bo, 0, sizeof(rt_bo));
+    rt_bo.iova = 0x18000000ULL;
+    rt_bo.alloc_size = 151552ULL; /* 136 rows * 1088 B = 147968 B aligned to 4K, NO BO tail OOB! */
+
+    /* 1. Linear 136x136 RGBA16F with explicit_pitch=1088 (< align_up(136,16)*8 = 1152):
+     * MUST reject GMEM in AUTO mode because RB_BLIT store writes 16-pixel-aligned rows and wraps. */
+    struct a7xx_tex_desc td_wrap;
+    memset(&td_wrap, 0, sizeof(td_wrap));
+    td_wrap.format = M2A_FMT_RGBA16_FLOAT;
+    td_wrap.type = A7XX_TEX_TYPE_2D;
+    td_wrap.width = 136u;
+    td_wrap.height = 136u;
+    td_wrap.depth = 1u;
+    td_wrap.mip_levels = 1u;
+    td_wrap.array_layers = 1u;
+    td_wrap.samples = 1u;
+    td_wrap.usage_flags = M2A_TEX_USAGE_RENDER_TARGET | M2A_TEX_USAGE_LINEAR;
+    td_wrap.explicit_pitch = 1088u;
+    struct a7xx_tex_layout l_wrap;
+    M2A_ASSERT(a7xx_tex_layout_init(&l_wrap, &td_wrap, &chip) == M2A_OK);
+
+    struct m2a_render_pass pass;
+    memset(&pass, 0, sizeof(pass));
+    pass.width = 136u;
+    pass.height = 136u;
+    pass.color_count = 1u;
+    pass.colors[0].bo = &rt_bo;
+    pass.colors[0].layout = &l_wrap;
+    pass.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+    pass.colors[0].pitch = 1088u;
+    pass.colors[0].load_op = A7XX_LOAD_CLEAR;
+    pass.colors[0].store_op = A7XX_STORE_STORE;
+    pass.colors[0].samples = 1u;
+    pass.chip = &chip;
+    pass.mode_pref = A7XX_RP_MODE_AUTO;
+    pass.uses_fb_fetch = false; /* linear_gmem_store_oob still rejects GMEM even with WANT_GMEM */
+    pass.force_hw_binning = true;
+
+    bool use_gmem = true;
+    struct a7xx_gmem_config cfg;
+    M2A_ASSERT(a7xx_render_plan_gmem(&pass, &chip, &use_gmem, &cfg) == M2A_OK);
+    M2A_ASSERT(!use_gmem);
+
+    /* 2. With pitch=1152 (>= 144*8) and sufficient alloc_size, GMEM is permitted. */
+    struct a7xx_tex_desc td_ok = td_wrap;
+    td_ok.explicit_pitch = 1152u;
+    struct a7xx_tex_layout l_ok;
+    M2A_ASSERT(a7xx_tex_layout_init(&l_ok, &td_ok, &chip) == M2A_OK);
+    rt_bo.alloc_size = 159744ULL; /* 136 * 1152 = 156672 -> page aligned */
+    pass.colors[0].layout = &l_ok;
+    pass.colors[0].pitch = 1152u;
+    use_gmem = false;
+    M2A_ASSERT(a7xx_render_plan_gmem(&pass, &chip, &use_gmem, &cfg) == M2A_OK);
+    M2A_ASSERT(use_gmem);
+
+    /* 3. Linear LOAD_LOAD with ay-aligned end_bytes > alloc_size MUST reject GMEM even with STORE_DONT_CARE. */
+    struct a7xx_tex_desc td_load = td_ok;
+    td_load.height = 133u; /* ay = align_up(133, 4) = 136 */
+    struct a7xx_tex_layout l_load;
+    M2A_ASSERT(a7xx_tex_layout_init(&l_load, &td_load, &chip) == M2A_OK);
+    rt_bo.alloc_size = (uint64_t)133u * 1152ULL; /* < (136 - 1)*1152 + 1152 */
+    pass.height = 133u;
+    pass.colors[0].layout = &l_load;
+    pass.colors[0].load_op = A7XX_LOAD_LOAD;
+    pass.colors[0].store_op = A7XX_STORE_DONT_CARE;
+    use_gmem = true;
+    M2A_ASSERT(a7xx_render_plan_gmem(&pass, &chip, &use_gmem, &cfg) == M2A_OK);
+    M2A_ASSERT(!use_gmem);
+}
+
+static bool cs_has_set_draw_state_gid(const uint32_t *words, uint32_t count,
+                                      uint32_t gid, uint32_t enable_mask) {
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t pkt = words[i];
+        if ((pkt & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            i += (pkt & 0x7fu);
+        } else if ((pkt & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            uint32_t n = pkt & 0x3fffu;
+            uint32_t op = (pkt >> 16) & 0x7fu;
+            if (op == M2A_CP_SET_DRAW_STATE) {
+                for (uint32_t j = 1u; j + 2u <= n && i + j < count; j += 3u) {
+                    uint32_t hdr = words[i + j];
+                    uint32_t g = (hdr >> 24) & 0x1fu;
+                    uint32_t mask = (hdr >> 20) & 0x7u;
+                    if (g == gid && mask == enable_mask) {
+                        return true;
+                    }
+                }
+            }
+            i += n;
+        }
+    }
+    return false;
+}
+
+static void test_p5e_fbfetch_mrt_mask_per_mrt_barriers(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 65536ULL, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 64u, .height = 64u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt0_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td, &chip) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd_w1, pd_fb0, pd_w0;
+    memset(&pd_w1, 0, sizeof(pd_w1));
+    fill_vs_pos_col_desc(&pd_w1.vs, vs_bo, 0ULL);
+    fill_fs_col_desc(&pd_w1.fs, fs_bo, 0ULL);
+    pd_w1.fs.mrt_regid[0] = M2A_A7XX_REG_INVALID;
+    pd_w1.fs.mrt_regid[1] = 0u;
+    pd_w1.prim_type = A7XX_PRIM_TRILIST;
+    pd_w1.mrt_count = 2u;
+    pd_w1.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd_w1.mrt_formats[1] = M2A_FMT_RGBA16_FLOAT;
+    pd_w1.chip = &chip;
+
+    pd_fb0 = pd_w1;
+    pd_fb0.fs.mrt_regid[0] = 0u;
+    pd_fb0.fs.mrt_regid[1] = M2A_A7XX_REG_INVALID;
+    pd_fb0.fs.uses_fb_fetch = true;
+    pd_fb0.fs.fbfetch_mrt_mask = 0x1u;
+
+    pd_w0 = pd_w1;
+    pd_w0.fs.mrt_regid[0] = 0u;
+    pd_w0.fs.mrt_regid[1] = M2A_A7XX_REG_INVALID;
+    pd_w0.fs.uses_fb_fetch = false;
+
+    struct a7xx_graphics_pipeline pipe_w1, pipe_fb0, pipe_w0;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_w1, &pd_w1) == M2A_OK);
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_fb0, &pd_fb0) == M2A_OK);
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_w0, &pd_w0) == M2A_OK);
+    M2A_ASSERT_EQ_U64(pipe_w1.written_mrt_mask, 0x2u);
+    M2A_ASSERT_EQ_U64(pipe_fb0.fbfetch_mrt_mask, 0x1u);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 2u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    bd.attachments[1].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    struct m2a_render_pass rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.width = 64u; rp.height = 64u; rp.color_count = 2u;
+    rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+    rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.colors[1].format = M2A_FMT_RGBA16_FLOAT;
+    rp.colors[1].load_op = A7XX_LOAD_DONT_CARE; rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+    rp.colors[1].memoryless = true;
+    rp.uses_fb_fetch = true;
+    rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+    rp.chip = &chip;
+
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+
+    /* Pure GMEM (FORCE_GMEM, b39 surgical gid=10 WAR): 0 RAW/WAR WFIs,
+     * Draw 2 (w1) non-conflicting stays NO_FLUSH, Draw 3 (w0) emits gid=10, Draw 4 (fb0) disables gid=10. */
+    a7xx_render_bind_pipeline(enc, &pipe_w1);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    a7xx_render_bind_pipeline(enc, &pipe_fb0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    a7xx_render_bind_pipeline(enc, &pipe_w1);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw_after_w1 = m2a_cs_dwords(&enc->draw_cs);
+    a7xx_render_bind_pipeline(enc, &pipe_w0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw_after_w0 = m2a_cs_dwords(&enc->draw_cs);
+    a7xx_render_bind_pipeline(enc, &pipe_fb0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    const uint32_t *dcs_w = (const uint32_t *)m2a_bo_cpu_map(enc->draw_cs_bo);
+    uint32_t dw_after_d5 = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w, dw_after_d5, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w, dw_after_d5, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w, dw_after_d5, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+    M2A_ASSERT(!cs_has_set_draw_state_gid(dcs_w, dw_after_w1, 10u, M2A_A7XX_DS_GMEM));
+    M2A_ASSERT(cs_has_set_draw_state_gid(dcs_w + dw_after_w1, dw_after_w0 - dw_after_w1, 10u, M2A_A7XX_DS_GMEM));
+
+    struct a7xx_rp_end_stats st;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.fbfetch_mrt_mask, 0x1ULL);
+    M2A_ASSERT_EQ_U64(st.fb_raw_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(st.fb_war_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(st.gmem_nf_draws, 2ULL);
+    M2A_ASSERT_EQ_U64(st.gmem_ov_draws, 1ULL);
+    m2a_cmdbuf_release(cb);
+
+    /* Sub-check (r65 speculative GMEM DS_GMEM + r57 SYSMEM fallback): demotable AUTO emits
+     * gid=10 with DS_GMEM only (ignored in SYSMEM, never DS_ALL), keeps 1 SYSMEM RAW barrier
+     * for w0 -> fb0, elides RAW/WAR for consecutive fb0 -> fb0, and keeps 1 WAR WFI for fb0 -> w0. */
+    struct m2a_cmdbuf *cb2 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb2) == M2A_OK);
+    struct m2a_render_pass rp2 = rp;
+    rp2.color_count = 1u;
+    rp2.mode_pref = A7XX_RP_MODE_AUTO;
+    rp2.uses_fb_fetch = true;
+    rp2.chip = &chip;
+    M2A_ASSERT(a7xx_render_pass_begin(cb2, &rp2, &enc) == M2A_OK);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_pipeline(enc, &pipe_w0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    a7xx_render_bind_pipeline(enc, &pipe_fb0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw_fb1 = m2a_cs_dwords(&enc->draw_cs);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw_fb2 = m2a_cs_dwords(&enc->draw_cs);
+    a7xx_render_bind_pipeline(enc, &pipe_w0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    const uint32_t *dcs_auto_w = (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->draw_cs_bo) + enc->draw_cs_off);
+    uint32_t dw_auto_all = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT(cs_has_set_draw_state_gid(dcs_auto_w, dw_auto_all, 10u, M2A_A7XX_DS_GMEM));
+    M2A_ASSERT(!cs_has_set_draw_state_gid(dcs_auto_w, dw_auto_all, 10u, M2A_A7XX_DS_ALL));
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_auto_w, dw_fb1, M2A_VGT_CCU_CLEAN_COLOR), 1ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_auto_w, dw_fb1, M2A_VGT_CACHE_INVALIDATE7), 1ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_auto_w, dw_fb1, M2A_VGT_CCU_INVALIDATE_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_auto_w, dw_fb1, M2A_VGT_CACHE_FLUSH7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_auto_w + dw_fb1, dw_fb2 - dw_fb1, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_auto_w + dw_fb1, dw_fb2 - dw_fb1, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_auto_w + dw_fb1, dw_fb2 - dw_fb1, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(!st.used_gmem);
+    M2A_ASSERT_EQ_U64(st.fb_raw_barriers, 1ULL);
+    M2A_ASSERT_EQ_U64(st.fb_war_barriers, 1ULL);
+
+    /* Sub-check B: lazy fb_fetch (pass->uses_fb_fetch=false) emits 1 catch-up SYSMEM RAW barrier
+     * on w0 -> fb0, 0 on fb0 -> fb0, and 1 WAR WFI on fb0 -> w0. */
+    rp2.uses_fb_fetch = false;
+    M2A_ASSERT(a7xx_render_pass_begin(cb2, &rp2, &enc) == M2A_OK);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_pipeline(enc, &pipe_w0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw_l0 = m2a_cs_dwords(&enc->draw_cs);
+    a7xx_render_bind_pipeline(enc, &pipe_fb0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw_l1 = m2a_cs_dwords(&enc->draw_cs);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw_l2 = m2a_cs_dwords(&enc->draw_cs);
+    a7xx_render_bind_pipeline(enc, &pipe_w0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw_l3 = m2a_cs_dwords(&enc->draw_cs);
+    const uint32_t *dcs_lazy_w = (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->draw_cs_bo) + enc->draw_cs_off);
+    M2A_ASSERT(!cs_has_set_draw_state_gid(dcs_lazy_w, dw_l3, 10u, M2A_A7XX_DS_GMEM));
+    M2A_ASSERT(!cs_has_set_draw_state_gid(dcs_lazy_w, dw_l3, 10u, M2A_A7XX_DS_ALL));
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_lazy_w + dw_l0, dw_l1 - dw_l0, M2A_VGT_CCU_CLEAN_COLOR), 1ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_lazy_w + dw_l0, dw_l1 - dw_l0, M2A_VGT_CACHE_INVALIDATE7), 1ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_lazy_w + dw_l0, dw_l1 - dw_l0, M2A_VGT_CCU_INVALIDATE_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_lazy_w + dw_l0, dw_l1 - dw_l0, M2A_VGT_CACHE_FLUSH7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_lazy_w + dw_l1, dw_l2 - dw_l1, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_lazy_w + dw_l2, dw_l3 - dw_l2, M2A_CP_WAIT_FOR_IDLE), 1ULL);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(!st.used_gmem);
+    M2A_ASSERT_EQ_U64(st.fb_raw_barriers, 1ULL);
+    M2A_ASSERT_EQ_U64(st.fb_war_barriers, 1ULL);
+
+    m2a_cmdbuf_release(cb2);
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p5g_auto_hw_binning_with_dead_memless_pruning_and_cached_vsc(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    m2a_bo_sync_cache(vs_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 1800u, .height = 2880u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET | M2A_TEX_USAGE_ALLOW_UBWC,
+    };
+    struct a7xx_tex_layout rt0_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.fs.mrt_regid[0] = 0u;
+    pd.fs.mrt_regid[1] = M2A_A7XX_REG_INVALID;
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 2u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd.mrt_formats[1] = M2A_FMT_RGBA16_FLOAT;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 2u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    bd.attachments[1].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    /* Case 1 & 2: 2 back-to-back 16-draw passes reuse same cached q->vsc_bo and prune dead memless MRT1. */
+    struct m2a_bo *vsc0 = NULL, *vsc1 = NULL;
+    uint32_t *ib_words = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    M2A_ASSERT(ib_words != NULL);
+    for (uint32_t iter = 0u; iter < 2u; iter++) {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 2u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.colors[1].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[1].load_op = A7XX_LOAD_DONT_CARE; rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+        rp.colors[1].memoryless = true;
+        rp.auto_hw_binning = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        if (iter == 0u) {
+            rp.cs = &ext_cs;
+        }
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        for (uint32_t d = 0u; d < 16u; d++) {
+            a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        }
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.used_hw_binning);
+        M2A_ASSERT(st.pruned_memless_count == 1u);
+        M2A_ASSERT(st.final_nbins < st.orig_nbins && st.final_nbins >= 8u);
+        if (iter == 0u) {
+            uint32_t dw = m2a_cs_dwords(&ext_cs);
+            M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_words, dw, M2A_CP_SET_BIN_DATA5_OFFSET),
+                              st.final_nbins);
+            M2A_ASSERT(gmem_cs_has_pkt4(ib_words, dw, M2A_REG_A7XX_VSC_BIN_SIZE));
+        }
+
+        struct m2a_bo *cur_vsc = NULL;
+        M2A_ASSERT(m2a_queue_acquire_vsc_bo(q, 4096ULL, &cur_vsc) == M2A_OK && cur_vsc != NULL);
+        if (iter == 0u) {
+            vsc0 = cur_vsc;
+        } else {
+            vsc1 = cur_vsc;
+        }
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+        m2a_cmdbuf_release(cb);
+    }
+    M2A_ASSERT(vsc0 != NULL && vsc0 == vsc1);
+    m2a_bo_release(vsc0);
+    m2a_bo_release(vsc1);
+
+    /* Case 3: 1-draw pass with auto_hw_binning skips VSC HW binning. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 1u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.auto_hw_binning = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && !st.used_hw_binning);
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_words, dw, M2A_CP_SET_BIN_DATA5_OFFSET), 0u);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SET_VISIBILITY_OVERRIDE, 0x1u, 0x1u),
+                          1u);
+        m2a_cmdbuf_release(cb);
+    }
+    free(ib_words);
+
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_vsc_empty_bin_cond_load_store(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    m2a_bo_sync_cache(vs_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 1800u, .height = 2880u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET | M2A_TEX_USAGE_ALLOW_UBWC,
+    };
+    struct a7xx_tex_layout rt0_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.fs.mrt_regid[0] = 0u;
+    pd.fs.mrt_regid[1] = M2A_A7XX_REG_INVALID;
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 2u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd.mrt_formats[1] = M2A_FMT_RGBA16_FLOAT;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 2u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    bd.attachments[1].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    uint32_t *ib_words = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    M2A_ASSERT(ib_words != NULL);
+
+    /* Case A: 1800x2880 auto_hw_binning, MRT0=LOAD_LOAD+STORE_STORE, MRT1=memless LOAD_CLEAR+DONT_CARE,
+     * 1 draw -> activates VSC + emits CP_REG_TEST(VSC_STATE) and 1 * nbins CP_COND_REG_EXEC(PRED_TEST)
+     * wrapping each entire tile body (including CP_INDIRECT_BUFFER). */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 2u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[0].load_op = A7XX_LOAD_LOAD; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.colors[1].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[1].load_op = A7XX_LOAD_CLEAR; rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+        rp.colors[1].memoryless = true;
+        rp.auto_hw_binning = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.used_hw_binning);
+        M2A_ASSERT(st.final_nbins >= 4u);
+
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_words, dw, M2A_CP_REG_TEST), st.final_nbins);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_words, dw, M2A_CP_COND_REG_EXEC), 1u * st.final_nbins);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_COND_REG_EXEC,
+                                                 0xf0000000u, (1u << 28)),
+                          1u * st.final_nbins);
+        /* Verify each CP_COND_REG_EXEC skip range encloses a CP_INDIRECT_BUFFER draw block. */
+        uint32_t wrapped_ib2 = 0u;
+        for (uint32_t i = 0u; i < dw; i++) {
+            uint32_t w = ib_words[i];
+            if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+                i += (w & 0x7fu);
+            } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+                uint32_t n = w & 0x3fffu;
+                uint32_t op = (w >> 16) & 0x7fu;
+                if (op == M2A_CP_COND_REG_EXEC && n >= 2u && i + 2u < dw) {
+                    uint32_t skip_dw = ib_words[i + 2u] & 0xffffffu;
+                    uint32_t body_start = i + 1u + n;
+                    uint32_t body_end = body_start + skip_dw;
+                    M2A_ASSERT(body_end <= dw);
+                    if (gmem_cs_count_pkt7(ib_words + body_start, skip_dw,
+                                           M2A_CP_INDIRECT_BUFFER) == 1u) {
+                        wrapped_ib2++;
+                    }
+                }
+                i += n;
+            }
+        }
+        M2A_ASSERT_EQ_U64(wrapped_ib2, st.final_nbins);
+
+        struct m2a_bo *exec_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw * 4ULL,
+                                M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec_bo) == M2A_OK);
+        memcpy(m2a_bo_cpu_map(exec_bo), ib_words, (size_t)dw * 4u);
+        m2a_bo_sync_cache(exec_bo, 0ULL, (uint64_t)dw * 4ULL, M2A_CACHE_CLEAN);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec_bo) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec_bo, dw) == M2A_OK);
+        m2a_bo_release(exec_bo);
+
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+        m2a_cmdbuf_release(cb);
+    }
+
+    /* Case B: force_hw_binning with non-memoryless LOAD_CLEAR + STORE_STORE disables empty-bin skip. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 1u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.force_hw_binning = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.used_hw_binning);
+
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_words, dw, M2A_CP_REG_TEST), 0u);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_words, dw, M2A_CP_COND_REG_EXEC), 0u);
+
+        struct m2a_bo *exec_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw * 4ULL,
+                                M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec_bo) == M2A_OK);
+        memcpy(m2a_bo_cpu_map(exec_bo), ib_words, (size_t)dw * 4u);
+        m2a_bo_sync_cache(exec_bo, 0ULL, (uint64_t)dw * 4ULL, M2A_CACHE_CLEAN);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec_bo) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec_bo, dw) == M2A_OK);
+        m2a_bo_release(exec_bo);
+
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+        m2a_cmdbuf_release(cb);
+    }
+
+    free(ib_words);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_prebaked_pso_state_bo_skip_state_cs(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL, *pso_slab = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 65536ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED | M2A_BO_EXPLICIT_SYNC,
+                            true, &pso_slab) == M2A_OK);
+    m2a_bo_sync_cache(vs_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 256u, .height = 256u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt0_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.fs.mrt_regid[0] = 0u;
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 1u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    struct a7xx_rasterizer_desc rd = {.cull_mode = A7XX_CULL_NONE, .polygon_mode = A7XX_POLY_FILL, .line_width = 1.0f};
+    struct a7xx_rasterizer_cso rast_cso;
+    M2A_ASSERT(a7xx_rasterizer_cso_bake(&rast_cso, &rd) == M2A_OK);
+    struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+    vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
+    vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 256u, 256u};
+    struct a7xx_viewport_scissor_cso vp_cso;
+    M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+
+    uint8_t *slab_ptr = (uint8_t *)m2a_bo_cpu_map(pso_slab);
+    M2A_ASSERT(slab_ptr != NULL);
+    uint64_t off = 0ULL;
+    memcpy(slab_ptr + off, pipe.prog_blob, (size_t)pipe.prog_dwords * 4u);
+    pipe.state_bo = pso_slab;
+    pipe.state_iova = pso_slab->iova + off;
+    off = (off + (uint64_t)pipe.prog_dwords * 4ULL + 63ULL) & ~63ULL;
+
+    memcpy(slab_ptr + off, blend_cso.pm4_blob, (size_t)blend_cso.pm4_dwords * 4u);
+    blend_cso.state_bo = pso_slab;
+    blend_cso.state_iova = pso_slab->iova + off;
+    off = (off + (uint64_t)blend_cso.pm4_dwords * 4ULL + 63ULL) & ~63ULL;
+
+    memcpy(slab_ptr + off, vi_cso.pm4_blob, (size_t)vi_cso.pm4_dwords * 4u);
+    vi_cso.state_bo = pso_slab;
+    vi_cso.state_iova = pso_slab->iova + off;
+    off = (off + (uint64_t)vi_cso.pm4_dwords * 4ULL + 63ULL) & ~63ULL;
+
+    memcpy(slab_ptr + off, rast_cso.pm4_blob, (size_t)rast_cso.pm4_dwords * 4u);
+    rast_cso.state_bo = pso_slab;
+    rast_cso.state_iova = pso_slab->iova + off;
+    off = (off + (uint64_t)rast_cso.pm4_dwords * 4ULL + 63ULL) & ~63ULL;
+
+    memcpy(slab_ptr + off, ds_cso.pm4_blob, (size_t)ds_cso.pm4_dwords * 4u);
+    ds_cso.state_bo = pso_slab;
+    ds_cso.state_iova = pso_slab->iova + off;
+    off = (off + (uint64_t)ds_cso.pm4_dwords * 4ULL + 63ULL) & ~63ULL;
+    m2a_bo_sync_cache(pso_slab, 0ULL, off, M2A_CACHE_CLEAN);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    struct m2a_render_pass rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.width = 256u; rp.height = 256u; rp.color_count = 1u;
+    rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+    rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+    rp.chip = &chip;
+
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_rasterizer(enc, &rast_cso);
+    a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    uint64_t dcs_base_before = enc->state_cs_bo ? (uint64_t)m2a_cs_dwords(&enc->state_cs) : 0ULL;
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint64_t state_dw_added = enc->state_cs_bo ? ((uint64_t)m2a_cs_dwords(&enc->state_cs) - dcs_base_before) : 0ULL;
+    /* Pipeline (prog_dwords) + Blend + VI are not copied into state_cs_bo. */
+    M2A_ASSERT(state_dw_added < pipe.prog_dwords);
+
+    /* Verify CP_SET_DRAW_STATE in draw_cs points directly to prebaked state_iova for groups 0, 1, 2, 3, 5. */
+    const uint32_t *dw = (const uint32_t *)m2a_bo_cpu_map(enc->draw_cs_bo) + (enc->draw_cs_off / 4ULL);
+    uint32_t ndw = m2a_cs_dwords(&enc->draw_cs);
+    bool seen0 = false, seen1 = false, seen2 = false, seen3 = false, seen5 = false;
+    for (uint32_t p = 0u; p < ndw;) {
+        uint32_t hdr = dw[p];
+        if ((hdr & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            uint32_t cnt = hdr & 0x3fffu;
+            uint32_t op = (hdr >> 16) & 0x7fu;
+            if (op == M2A_CP_SET_DRAW_STATE) {
+                for (uint32_t k = 0u; k + 2u < cnt; k += 3u) {
+                    uint32_t e0 = dw[p + 1u + k];
+                    uint32_t gid = (e0 >> 24) & 0x1fu;
+                    uint64_t iova = (uint64_t)dw[p + 2u + k] | ((uint64_t)dw[p + 3u + k] << 32);
+                    if (gid == 0u && iova == pipe.state_iova) seen0 = true;
+                    if (gid == 1u && iova == rast_cso.state_iova) seen1 = true;
+                    if (gid == 2u && iova == blend_cso.state_iova) seen2 = true;
+                    if (gid == 3u && iova == ds_cso.state_iova) seen3 = true;
+                    if (gid == 5u && iova == vi_cso.state_iova) seen5 = true;
+                }
+            }
+            p += 1u + cnt;
+        } else {
+            p += 1u + (hdr & 0x7fu);
+        }
+    }
+    M2A_ASSERT(seen0 && seen1 && seen2 && seen3 && seen5);
+    M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+    a7xx_cb_ensure_end_flush(cb);
+
+    uint64_t ep = 0ULL;
+    m2a_status_t crc = m2a_cmdbuf_commit(cb, &ep);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+    M2A_ASSERT(crc == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    m2a_cmdbuf_release(cb);
+
+    m2a_bo_release(pso_slab);
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_gmem_scissor_union_tile_cull(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    m2a_bo_sync_cache(vs_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 1800u, .height = 2880u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET | M2A_TEX_USAGE_ALLOW_UBWC,
+    };
+    struct a7xx_tex_layout rt0_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.fs.mrt_regid[0] = 0u;
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 1u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+    vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 1800.0f, 2880.0f, 0.0f, 1.0f};
+    vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 64u, 64u};
+    struct a7xx_viewport_scissor_cso vp_cso;
+    M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+    M2A_ASSERT(vp_cso.scissor_valid && vp_cso.scissor_max_x == 64u && vp_cso.scissor_max_y == 64u);
+
+    uint32_t *ib_words = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    M2A_ASSERT(ib_words != NULL);
+
+    /* Case 1: LOAD_LOAD + STORE_STORE with tiny scissor (0,0,64,64) culls to 1 tile and skips VSC. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 1u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[0].load_op = A7XX_LOAD_LOAD; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.auto_hw_binning = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        for (uint32_t d = 0u; d < 4u; d++) {
+            a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        }
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && !st.used_hw_binning);
+        M2A_ASSERT(st.final_nbins >= 4u);
+
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SET_MARKER, 0xfu,
+                                                 M2A_A7XX_RM_BIN_RENDER_START),
+                          1u);
+
+        struct m2a_bo *exec_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw * 4ULL,
+                                M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec_bo) == M2A_OK);
+        memcpy(m2a_bo_cpu_map(exec_bo), ib_words, (size_t)dw * 4u);
+        m2a_bo_sync_cache(exec_bo, 0ULL, (uint64_t)dw * 4ULL, M2A_CACHE_CLEAN);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec_bo) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec_bo, dw) == M2A_OK);
+        m2a_bo_release(exec_bo);
+
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+        m2a_cmdbuf_release(cb);
+    }
+
+    /* Case 2: LOAD_CLEAR + STORE_STORE with tiny scissor does NOT cull tiles (all bins cleared/stored). */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 1u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.auto_hw_binning = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        for (uint32_t d = 0u; d < 4u; d++) {
+            a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        }
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem);
+
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(ib_words, dw, M2A_CP_SET_MARKER, 0xfu,
+                                                 M2A_A7XX_RM_BIN_RENDER_START),
+                          st.final_nbins);
+
+        struct m2a_bo *exec_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw * 4ULL,
+                                M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec_bo) == M2A_OK);
+        memcpy(m2a_bo_cpu_map(exec_bo), ib_words, (size_t)dw * 4u);
+        m2a_bo_sync_cache(exec_bo, 0ULL, (uint64_t)dw * 4ULL, M2A_CACHE_CLEAN);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec_bo) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec_bo, dw) == M2A_OK);
+        m2a_bo_release(exec_bo);
+
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+        m2a_cmdbuf_release(cb);
+    }
+
+    free(ib_words);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_gmem_p5s_fbfetch_init_sync_and_vsc_threshold(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL, *rt1_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_desc td0 = {
+        .format = M2A_FMT_RGBA16_FLOAT, .type = A7XX_TEX_TYPE_2D,
+        .width = 1800u, .height = 2880u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt0_l, rt1_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td0, &chip) == M2A_OK);
+    struct a7xx_tex_desc td1 = td0;
+    td1.width = 1024u;
+    td1.height = 1024u;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt1_l, &td1, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt1_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt1_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.fs.mrt_regid[0] = 0u;
+    pd.fs.mrt_regid[1] = M2A_A7XX_REG_INVALID;
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 2u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA16_FLOAT;
+    pd.mrt_formats[1] = M2A_FMT_RGBA16_FLOAT;
+    pd.chip = &chip;
+
+    struct a7xx_graphics_pipeline_desc pd_fb0 = pd;
+    pd_fb0.fs.uses_fb_fetch = true;
+    pd_fb0.fs.fbfetch_mrt_mask = 0x1u;
+
+    struct a7xx_graphics_pipeline_desc pd_fb1 = pd;
+    pd_fb1.fs.mrt_regid[0] = M2A_A7XX_REG_INVALID;
+    pd_fb1.fs.mrt_regid[1] = 0u;
+    pd_fb1.fs.uses_fb_fetch = true;
+    pd_fb1.fs.fbfetch_mrt_mask = 0x2u;
+
+    struct a7xx_graphics_pipeline pipe_w0, pipe_fb0, pipe_fb1;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_w0, &pd) == M2A_OK);
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_fb0, &pd_fb0) == M2A_OK);
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_fb1, &pd_fb1) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 2u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    bd.attachments[1].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    uint32_t *ib_words = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    M2A_ASSERT(ib_words != NULL);
+
+    /* Case 1 & 5: LOAD_CLEAR MRT0, draw0 non-fbfetch writes MRT0 -> draw1 fbfetch reads MRT0.
+     * In FORCE_GMEM with FLUSH_PER_OVERLAP, draw_cs emits 0 CCU_CLEAN_COLOR/CACHE_INVALIDATE7/WFI;
+     * tile-start emits CCU_RESOLVE_CLEAN per tile for initial clear; color-only emits 0 LRZ_FLUSH. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1024u; rp.height = 1024u; rp.color_count = 1u;
+        rp.colors[0].bo = rt1_bo; rp.colors[0].layout = &rt1_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.uses_fb_fetch = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        M2A_ASSERT(enc->use_gmem && enc->gmem.nbins > 1u);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        a7xx_render_bind_pipeline(enc, &pipe_fb0);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        const uint32_t *dcs_w = (const uint32_t *)m2a_bo_cpu_map(enc->draw_cs_bo);
+        uint32_t dcs_dw = m2a_cs_dwords(&enc->draw_cs);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w, dcs_dw, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w, dcs_dw, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+        M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w, dcs_dw, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.final_nbins > 1u);
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_words, dw, M2A_VGT_CCU_RESOLVE_CLEAN),
+                          st.final_nbins + 1u);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_words, dw, M2A_VGT_LRZ_FLUSH), 0ULL);
+
+        struct m2a_bo *exec_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw * 4ULL,
+                                M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec_bo) == M2A_OK);
+        memcpy(m2a_bo_cpu_map(exec_bo), ib_words, (size_t)dw * 4u);
+        m2a_bo_sync_cache(exec_bo, 0ULL, (uint64_t)dw * 4ULL, M2A_CACHE_CLEAN);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec_bo) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec_bo, dw) == M2A_OK);
+        m2a_bo_release(exec_bo);
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+        m2a_cmdbuf_release(cb);
+    }
+
+    /* Case 2: LOAD_CLEAR MRT0, draw0 directly fb_fetches MRT0 -> tile-start emits CCU_RESOLVE_CLEAN per tile. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1024u; rp.height = 1024u; rp.color_count = 1u;
+        rp.colors[0].bo = rt1_bo; rp.colors[0].layout = &rt1_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.uses_fb_fetch = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_pipeline(enc, &pipe_fb0);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.final_nbins > 1u);
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_words, dw, M2A_VGT_CCU_RESOLVE_CLEAN),
+                          st.final_nbins + 1u);
+        m2a_cmdbuf_release(cb);
+    }
+
+    /* Case 3: LOAD_CLEAR MRT0+MRT1, draw0 non-fbfetch writes MRT0 only, draw1 fb_fetches MRT1 ->
+     * no barrier before draw1, so tile-start emits CCU_RESOLVE_CLEAN per tile for MRT1. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1024u; rp.height = 1024u; rp.color_count = 2u;
+        rp.colors[0].bo = rt1_bo; rp.colors[0].layout = &rt1_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.colors[1].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[1].load_op = A7XX_LOAD_CLEAR; rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+        rp.colors[1].memoryless = true;
+        rp.uses_fb_fetch = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        a7xx_render_bind_pipeline(enc, &pipe_fb1);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        const uint32_t *dcs_w = (const uint32_t *)m2a_bo_cpu_map(enc->draw_cs_bo);
+        uint32_t dcs_dw = m2a_cs_dwords(&enc->draw_cs);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w, dcs_dw, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.final_nbins > 1u);
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_words, dw, M2A_VGT_CCU_RESOLVE_CLEAN),
+                          st.final_nbins + 1u);
+        m2a_cmdbuf_release(cb);
+    }
+
+    /* Case 4: auto_hw_binning with !can_skip (LOAD_CLEAR + STORE_STORE, 1800x2880 RGBA16F nbins>=16):
+     * 2 draws -> !used_hw_binning; 20 draws -> used_hw_binning. */
+    for (uint32_t pass_idx = 0u; pass_idx < 2u; pass_idx++) {
+        uint32_t ndraws = (pass_idx == 0u) ? 2u : 20u;
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 1u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.auto_hw_binning = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        for (uint32_t d = 0u; d < ndraws; d++) {
+            a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        }
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.final_nbins >= 16u);
+        if (pass_idx == 0u) {
+            M2A_ASSERT(!st.used_hw_binning);
+        } else {
+            M2A_ASSERT(st.used_hw_binning);
+        }
+        m2a_cmdbuf_release(cb);
+    }
+
+    /* Case 5 (r54): auto_hw_binning with can_skip (LOAD_DONT_CARE + STORE_STORE, 1800x2880 RGBA16F
+     * nbins>=16) activates HW binning with 2 draws. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 1u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.auto_hw_binning = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        memset(ib_words, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        for (uint32_t d = 0u; d < 2u; d++) {
+            a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        }
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.final_nbins >= 16u);
+        M2A_ASSERT(st.used_hw_binning);
+        m2a_cmdbuf_release(cb);
+    }
+
+    /* Case 6 (r59): auto_hw_binning with !can_skip on >=32 bins (2584x4056 RGBA16F -> 48 bins):
+     * 5 draws -> !used_hw_binning; 8 draws -> used_hw_binning. */
+    {
+        struct a7xx_tex_desc td2 = {
+            .format = M2A_FMT_RGBA16_FLOAT, .type = A7XX_TEX_TYPE_2D,
+            .width = 2584u, .height = 4056u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+            .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+        };
+        struct a7xx_tex_layout rt2_l;
+        M2A_ASSERT(a7xx_tex_layout_init(&rt2_l, &td2, &chip) == M2A_OK);
+        struct m2a_bo *rt2_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, rt2_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt2_bo) == M2A_OK);
+
+        struct a7xx_graphics_pipeline_desc pd8 = pd;
+        pd8.mrt_count = 1u;
+        pd8.mrt_formats[0] = M2A_FMT_RGBA16_FLOAT;
+        struct a7xx_graphics_pipeline pipe8;
+        M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe8, &pd8) == M2A_OK);
+
+        for (uint32_t pass_idx = 0u; pass_idx < 2u; pass_idx++) {
+            uint32_t ndraws = (pass_idx == 0u) ? 2u : 6u;
+            struct m2a_cmdbuf *cb = NULL;
+            M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+            struct m2a_render_pass rp;
+            memset(&rp, 0, sizeof(rp));
+            rp.width = 2584u; rp.height = 4056u; rp.color_count = 1u;
+            rp.colors[0].bo = rt2_bo; rp.colors[0].layout = &rt2_l;
+            rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+            rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+            rp.auto_hw_binning = true;
+            rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+            rp.chip = &chip;
+            memset(ib_words, 0, 32768u * sizeof(uint32_t));
+            struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+            rp.cs = &ext_cs;
+
+            struct a7xx_render_encoder *enc = NULL;
+            M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+            a7xx_render_bind_pipeline(enc, &pipe8);
+            a7xx_render_bind_blend(enc, &blend_cso);
+            a7xx_render_bind_depth_stencil(enc, &ds_cso);
+            a7xx_render_bind_vertex_input(enc, &vi_cso);
+            for (uint32_t d = 0u; d < ndraws; d++) {
+                a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+            }
+            struct a7xx_rp_end_stats st;
+            M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+            M2A_ASSERT(st.used_gmem && st.final_nbins >= 32u);
+            if (pass_idx == 0u) {
+                M2A_ASSERT(!st.used_hw_binning);
+            } else {
+                M2A_ASSERT(st.used_hw_binning);
+            }
+            m2a_cmdbuf_release(cb);
+        }
+        m2a_bo_release(rt2_bo);
+    }
+
+    free(ib_words);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_bo_release(rt1_bo);
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static uint32_t gmem_cs_count_pkt4_reg(const uint32_t *words, uint32_t count, uint32_t reg) {
+    uint32_t hits = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t w = words[i];
+        if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            uint32_t n = w & 0x7fu;
+            uint32_t base = (w >> 8) & 0x3ffffu;
+            if (reg >= base && reg < base + n) {
+                hits++;
+            }
+            i += n;
+        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            i += (w & 0x3fffu);
+        }
+    }
+    return hits;
+}
+
+static void test_gmem_p5t_stall_elision_and_hoisted_tile_loop(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL, *rt1_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA16_FLOAT, .type = A7XX_TEX_TYPE_2D,
+        .width = 1024u, .height = 1024u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt0_l, rt1_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(a7xx_tex_layout_init(&rt1_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt1_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt1_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA16_FLOAT;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 1u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    uint32_t *ib_w1 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    uint32_t *ib_w2 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    M2A_ASSERT(ib_w1 != NULL && ib_w2 != NULL);
+
+    /* Case 1 & 2: Two back-to-back GMEM passes (pass1 HW-binned, pass2 same config):
+     * pass1 writes pipelined RB_CCU_CNTL2 (no RB_CCU_CNTL), 3 WFIs;
+     * pass2 skips emit_gmem_ccu_cntl (RB_CCU_CNTL2=0, RB_CCU_CNTL=0, WFI-1);
+     * pass1 HW-bin has WAIT_FOR_ME==1, VISIBILITY_OVERRIDE(0)==1, RB_BLIT_SCISSOR_TL==1. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+
+        struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL};
+        struct m2a_render_pass rp1;
+        memset(&rp1, 0, sizeof(rp1));
+        rp1.width = 1024u; rp1.height = 1024u; rp1.color_count = 1u;
+        rp1.colors[0].bo = rt0_bo; rp1.colors[0].layout = &rt0_l;
+        rp1.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp1.colors[0].load_op = A7XX_LOAD_CLEAR; rp1.colors[0].store_op = A7XX_STORE_STORE;
+        rp1.force_hw_binning = true;
+        rp1.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp1.chip = &chip;
+        rp1.cs = &cs1;
+
+        struct a7xx_render_encoder *enc1 = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp1, &enc1) == M2A_OK);
+        a7xx_render_bind_pipeline(enc1, &pipe);
+        a7xx_render_bind_blend(enc1, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc1, &ds_cso);
+        a7xx_render_bind_vertex_input(enc1, &vi_cso);
+        a7xx_render_draw(enc1, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st1;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc1, &st1) == M2A_OK);
+        M2A_ASSERT(st1.used_gmem && st1.used_hw_binning && st1.final_nbins > 1u);
+
+        uint32_t dw1 = m2a_cs_dwords(&cs1);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w1, dw1, M2A_REG_A7XX_RB_CCU_CNTL), 0ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w1, dw1, M2A_REG_A7XX_RB_CCU_CNTL2), 1ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_w1, dw1, M2A_CP_WAIT_FOR_IDLE), 2ULL);
+        M2A_ASSERT_EQ_U64(count_pkt7_op(ib_w1, dw1, M2A_CP_WAIT_FOR_ME), 1ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(ib_w1, dw1, M2A_CP_SET_VISIBILITY_OVERRIDE, 0xffffffffu, 0u), 1ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w1, dw1, M2A_REG_A7XX_RB_BLIT_SCISSOR_TL), 1ULL);
+
+        struct m2a_cs cs2 = {ib_w2, ib_w2, ib_w2 + 32768u, NULL};
+        struct m2a_render_pass rp2 = rp1;
+        rp2.colors[0].bo = rt1_bo; rp2.colors[0].layout = &rt1_l;
+        rp2.cs = &cs2;
+
+        struct a7xx_render_encoder *enc2 = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp2, &enc2) == M2A_OK);
+        a7xx_render_bind_pipeline(enc2, &pipe);
+        a7xx_render_bind_blend(enc2, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc2, &ds_cso);
+        a7xx_render_bind_vertex_input(enc2, &vi_cso);
+        a7xx_render_draw(enc2, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st2;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc2, &st2) == M2A_OK);
+        M2A_ASSERT(st2.used_gmem && st2.used_hw_binning && st2.final_nbins > 1u);
+
+        uint32_t dw2 = m2a_cs_dwords(&cs2);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w2, dw2, M2A_REG_A7XX_RB_CCU_CNTL), 0ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w2, dw2, M2A_REG_A7XX_RB_CCU_CNTL2), 0ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_w2, dw2, M2A_CP_WAIT_FOR_IDLE), 2ULL);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w2, dw2, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w2, dw2, M2A_VGT_CCU_INVALIDATE_COLOR), 1ULL);
+        M2A_ASSERT_EQ_U64(count_pkt7_op(ib_w2, dw2, M2A_CP_WAIT_FOR_ME), 1ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w2, dw2, M2A_REG_A7XX_RB_BLIT_SCISSOR_TL), 1ULL);
+
+        /* Case 2b: GMEM -> GMEM with different CCU layout emits RB_CCU_CNTL2 without CCU_CLEAN or begin WFI. */
+        uint32_t *ib_w3 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+        M2A_ASSERT(ib_w3 != NULL);
+        struct m2a_chip_info chip_half = chip;
+        chip_half.gmem_bytes = 0x200000u;
+        struct m2a_cs cs3 = {ib_w3, ib_w3, ib_w3 + 32768u, NULL};
+        struct m2a_render_pass rp3 = rp1;
+        rp3.colors[0].bo = rt0_bo; rp3.colors[0].layout = &rt0_l;
+        rp3.chip = &chip_half;
+        rp3.cs = &cs3;
+
+        struct a7xx_render_encoder *enc3 = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp3, &enc3) == M2A_OK);
+        a7xx_render_bind_pipeline(enc3, &pipe);
+        a7xx_render_bind_blend(enc3, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc3, &ds_cso);
+        a7xx_render_bind_vertex_input(enc3, &vi_cso);
+        a7xx_render_draw(enc3, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st3;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc3, &st3) == M2A_OK);
+        M2A_ASSERT(st3.used_gmem && st3.used_hw_binning && st3.final_nbins > 1u);
+
+        uint32_t dw3 = m2a_cs_dwords(&cs3);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w3, dw3, M2A_REG_A7XX_RB_CCU_CNTL), 0ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w3, dw3, M2A_REG_A7XX_RB_CCU_CNTL2), 1ULL);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w3, dw3, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w3, dw3, M2A_VGT_CCU_INVALIDATE_COLOR), 1ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_w3, dw3, M2A_CP_WAIT_FOR_IDLE), 2ULL);
+
+        struct m2a_bo *exec1 = NULL, *exec2 = NULL, *exec3 = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw1 * 4ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec1) == M2A_OK);
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw2 * 4ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec2) == M2A_OK);
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw3 * 4ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec3) == M2A_OK);
+        memcpy(m2a_bo_cpu_map(exec1), ib_w1, (size_t)dw1 * 4u);
+        memcpy(m2a_bo_cpu_map(exec2), ib_w2, (size_t)dw2 * 4u);
+        memcpy(m2a_bo_cpu_map(exec3), ib_w3, (size_t)dw3 * 4u);
+        m2a_bo_sync_cache(exec1, 0ULL, (uint64_t)dw1 * 4ULL, M2A_CACHE_CLEAN);
+        m2a_bo_sync_cache(exec2, 0ULL, (uint64_t)dw2 * 4ULL, M2A_CACHE_CLEAN);
+        m2a_bo_sync_cache(exec3, 0ULL, (uint64_t)dw3 * 4ULL, M2A_CACHE_CLEAN);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec1) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec2) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec3) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec1, dw1) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec2, dw2) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec3, dw3) == M2A_OK);
+        m2a_bo_release(exec1);
+        m2a_bo_release(exec2);
+        m2a_bo_release(exec3);
+        free(ib_w3);
+
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+        m2a_cmdbuf_release(cb);
+    }
+
+    /* Case 3: GMEM Direct multi-tile pass has VISIBILITY_OVERRIDE(1)==1, RB_BLIT_SCISSOR_TL==1. */
+    {
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        memset(ib_w1, 0, 32768u * sizeof(uint32_t));
+        struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL};
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1024u; rp.height = 1024u; rp.color_count = 1u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+        rp.cs = &cs1;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && !st.used_hw_binning && st.final_nbins > 1u);
+
+        uint32_t dw = m2a_cs_dwords(&cs1);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(ib_w1, dw, M2A_CP_SET_VISIBILITY_OVERRIDE, 0xffffffffu, 1u), 1ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w1, dw, M2A_REG_A7XX_RB_BLIT_SCISSOR_TL), 1ULL);
+
+        struct m2a_bo *exec = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw * 4ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec) == M2A_OK);
+        memcpy(m2a_bo_cpu_map(exec), ib_w1, (size_t)dw * 4u);
+        m2a_bo_sync_cache(exec, 0ULL, (uint64_t)dw * 4ULL, M2A_CACHE_CLEAN);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec, dw) == M2A_OK);
+        m2a_bo_release(exec);
+
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+        m2a_cmdbuf_release(cb);
+    }
+
+    free(ib_w1);
+    free(ib_w2);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_bo_release(rt1_bo);
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p6e_sysmem_to_gmem_zero_begin_wfi_and_gmem_reuse(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    fcfg.strict_cache_sync = true;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt_a = NULL, *rt_b = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA16_FLOAT, .type = A7XX_TEX_TYPE_2D,
+        .width = 1024u, .height = 1024u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt_a_l, rt_b_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_a_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_b_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_a_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_a) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_b_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_b) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA16_FLOAT;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 1u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    uint32_t *ib_w1 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    uint32_t *ib_w2 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    uint32_t *ib_w3 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    M2A_ASSERT(ib_w1 != NULL && ib_w2 != NULL && ib_w3 != NULL);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+
+    /* Pass 1: SYSMEM pass writing rt_a -> sets ccu_mode = 1u. */
+    struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL};
+    struct m2a_render_pass rp1;
+    memset(&rp1, 0, sizeof(rp1));
+    rp1.width = 1024u; rp1.height = 1024u; rp1.color_count = 1u;
+    rp1.colors[0].bo = rt_a; rp1.colors[0].layout = &rt_a_l;
+    rp1.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+    rp1.colors[0].load_op = A7XX_LOAD_LOAD; rp1.colors[0].store_op = A7XX_STORE_STORE;
+    rp1.mode_pref = A7XX_RP_MODE_FORCE_SYSMEM;
+    rp1.tracked_read_hazards = true;
+    rp1.chip = &chip;
+    rp1.cs = &cs1;
+    struct a7xx_render_encoder *enc1 = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp1, &enc1) == M2A_OK);
+    a7xx_render_bind_pipeline(enc1, &pipe);
+    a7xx_render_bind_blend(enc1, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc1, &ds_cso);
+    a7xx_render_bind_vertex_input(enc1, &vi_cso);
+    a7xx_render_draw(enc1, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st1;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc1, &st1) == M2A_OK);
+    M2A_ASSERT(!st1.used_gmem);
+
+    /* Pass 2: GMEM non-binned pass writing rt_b (SYSMEM -> GMEM pipelined transition). */
+    struct m2a_cs cs2 = {ib_w2, ib_w2, ib_w2 + 32768u, NULL};
+    struct m2a_render_pass rp2;
+    memset(&rp2, 0, sizeof(rp2));
+    rp2.width = 1024u; rp2.height = 1024u; rp2.color_count = 1u;
+    rp2.colors[0].bo = rt_b; rp2.colors[0].layout = &rt_b_l;
+    rp2.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+    rp2.colors[0].load_op = A7XX_LOAD_CLEAR; rp2.colors[0].store_op = A7XX_STORE_STORE;
+    rp2.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+    rp2.tracked_read_hazards = true;
+    rp2.chip = &chip;
+    rp2.cs = &cs2;
+    struct a7xx_render_encoder *enc2 = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp2, &enc2) == M2A_OK);
+    a7xx_render_bind_pipeline(enc2, &pipe);
+    a7xx_render_bind_blend(enc2, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc2, &ds_cso);
+    a7xx_render_bind_vertex_input(enc2, &vi_cso);
+    a7xx_render_draw(enc2, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st2;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc2, &st2) == M2A_OK);
+    M2A_ASSERT(st2.used_gmem && !st2.used_hw_binning);
+
+    uint32_t dw2 = m2a_cs_dwords(&cs2);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w2, dw2, M2A_VGT_CCU_CLEAN_COLOR), 1ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w2, dw2, M2A_VGT_CCU_INVALIDATE_COLOR), 1ULL);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w2, dw2, M2A_REG_A7XX_RB_CCU_CNTL2), 1ULL);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w2, dw2, M2A_REG_A7XX_RB_CCU_CNTL), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w2, dw2, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(ib_w2, dw2, M2A_CP_SKIP_IB2_ENABLE_GLOBAL), 0ULL);
+    /* SYSMEM->GMEM drains prior VPC @ 0x1E0000 before relocating VPC_ATTR_BUF_BASE_GMEM -> 0x2B8000. */
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_w2, dw2, M2A_CP_WAIT_FOR_IDLE), 1ULL);
+
+    /* Pass 3: GMEM non-binned pass reusing rt_b (which Pass 2 wrote) -> 1 begin WFI, 0 end WFI. */
+    struct m2a_cs cs3 = {ib_w3, ib_w3, ib_w3 + 32768u, NULL};
+    struct m2a_render_pass rp3 = rp2;
+    rp3.colors[0].load_op = A7XX_LOAD_LOAD;
+    rp3.cs = &cs3;
+    struct a7xx_render_encoder *enc3 = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp3, &enc3) == M2A_OK);
+    a7xx_render_bind_pipeline(enc3, &pipe);
+    a7xx_render_bind_blend(enc3, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc3, &ds_cso);
+    a7xx_render_bind_vertex_input(enc3, &vi_cso);
+    a7xx_render_draw(enc3, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st3;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc3, &st3) == M2A_OK);
+    M2A_ASSERT(st3.used_gmem && !st3.used_hw_binning);
+
+    uint32_t dw3 = m2a_cs_dwords(&cs3);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w3, dw3, M2A_VGT_CACHE_FLUSH7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_w3, dw3, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_w3, dw3, M2A_CP_WAIT_FOR_IDLE), 1ULL);
+
+    uint32_t dw1 = m2a_cs_dwords(&cs1);
+    struct m2a_bo *exec1 = NULL, *exec2 = NULL, *exec3 = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw1 * 4ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec1) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw2 * 4ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec2) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dw3 * 4ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &exec3) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(exec1), ib_w1, (size_t)dw1 * 4u);
+    memcpy(m2a_bo_cpu_map(exec2), ib_w2, (size_t)dw2 * 4u);
+    memcpy(m2a_bo_cpu_map(exec3), ib_w3, (size_t)dw3 * 4u);
+    m2a_bo_sync_cache(exec1, 0ULL, (uint64_t)dw1 * 4ULL, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(exec2, 0ULL, (uint64_t)dw2 * 4ULL, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(exec3, 0ULL, (uint64_t)dw3 * 4ULL, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec1) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec2) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, exec3) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec1, dw1) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec2, dw2) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_add_ib(cb, exec3, dw3) == M2A_OK);
+    m2a_bo_release(exec1);
+    m2a_bo_release(exec2);
+    m2a_bo_release(exec3);
+    free(ib_w1);
+    free(ib_w2);
+    free(ib_w3);
+
+    uint64_t ep = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    m2a_cmdbuf_release(cb);
+
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_bo_release(rt_b);
+    m2a_bo_release(rt_a);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p6g_demoted_sysmem_inlines_draw_cs_no_ib2(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    fcfg.strict_cache_sync = true;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 512u, .height = 512u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 1u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+
+    struct m2a_render_pass rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.width = 512u; rp.height = 512u; rp.color_count = 1u;
+    rp.colors[0].bo = rt_bo; rp.colors[0].layout = &rt_l;
+    rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp.colors[0].load_op = A7XX_LOAD_CLEAR;
+    rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.mode_pref = A7XX_RP_MODE_AUTO;
+    rp.tracked_read_hazards = true;
+    rp.chip = &chip;
+
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats stats;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &stats) == M2A_OK);
+    M2A_ASSERT(!stats.used_gmem);
+
+    /* Small demoted SYSMEM RP must not advance M2A_CS_SLOT_DRAW and must inline draw into primary CS. */
+    struct m2a_bo *draw_bo = NULL;
+    uint64_t draw_off = 1ULL, draw_cap = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_cs_acquire(cb, M2A_CS_SLOT_DRAW, 4096ULL,
+                                     &draw_bo, &draw_off, &draw_cap) == M2A_OK);
+    M2A_ASSERT_EQ_U64(draw_off, 0ULL);
+    if (draw_bo) m2a_bo_release(draw_bo);
+
+    struct m2a_bo *pri_bo = NULL;
+    uint64_t pri_off = 0ULL, pri_cap = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_cs_acquire(cb, M2A_CS_SLOT_PRIMARY, 4ULL,
+                                     &pri_bo, &pri_off, &pri_cap) == M2A_OK);
+    M2A_ASSERT(pri_bo != NULL && pri_off > 0ULL);
+    const uint32_t *words = (const uint32_t *)m2a_bo_cpu_map(pri_bo);
+    uint32_t dw = (uint32_t)(pri_off / 4ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(words, dw, M2A_CP_INDIRECT_BUFFER), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(words, dw, M2A_CP_DRAW_INDX_OFFSET), 1ULL);
+    m2a_bo_release(pri_bo);
+
+    uint64_t ep = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_cmdbuf_release(cb);
+    m2a_bo_release(rt_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p6h_deferred_gmem_plan_demote_and_prune(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 256u, .height = 256u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt0_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd1;
+    memset(&pd1, 0, sizeof(pd1));
+    fill_vs_pos_col_desc(&pd1.vs, vs_bo, 0ULL);
+    pd1.vs.input_count = 0u;
+    pd1.vs.output_count = 1u;
+    fill_fs_col_desc(&pd1.fs, fs_bo, 0ULL);
+    pd1.prim_type = A7XX_PRIM_TRILIST;
+    pd1.mrt_count = 1u;
+    pd1.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd1.chip = &chip;
+    struct a7xx_graphics_pipeline pipe1;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe1, &pd1) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd3 = pd1;
+    pd3.mrt_count = 3u;
+    pd3.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd3.mrt_formats[1] = M2A_FMT_RGBA8_UNORM;
+    pd3.mrt_formats[2] = M2A_FMT_RGBA16_FLOAT;
+    pd3.fs.mrt_regid[0] = 0u;
+    pd3.fs.mrt_regid[1] = 4u;
+    pd3.fs.mrt_regid[2] = M2A_A7XX_REG_INVALID;
+    struct a7xx_graphics_pipeline pipe3;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe3, &pd3) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 3u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    bd.attachments[1].write_mask = 0xfu;
+    bd.attachments[2].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    /* Case 1: AUTO tiled 1-color pass defers GMEM planning and demotes cleanly to SYSMEM. */
+    struct m2a_cmdbuf *cb1 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb1) == M2A_OK);
+    struct m2a_render_pass rp1;
+    memset(&rp1, 0, sizeof(rp1));
+    rp1.width = 256u; rp1.height = 256u; rp1.color_count = 1u;
+    rp1.colors[0].bo = rt0_bo; rp1.colors[0].layout = &rt0_l;
+    rp1.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp1.colors[0].load_op = A7XX_LOAD_CLEAR; rp1.colors[0].store_op = A7XX_STORE_STORE;
+    rp1.mode_pref = A7XX_RP_MODE_AUTO;
+    rp1.chip = &chip;
+
+    struct a7xx_render_encoder *enc1 = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb1, &rp1, &enc1) == M2A_OK);
+    M2A_ASSERT(enc1->use_gmem && !enc1->gmem_planned);
+    M2A_ASSERT_EQ_U64(enc1->gmem.nbins, 0ULL);
+    a7xx_render_bind_pipeline(enc1, &pipe1);
+    a7xx_render_bind_blend(enc1, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc1, &ds_cso);
+    a7xx_render_bind_vertex_input(enc1, &vi_cso);
+    a7xx_render_draw(enc1, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st1;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc1, &st1) == M2A_OK);
+    M2A_ASSERT(!st1.used_gmem);
+    M2A_ASSERT_EQ_U64(st1.final_nbins, 0ULL);
+
+    uint64_t ep1 = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb1, &ep1) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb1, UINT64_MAX) == M2A_OK);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+    m2a_cmdbuf_release(cb1);
+
+    /* Case 2: AUTO pass with 1 live + 2 memoryless (1 live, 1 dead) plans once with dead pruned. */
+    struct m2a_cmdbuf *cb2 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb2) == M2A_OK);
+    struct m2a_render_pass rp2;
+    memset(&rp2, 0, sizeof(rp2));
+    rp2.width = 256u; rp2.height = 256u; rp2.color_count = 3u;
+    rp2.colors[0].bo = rt0_bo; rp2.colors[0].layout = &rt0_l;
+    rp2.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp2.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp2.colors[0].store_op = A7XX_STORE_STORE;
+    rp2.colors[1].format = M2A_FMT_RGBA8_UNORM;
+    rp2.colors[1].load_op = A7XX_LOAD_DONT_CARE; rp2.colors[1].store_op = A7XX_STORE_DONT_CARE;
+    rp2.colors[1].memoryless = true;
+    rp2.colors[2].format = M2A_FMT_RGBA16_FLOAT;
+    rp2.colors[2].load_op = A7XX_LOAD_DONT_CARE; rp2.colors[2].store_op = A7XX_STORE_DONT_CARE;
+    rp2.colors[2].memoryless = true;
+    rp2.mode_pref = A7XX_RP_MODE_AUTO;
+    rp2.chip = &chip;
+
+    struct a7xx_render_encoder *enc2 = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb2, &rp2, &enc2) == M2A_OK);
+    M2A_ASSERT(enc2->use_gmem && !enc2->gmem_planned);
+    a7xx_render_bind_pipeline(enc2, &pipe3);
+    a7xx_render_bind_blend(enc2, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc2, &ds_cso);
+    a7xx_render_bind_vertex_input(enc2, &vi_cso);
+    a7xx_render_draw(enc2, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st2;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc2, &st2) == M2A_OK);
+    M2A_ASSERT(st2.used_gmem);
+    M2A_ASSERT_EQ_U64(st2.pruned_memless_count, 1ULL);
+    M2A_ASSERT(st2.final_nbins > 0u);
+
+    uint64_t ep2 = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb2, &ep2) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb2, UINT64_MAX) == M2A_OK);
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+    m2a_cmdbuf_release(cb2);
+
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p6j_deferred_oob_pre_gmem_blit_and_noop(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *orig_bo = NULL, *bounce_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 64u, .height = 64u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, false, &orig_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, false, &bounce_bo) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    pd.vs.input_count = 0u;
+    pd.vs.output_count = 1u;
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_blend_desc bd = {.mrt_count = 1u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {0};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    /* Case 1: Discard-only / memless-only RP is noop discard; store RP is not. */
+    struct m2a_cmdbuf *cb1 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb1) == M2A_OK);
+    struct m2a_render_pass rp_noop;
+    memset(&rp_noop, 0, sizeof(rp_noop));
+    rp_noop.width = 64u; rp_noop.height = 64u; rp_noop.color_count = 2u;
+    rp_noop.colors[0].bo = orig_bo; rp_noop.colors[0].layout = &rt_l;
+    rp_noop.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp_noop.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp_noop.colors[0].store_op = A7XX_STORE_DONT_CARE;
+    rp_noop.colors[1].format = M2A_FMT_RGBA8_UNORM;
+    rp_noop.colors[1].load_op = A7XX_LOAD_CLEAR; rp_noop.colors[1].store_op = A7XX_STORE_DONT_CARE;
+    rp_noop.colors[1].memoryless = true;
+    rp_noop.mode_pref = A7XX_RP_MODE_AUTO;
+    rp_noop.chip = &chip;
+
+    struct a7xx_render_encoder *enc_noop = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb1, &rp_noop, &enc_noop) == M2A_OK);
+    M2A_ASSERT(a7xx_render_is_noop_discard(enc_noop));
+    M2A_ASSERT(a7xx_render_pass_end(enc_noop) == M2A_OK);
+    M2A_ASSERT(!a7xx_render_is_noop_discard(enc_noop));
+    m2a_cmdbuf_release(cb1);
+
+    /* Case 2: SYSMEM RP rejects pre-GMEM blit with M2A_ERR_INVALID_ARG. */
+    struct m2a_cmdbuf *cb2 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb2) == M2A_OK);
+    struct m2a_render_pass rp_sys;
+    memset(&rp_sys, 0, sizeof(rp_sys));
+    rp_sys.width = 64u; rp_sys.height = 64u; rp_sys.color_count = 1u;
+    rp_sys.colors[0].bo = orig_bo; rp_sys.colors[0].layout = &rt_l;
+    rp_sys.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp_sys.colors[0].load_op = A7XX_LOAD_LOAD; rp_sys.colors[0].store_op = A7XX_STORE_STORE;
+    rp_sys.mode_pref = A7XX_RP_MODE_FORCE_SYSMEM;
+    rp_sys.chip = &chip;
+
+    struct a7xx_render_encoder *enc_sys = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb2, &rp_sys, &enc_sys) == M2A_OK);
+    M2A_ASSERT(!a7xx_render_is_noop_discard(enc_sys));
+    struct m2a_blit_op bad_op;
+    memset(&bad_op, 0, sizeof(bad_op));
+    bad_op.kind = A7XX_BLIT_COPY_TEX;
+    bad_op.chip = &chip;
+    bad_op.src_bo = orig_bo; bad_op.src_layout = &rt_l; bad_op.src_format = M2A_FMT_RGBA8_UNORM;
+    bad_op.dst_bo = bounce_bo; bad_op.dst_layout = &rt_l; bad_op.dst_format = M2A_FMT_RGBA8_UNORM;
+    bad_op.width = 64u; bad_op.height = 64u;
+    M2A_ASSERT(a7xx_render_emit_pre_gmem_blit(NULL, &bad_op) == M2A_ERR_INVALID_ARG);
+    M2A_ASSERT(a7xx_render_emit_pre_gmem_blit(enc_sys, NULL) == M2A_ERR_INVALID_ARG);
+    M2A_ASSERT(a7xx_render_emit_pre_gmem_blit(enc_sys, &bad_op) == M2A_ERR_INVALID_ARG);
+    M2A_ASSERT(a7xx_render_pass_end(enc_sys) == M2A_OK);
+    m2a_cmdbuf_release(cb2);
+
+    /* Case 3: Active GMEM RP emits pre-GMEM blit into enc->cs, swaps BO, passes fake_a7xx. */
+    struct m2a_cmdbuf *cb3 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb3) == M2A_OK);
+    struct m2a_render_pass rp_gmem;
+    memset(&rp_gmem, 0, sizeof(rp_gmem));
+    rp_gmem.width = 64u; rp_gmem.height = 64u; rp_gmem.color_count = 1u;
+    rp_gmem.colors[0].bo = orig_bo; rp_gmem.colors[0].layout = &rt_l;
+    rp_gmem.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp_gmem.colors[0].load_op = A7XX_LOAD_LOAD; rp_gmem.colors[0].store_op = A7XX_STORE_STORE;
+    rp_gmem.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+    rp_gmem.chip = &chip;
+
+    struct a7xx_render_encoder *enc_gmem = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb3, &rp_gmem, &enc_gmem) == M2A_OK);
+    M2A_ASSERT(!a7xx_render_is_noop_discard(enc_gmem));
+    a7xx_render_bind_pipeline(enc_gmem, &pipe);
+    a7xx_render_bind_blend(enc_gmem, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc_gmem, &ds_cso);
+    a7xx_render_bind_vertex_input(enc_gmem, &vi_cso);
+    a7xx_render_draw(enc_gmem, 3u, 1u, 0u, 0u);
+
+    struct m2a_blit_op pre_op = bad_op;
+    M2A_ASSERT(a7xx_render_emit_pre_gmem_blit(enc_gmem, &pre_op) == M2A_OK);
+    rp_gmem.colors[0].bo = bounce_bo;
+    M2A_ASSERT(a7xx_render_pass_end(enc_gmem) == M2A_OK);
+    M2A_ASSERT(a7xx_render_emit_pre_gmem_blit(enc_gmem, &pre_op) == M2A_ERR_INVALID_ARG);
+
+    uint64_t ep3 = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb3, &ep3) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb3, UINT64_MAX) == M2A_OK);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+    m2a_cmdbuf_release(cb3);
+
+    m2a_bo_release(bounce_bo);
+    m2a_bo_release(orig_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_r41_clear3d_pipelined_and_fallbacks(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    fcfg.strict_cache_sync = true;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_shader_bin vs_bin;
+    memset(&vs_bin, 0, sizeof(vs_bin));
+    vs_bin.stage = M2A_SHADER_STAGE_VERTEX;
+    vs_bin.code = (uint32_t *)vs_pos_col_bin;
+    vs_bin.code_bytes = sizeof(vs_pos_col_bin);
+    vs_bin.instrlen = 1u;
+    vs_bin.full_regs = 2u;
+    vs_bin.writes_pos = true;
+    vs_bin.inputs_count = 1u;
+    vs_bin.inputs[0].slot = M2A_NIR_VERT_ATTRIB_GENERIC0;
+    vs_bin.inputs[0].regid = 0u;
+    vs_bin.inputs[0].compmask = 0xfu;
+    vs_bin.outputs_count = 1u;
+    vs_bin.outputs[0].slot = M2A_NIR_VARYING_SLOT_POS;
+    vs_bin.outputs[0].regid = 0u;
+    vs_bin.outputs[0].compmask = 0xfu;
+
+    struct m2a_shader_bin fs_bin;
+    memset(&fs_bin, 0, sizeof(fs_bin));
+    fs_bin.stage = M2A_SHADER_STAGE_FRAGMENT;
+    fs_bin.code = (uint32_t *)fs_col_bin;
+    fs_bin.code_bytes = sizeof(fs_col_bin);
+    fs_bin.instrlen = 1u;
+    fs_bin.full_regs = 2u;
+    fs_bin.constlen = 4u;
+    fs_bin.driver_params_ubo_idx = -1;
+    fs_bin.consts_ubo_idx = -1;
+    fs_bin.outputs_count = 1u;
+    fs_bin.outputs[0].slot = M2A_NIR_FRAG_RESULT_DATA0;
+    fs_bin.outputs[0].regid = 0u;
+    fs_bin.outputs[0].compmask = 0xfu;
+
+    struct a7xx_sysmem_clear3d *c3 = NULL;
+    M2A_ASSERT(a7xx_sysmem_clear3d_create(dev, &vs_bin, &fs_bin, 0u, &c3) == M2A_OK);
+    m2a_device_set_clear3d(dev, c3);
+
+    struct a7xx_tex_desc td_rgba = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 256u, .height = 256u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout l_rgba;
+    M2A_ASSERT(a7xx_tex_layout_init(&l_rgba, &td_rgba, &chip) == M2A_OK);
+    struct a7xx_tex_desc td_srgb = td_rgba;
+    td_srgb.format = M2A_FMT_BGRA8_SRGB;
+    struct a7xx_tex_layout l_srgb;
+    M2A_ASSERT(a7xx_tex_layout_init(&l_srgb, &td_srgb, &chip) == M2A_OK);
+    struct a7xx_tex_desc td_a8 = td_rgba;
+    td_a8.format = M2A_FMT_A8_UNORM;
+    struct a7xx_tex_layout l_a8;
+    M2A_ASSERT(a7xx_tex_layout_init(&l_a8, &td_a8, &chip) == M2A_OK);
+    struct a7xx_tex_desc td_u8 = td_rgba;
+    td_u8.format = M2A_FMT_R8_UINT;
+    struct a7xx_tex_layout l_u8;
+    M2A_ASSERT(a7xx_tex_layout_init(&l_u8, &td_u8, &chip) == M2A_OK);
+
+    struct m2a_bo *bo1 = NULL, *bo2 = NULL, *bo3 = NULL, *bo4 = NULL, *ds_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, l_rgba.total_size, M2A_BO_GPU_READ_WRITE, false, &bo1) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, l_srgb.total_size, M2A_BO_GPU_READ_WRITE, false, &bo2) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, l_a8.total_size, M2A_BO_GPU_READ_WRITE, false, &bo3) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, l_u8.total_size, M2A_BO_GPU_READ_WRITE, false, &bo4) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 512u * 1024u, M2A_BO_GPU_READ_WRITE, false, &ds_bo) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    uint32_t *rp_words = (uint32_t *)malloc(8192u * sizeof(uint32_t));
+    M2A_ASSERT(rp_words != NULL);
+
+    /* RP1 + RP2: independent SYSMEM LOAD_CLEAR passes on RGBA8 + BGRA8_sRGB -> pipelined clear3d */
+    struct m2a_cs cs1 = { rp_words, rp_words, rp_words + 8192u, NULL };
+    struct m2a_render_pass rp1;
+    memset(&rp1, 0, sizeof(rp1));
+    rp1.width = 256u; rp1.height = 256u; rp1.color_count = 1u;
+    rp1.colors[0].bo = bo1; rp1.colors[0].layout = &l_rgba;
+    rp1.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp1.colors[0].load_op = A7XX_LOAD_CLEAR; rp1.colors[0].store_op = A7XX_STORE_STORE;
+    rp1.mode_pref = A7XX_RP_MODE_FORCE_SYSMEM; rp1.tracked_read_hazards = true; rp1.chip = &chip;
+    rp1.cs = &cs1;
+    struct a7xx_render_encoder *enc = NULL;
+    struct a7xx_rp_end_stats st;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp1, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(st.used_clear3d);
+
+    struct m2a_cs cs2 = { rp_words, rp_words, rp_words + 8192u, NULL };
+    struct m2a_render_pass rp2 = rp1;
+    rp2.colors[0].bo = bo2; rp2.colors[0].layout = &l_srgb;
+    rp2.colors[0].format = M2A_FMT_BGRA8_SRGB;
+    rp2.cs = &cs2;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp2, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(st.used_clear3d);
+    uint32_t dw2 = m2a_cs_dwords(&cs2);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(rp_words, dw2, M2A_CP_BLIT), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(rp_words, dw2, M2A_CP_WAIT_FOR_IDLE), 0ULL); /* real cb keeps RP pipelined with 0 WFI */
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(rp_words, dw2, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(rp_words, dw2, M2A_VGT_CCU_INVALIDATE_COLOR), 0ULL);
+    M2A_ASSERT(count_pkt7_op(rp_words, dw2, M2A_CP_LOAD_STATE6_FRAG) >= 1u);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(rp_words, dw2, M2A_CP_DRAW_INDX_OFFSET), 1ULL);
+
+    /* Non-eligible fallbacks must keep 2D CP_BLIT clear */
+    struct m2a_cs cs_fb = { rp_words, rp_words, rp_words + 8192u, NULL };
+    struct m2a_render_pass rp_a8 = rp1;
+    rp_a8.colors[0].bo = bo3; rp_a8.colors[0].layout = &l_a8;
+    rp_a8.colors[0].format = M2A_FMT_A8_UNORM;
+    rp_a8.cs = &cs_fb;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp_a8, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(!st.used_clear3d);
+    M2A_ASSERT(count_pkt7_op(rp_words, m2a_cs_dwords(&cs_fb), M2A_CP_BLIT) >= 1u);
+
+    cs_fb.cur = cs_fb.start;
+    struct m2a_render_pass rp_u8 = rp1;
+    rp_u8.colors[0].bo = bo4; rp_u8.colors[0].layout = &l_u8;
+    rp_u8.colors[0].format = M2A_FMT_R8_UINT;
+    rp_u8.cs = &cs_fb;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp_u8, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(!st.used_clear3d);
+
+    cs_fb.cur = cs_fb.start;
+    struct m2a_render_pass rp_ds = rp1;
+    rp_ds.has_ds = true; rp_ds.ds.bo = ds_bo; rp_ds.ds.format = M2A_FMT_D32_FLOAT;
+    rp_ds.ds.depth_load_op = A7XX_LOAD_DONT_CARE; rp_ds.ds.store_op = A7XX_STORE_DONT_CARE;
+    rp_ds.cs = &cs_fb;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp_ds, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(!st.used_clear3d);
+
+    cs_fb.cur = cs_fb.start;
+    struct m2a_render_pass rp_fbf = rp1;
+    rp_fbf.uses_fb_fetch = true;
+    rp_fbf.cs = &cs_fb;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp_fbf, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(!st.used_clear3d);
+
+    cs_fb.cur = cs_fb.start;
+    struct m2a_render_pass rp_multi = rp1;
+    rp_multi.color_count = 2u;
+    rp_multi.colors[1] = rp1.colors[0];
+    rp_multi.colors[1].bo = bo2;
+    rp_multi.colors[1].layout = &l_srgb;
+    rp_multi.colors[1].format = M2A_FMT_BGRA8_SRGB;
+    rp_multi.cs = &cs_fb;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp_multi, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(!st.used_clear3d);
+
+    /* Real CB multi-RP clear3d + prior 2D blit hazard test on fake_a750 */
+    struct m2a_blit_op bop;
+    memset(&bop, 0, sizeof(bop));
+    bop.kind = A7XX_BLIT_CLEAR_COLOR;
+    bop.chip = &chip;
+    bop.dst_bo = bo1; bop.dst_layout = &l_rgba; bop.dst_format = M2A_FMT_RGBA8_UNORM;
+    bop.width = 256u; bop.height = 256u;
+    a7xx_hw_emit_blit(cb, &bop);
+
+    struct m2a_render_pass rp_real = rp1;
+    rp_real.cs = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp_real, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(st.used_clear3d);
+
+    struct m2a_render_pass rp_real2 = rp2;
+    rp_real2.cs = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp_real2, &enc) == M2A_OK);
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(st.used_clear3d);
+
+    uint64_t ep = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    free(rp_words);
+    m2a_cmdbuf_release(cb);
+    m2a_bo_release(ds_bo);
+    m2a_bo_release(bo4);
+    m2a_bo_release(bo3);
+    m2a_bo_release(bo2);
+    m2a_bo_release(bo1);
+    m2a_device_set_clear3d(dev, NULL);
+    a7xx_sysmem_clear3d_destroy(c3);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_r55_gmem_overlap_midpass_demote_flip(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *rt0_bo = NULL, *vb_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, false, &vb_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(vb_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 64u, .height = 64u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt0_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td, &chip) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED,
+                            false, &rt0_bo) == M2A_OK);
+    m2a_bo_sync_cache(rt0_bo, 0ULL, rt0_l.total_size, M2A_CACHE_CLEAN);
+
+    struct a7xx_graphics_pipeline_desc pd_w0, pd_w1, pd_fb0;
+    memset(&pd_w0, 0, sizeof(pd_w0));
+    fill_vs_pos_col_desc(&pd_w0.vs, vs_bo, 0ULL);
+    fill_fs_col_desc(&pd_w0.fs, fs_bo, 0ULL);
+    pd_w0.fs.mrt_regid[0] = 0u;
+    pd_w0.fs.mrt_regid[1] = M2A_A7XX_REG_INVALID;
+    pd_w0.prim_type = A7XX_PRIM_TRILIST;
+    pd_w0.mrt_count = 2u;
+    pd_w0.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd_w0.mrt_formats[1] = M2A_FMT_RGBA16_FLOAT;
+    pd_w0.chip = &chip;
+
+    pd_w1 = pd_w0;
+    pd_w1.fs.mrt_regid[0] = M2A_A7XX_REG_INVALID;
+    pd_w1.fs.mrt_regid[1] = 0u;
+
+    pd_fb0 = pd_w0;
+    pd_fb0.fs.mrt_regid[0] = 0u;
+    pd_fb0.fs.mrt_regid[1] = M2A_A7XX_REG_INVALID;
+    pd_fb0.fs.uses_fb_fetch = true;
+    pd_fb0.fs.fbfetch_mrt_mask = 0x1u;
+
+    struct a7xx_graphics_pipeline pipe_w0, pipe_w1, pipe_fb0;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_w0, &pd_w0) == M2A_OK);
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_w1, &pd_w1) == M2A_OK);
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_fb0, &pd_fb0) == M2A_OK);
+
+    struct a7xx_rasterizer_desc rd = {.cull_mode = A7XX_CULL_NONE, .polygon_mode = A7XX_POLY_FILL, .line_width = 1.0f};
+    struct a7xx_rasterizer_cso rast_cso;
+    M2A_ASSERT(a7xx_rasterizer_cso_bake(&rast_cso, &rd) == M2A_OK);
+    struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+    vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 64u, 64u};
+    struct a7xx_viewport_scissor_cso vp_cso;
+    M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+    struct a7xx_blend_desc bd = {.mrt_count = 2u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    bd.attachments[1].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {.binding_count = 1u, .attrib_count = 2u};
+    vid.bindings[0].stride = 32u;
+    vid.attribs[0] = (struct a7xx_vertex_attrib_desc){0u, 0u, M2A_FMT_RGBA32_FLOAT, 0u};
+    vid.attribs[1] = (struct a7xx_vertex_attrib_desc){1u, 0u, M2A_FMT_RGBA32_FLOAT, 16u};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    struct m2a_render_pass rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.width = 64u; rp.height = 64u; rp.color_count = 2u;
+    rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+    rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.colors[1].format = M2A_FMT_RGBA16_FLOAT;
+    rp.colors[1].load_op = A7XX_LOAD_DONT_CARE; rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+    rp.colors[1].memoryless = true;
+    rp.mode_pref = A7XX_RP_MODE_AUTO;
+    rp.chip = &chip;
+
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    M2A_ASSERT(enc->fbfetch_demote_possible);
+    a7xx_render_bind_rasterizer(enc, &rast_cso);
+    a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+
+    /* Draw 0 (pre-fb_fetch): keeps NO_FLUSH (no speculative gid=10). */
+    a7xx_render_bind_pipeline(enc, &pipe_w0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw0 = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT(enc->fbfetch_demote_possible);
+    const uint32_t *dcs_w = (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->draw_cs_bo) + enc->draw_cs_off);
+    M2A_ASSERT(!cs_has_set_draw_state_gid(dcs_w, dw0, 10u, M2A_A7XX_DS_GMEM));
+    M2A_ASSERT(!cs_has_set_draw_state_gid(dcs_w, dw0, 10u, M2A_A7XX_DS_ALL));
+    M2A_ASSERT(!enc->gmem_gid10_enabled);
+
+    /* Draw 1: touches memoryless MRT1 -> flips may_demote=false, disables gid=10 and runs NO_FLUSH. */
+    a7xx_render_bind_pipeline(enc, &pipe_w1);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw1 = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT(!enc->fbfetch_demote_possible);
+    M2A_ASSERT(!enc->gmem_gid10_enabled);
+
+    /* Draw 2: fb_fetch reads MRT0 written by Draw 0 -> Group 0 FLUSH_PER_OVERLAP -> 0 SW RAW barriers! */
+    a7xx_render_bind_pipeline(enc, &pipe_fb0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw2 = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w + dw1, dw2 - dw1, M2A_VGT_CCU_CLEAN_COLOR), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w + dw1, dw2 - dw1, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w + dw1, dw2 - dw1, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+
+    /* Draw 3: non-fb WAR write to MRT0 emits gid=10 (no WFI)! */
+    a7xx_render_bind_pipeline(enc, &pipe_w0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw3 = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w + dw2, dw3 - dw2, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+    M2A_ASSERT(cs_has_set_draw_state_gid(dcs_w + dw2, dw3 - dw2, 10u, M2A_A7XX_DS_GMEM));
+    M2A_ASSERT(enc->gmem_gid10_enabled);
+
+    /* Draw 4: fb_fetch reads MRT0 -> disables gid=10 (1u << 17) and emits 0 RAW barriers! */
+    a7xx_render_bind_pipeline(enc, &pipe_fb0);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    uint32_t dw4 = m2a_cs_dwords(&enc->draw_cs);
+    M2A_ASSERT(!enc->gmem_gid10_enabled);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(dcs_w + dw3, dw4 - dw3, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w + dw3, dw4 - dw3, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+
+    struct a7xx_rp_end_stats st;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(st.used_gmem);
+    M2A_ASSERT_EQ_U64(st.fb_raw_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(st.fb_war_barriers, 0ULL);
+    M2A_ASSERT_EQ_U64(st.gmem_nf_draws, 2ULL);
+    M2A_ASSERT_EQ_U64(st.gmem_ov_draws, 1ULL);
+
+    uint64_t ep = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_cmdbuf_release(cb);
+    m2a_bo_release(vb_bo);
+    m2a_bo_release(rt0_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void r75_count_tile_clears_and_end_resolves(const uint32_t *words,
+                                                     uint32_t count,
+                                                     uint32_t *out_clears,
+                                                     uint32_t *out_end_resolves_pre_resolve) {
+    bool in_tile_pre_resolve = false;
+    uint32_t clears = 0u;
+    uint32_t end_resolves = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t w = words[i];
+        if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            uint32_t n = w & 0x7fu;
+            uint32_t base = (w >> 8) & 0x3ffffu;
+            if (in_tile_pre_resolve) {
+                for (uint32_t k = 0u; k < n && i + 1u + k < count; k++) {
+                    if (base + k == M2A_REG_A7XX_RB_BLIT_INFO &&
+                        (words[i + 1u + k] & 0xfu) == 2u) {
+                        clears++;
+                    }
+                }
+            }
+            i += n;
+        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            uint32_t n = w & 0x3fffu;
+            uint32_t op = (w >> 16) & 0x7fu;
+            if (op == M2A_CP_SET_MARKER && n >= 1u && i + 1u < count) {
+                uint32_t mrk = words[i + 1u] & 0x1fu;
+                if (mrk == (M2A_A7XX_RM_BIN_RENDER_START | M2A_A7XX_RM_USES_GMEM)) {
+                    in_tile_pre_resolve = true;
+                } else if (mrk == (M2A_A7XX_RM_BIN_RESOLVE | M2A_A7XX_RM_USES_GMEM) ||
+                           mrk == M2A_A7XX_RM_BIN_RENDER_END) {
+                    in_tile_pre_resolve = false;
+                }
+            } else if (in_tile_pre_resolve && op == M2A_CP_EVENT_WRITE7 && n >= 1u && i + 1u < count) {
+                uint32_t ev = words[i + 1u] & M2A_CP_EVENT_WRITE7_0_EVENT__MASK;
+                if (ev == M2A_VGT_CCU_END_RESOLVE_GROUP) {
+                    end_resolves++;
+                }
+            }
+            i += n;
+        }
+    }
+    *out_clears = clears;
+    *out_end_resolves_pre_resolve = end_resolves;
+}
+
+static void test_r75_gmem_unaligned_dont_care_edge_tiles_only(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *vb_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, false, &vb_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(vb_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+
+    struct a7xx_graphics_pipeline_desc pd_fb;
+    memset(&pd_fb, 0, sizeof(pd_fb));
+    fill_vs_pos_col_desc(&pd_fb.vs, vs_bo, 0ULL);
+    fill_fs_col_desc(&pd_fb.fs, fs_bo, 0ULL);
+    pd_fb.fs.mrt_regid[0] = 0u;
+    pd_fb.fs.mrt_regid[1] = 1u;
+    pd_fb.fs.uses_fb_fetch = true;
+    pd_fb.fs.fbfetch_mrt_mask = 0x1u;
+    pd_fb.prim_type = A7XX_PRIM_TRILIST;
+    pd_fb.mrt_count = 2u;
+    pd_fb.mrt_formats[0] = M2A_FMT_RGBA16_FLOAT;
+    pd_fb.mrt_formats[1] = M2A_FMT_RGBA8_UNORM;
+    pd_fb.chip = &chip;
+    struct a7xx_graphics_pipeline pipe_fb;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_fb, &pd_fb) == M2A_OK);
+
+    struct a7xx_rasterizer_desc rd = {.cull_mode = A7XX_CULL_NONE, .polygon_mode = A7XX_POLY_FILL, .line_width = 1.0f};
+    struct a7xx_rasterizer_cso rast_cso;
+    M2A_ASSERT(a7xx_rasterizer_cso_bake(&rast_cso, &rd) == M2A_OK);
+    struct a7xx_blend_desc bd = {.mrt_count = 2u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    bd.attachments[1].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {.binding_count = 1u, .attrib_count = 2u};
+    vid.bindings[0].stride = 32u;
+    vid.attribs[0] = (struct a7xx_vertex_attrib_desc){0u, 0u, M2A_FMT_RGBA32_FLOAT, 0u};
+    vid.attribs[1] = (struct a7xx_vertex_attrib_desc){1u, 0u, M2A_FMT_RGBA32_FLOAT, 16u};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    uint32_t *ib_words = (uint32_t *)calloc(65536u, sizeof(uint32_t));
+    M2A_ASSERT(ib_words != NULL);
+
+    /* Case 1: 2584x4056 (2584 & 15 != 0, 4056 & 3 == 0): only rightmost edge column clears & syncs. */
+    {
+        struct a7xx_tex_desc td0 = {
+            .format = M2A_FMT_RGBA16_FLOAT, .type = A7XX_TEX_TYPE_2D,
+            .width = 2584u, .height = 4056u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+            .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+        };
+        struct a7xx_tex_layout rt0_l;
+        M2A_ASSERT(a7xx_tex_layout_init(&rt0_l, &td0, &chip) == M2A_OK);
+        struct m2a_bo *rt0_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, rt0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt0_bo) == M2A_OK);
+
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 2584u; rp.height = 4056u; rp.color_count = 2u;
+        rp.colors[0].bo = rt0_bo; rp.colors[0].layout = &rt0_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.colors[1].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[1].load_op = A7XX_LOAD_DONT_CARE; rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+        rp.colors[1].memoryless = true;
+        rp.uses_fb_fetch = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.auto_hw_binning = false;
+        rp.chip = &chip;
+
+        bool plan_use_gmem = false;
+        struct a7xx_gmem_config cfg;
+        M2A_ASSERT(a7xx_render_plan_gmem(&rp, &chip, &plan_use_gmem, &cfg) == M2A_OK);
+        M2A_ASSERT(plan_use_gmem);
+        M2A_ASSERT(cfg.nbins_x >= 3u && cfg.nbins_y >= 12u);
+
+        struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+        vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 2584.0f, 4056.0f, 0.0f, 1.0f};
+        vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 2584u, 4056u};
+        struct a7xx_viewport_scissor_cso vp_cso;
+        M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+
+        /* 1a. Capture PM4 in ext_cs and assert only cfg.nbins_y edge tiles clear & invalidate. */
+        struct m2a_cmdbuf *cb_pm4 = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb_pm4) == M2A_OK);
+        memset(ib_words, 0, 65536u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL};
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb_pm4, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_fb);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem && st.final_nbins == cfg.nbins);
+
+        uint32_t clears = 0u, end_resolves = 0u;
+        r75_count_tile_clears_and_end_resolves(ib_words, m2a_cs_dwords(&ext_cs),
+                                               &clears, &end_resolves);
+        M2A_ASSERT_EQ_U64(clears, cfg.nbins_y);
+        M2A_ASSERT_EQ_U64(end_resolves, cfg.nbins_y);
+        M2A_ASSERT(clears < cfg.nbins);
+        m2a_cmdbuf_release(cb_pm4);
+
+        /* 1b. Submit normal CB via fake_a750 and verify 0 GPU faults. */
+        rp.cs = NULL;
+        struct m2a_cmdbuf *cb_run = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb_run) == M2A_OK);
+        enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb_run, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_fb);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb_run, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb_run, UINT64_MAX) == M2A_OK);
+        struct m2a_fake_fault_info fi;
+        M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+        m2a_cmdbuf_release(cb_run);
+        m2a_bo_release(rt0_bo);
+    }
+
+    /* Case 2: 100x50 single-tile unaligned pass: edge tile still cleared & synced. */
+    {
+        struct a7xx_tex_desc td1 = {
+            .format = M2A_FMT_RGBA16_FLOAT, .type = A7XX_TEX_TYPE_2D,
+            .width = 100u, .height = 50u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+            .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+        };
+        struct a7xx_tex_layout rt1_l;
+        M2A_ASSERT(a7xx_tex_layout_init(&rt1_l, &td1, &chip) == M2A_OK);
+        struct m2a_bo *rt1_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, rt1_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt1_bo) == M2A_OK);
+
+        struct a7xx_graphics_pipeline_desc pd1 = pd_fb;
+        pd1.mrt_count = 1u;
+        struct a7xx_graphics_pipeline pipe1;
+        M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe1, &pd1) == M2A_OK);
+
+        struct a7xx_viewport_scissor_desc vpd1 = {.viewport_count = 1u};
+        vpd1.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 100.0f, 50.0f, 0.0f, 1.0f};
+        vpd1.scissors[0] = (struct a7xx_scissor){0u, 0u, 100u, 50u};
+        struct a7xx_viewport_scissor_cso vp1_cso;
+        M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp1_cso, &vpd1) == M2A_OK);
+
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        memset(ib_words, 0, 65536u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL};
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 100u; rp.height = 50u; rp.color_count = 1u;
+        rp.colors[0].bo = rt1_bo; rp.colors[0].layout = &rt1_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.uses_fb_fetch = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.auto_hw_binning = false;
+        rp.chip = &chip;
+        rp.cs = &ext_cs;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe1);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp1_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT_EQ_U64(st.final_nbins, 1ULL);
+
+        uint32_t clears = 0u, end_resolves = 0u;
+        r75_count_tile_clears_and_end_resolves(ib_words, m2a_cs_dwords(&ext_cs),
+                                               &clears, &end_resolves);
+        M2A_ASSERT_EQ_U64(clears, 1ULL);
+        M2A_ASSERT_EQ_U64(end_resolves, 1ULL);
+        m2a_cmdbuf_release(cb);
+        m2a_bo_release(rt1_bo);
+    }
+
+    free(ib_words);
+    m2a_bo_release(vb_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_r77_gmem_deferred_end_wfi_and_vsc_guard(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *vb_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, false, &vb_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(vb_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+
+    struct a7xx_graphics_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    fill_vs_pos_col_desc(&pd.vs, vs_bo, 0ULL);
+    fill_fs_col_desc(&pd.fs, fs_bo, 0ULL);
+    pd.fs.mrt_regid[0] = 0u;
+    pd.prim_type = A7XX_PRIM_TRILIST;
+    pd.mrt_count = 1u;
+    pd.mrt_formats[0] = M2A_FMT_RGBA8_UNORM;
+    pd.chip = &chip;
+    struct a7xx_graphics_pipeline pipe;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe, &pd) == M2A_OK);
+
+    struct a7xx_rasterizer_desc rd = {.cull_mode = A7XX_CULL_NONE, .polygon_mode = A7XX_POLY_FILL, .line_width = 1.0f};
+    struct a7xx_rasterizer_cso rast_cso;
+    M2A_ASSERT(a7xx_rasterizer_cso_bake(&rast_cso, &rd) == M2A_OK);
+    struct a7xx_blend_desc bd = {.mrt_count = 1u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {.binding_count = 1u, .attrib_count = 2u};
+    vid.bindings[0].stride = 32u;
+    vid.attribs[0] = (struct a7xx_vertex_attrib_desc){0u, 0u, M2A_FMT_RGBA32_FLOAT, 0u};
+    vid.attribs[1] = (struct a7xx_vertex_attrib_desc){1u, 0u, M2A_FMT_RGBA32_FLOAT, 16u};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_RGBA8_UNORM, .type = A7XX_TEX_TYPE_2D,
+        .width = 512u, .height = 512u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_l, &td, &chip) == M2A_OK);
+    struct m2a_bo *bo_a = NULL, *bo_b = NULL, *bo_c = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, false, &bo_a) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, false, &bo_b) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, false, &bo_c) == M2A_OK);
+
+    struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+    vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f};
+    vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 512u, 512u};
+    struct a7xx_viewport_scissor_cso vp_cso;
+    M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    uint32_t *w1 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    uint32_t *w2 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    uint32_t *w3 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    uint32_t *w4 = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    M2A_ASSERT(w1 && w2 && w3 && w4);
+
+    /* RP1: hw_bin GMEM writing bo_a -> ends with VGT_CCU_RESOLVE_CLEAN only (0 end WFI / WAIT_MEM_WRITES). */
+    struct m2a_cs cs1 = {w1, w1, w1 + 32768u, NULL};
+    struct m2a_render_pass rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.width = 512u; rp.height = 512u; rp.color_count = 1u;
+    rp.colors[0].bo = bo_a; rp.colors[0].layout = &rt_l;
+    rp.colors[0].format = M2A_FMT_RGBA8_UNORM;
+    rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.force_hw_binning = true;
+    rp.tracked_read_hazards = true;
+    rp.chip = &chip;
+    rp.cs = &cs1;
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_rasterizer(enc, &rast_cso);
+    a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st1;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st1) == M2A_OK);
+    M2A_ASSERT(st1.used_gmem && st1.used_hw_binning);
+    uint32_t dw1 = m2a_cs_dwords(&cs1);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(w1, dw1, M2A_VGT_CCU_RESOLVE_CLEAN), 1ULL);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(w1, dw1, M2A_CP_WAIT_FOR_IDLE), 2ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(w1, dw1, M2A_CP_WAIT_MEM_WRITES), 1ULL);
+
+    /* RP2: independent hw_bin GMEM writing bo_b -> VSC guard emits 1 WFI before CP_SET_PSEUDO_REG. */
+    struct m2a_cs cs2 = {w2, w2, w2 + 32768u, NULL};
+    struct m2a_render_pass rp2 = rp;
+    rp2.colors[0].bo = bo_b;
+    rp2.cs = &cs2;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp2, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_rasterizer(enc, &rast_cso);
+    a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st2;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st2) == M2A_OK);
+    M2A_ASSERT(st2.used_gmem && st2.used_hw_binning);
+    uint32_t dw2 = m2a_cs_dwords(&cs2);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(w2, dw2, M2A_CP_WAIT_FOR_IDLE), 2ULL);
+
+    /* RP3: independent SYSMEM writing fresh bo_c -> drains GMEM RB_BLIT resolve (1 WFI) and
+     * piggybacks CACHE_INVALIDATE7 onto that mandatory WFI (0 WAIT_MEM_WRITES). */
+    struct m2a_cs cs3 = {w3, w3, w3 + 32768u, NULL};
+    struct m2a_render_pass rp3 = rp;
+    rp3.colors[0].bo = bo_c;
+    rp3.colors[0].load_op = A7XX_LOAD_DONT_CARE;
+    rp3.force_hw_binning = false;
+    rp3.mode_pref = A7XX_RP_MODE_FORCE_SYSMEM;
+    rp3.cs = &cs3;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp3, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_rasterizer(enc, &rast_cso);
+    a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st3;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st3) == M2A_OK);
+    M2A_ASSERT(!st3.used_gmem);
+    uint32_t dw3 = m2a_cs_dwords(&cs3);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(w3, dw3, M2A_VGT_CACHE_INVALIDATE7), 1ULL);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(w3, dw3, M2A_CP_WAIT_FOR_IDLE), 1ULL);
+    M2A_ASSERT_EQ_U64(count_pkt7_op(w3, dw3, M2A_CP_WAIT_MEM_WRITES), 0ULL);
+
+    /* RP4: pipelined SYSMEM reusing bo_a (written by GMEM RP1) -> RP3 already invalidated CCU + UCHE! */
+    struct m2a_cs cs4 = {w4, w4, w4 + 32768u, NULL};
+    struct m2a_render_pass rp4 = rp3;
+    rp4.colors[0].bo = bo_a;
+    rp4.colors[0].load_op = A7XX_LOAD_LOAD;
+    rp4.cs = &cs4;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp4, &enc) == M2A_OK);
+    a7xx_render_bind_pipeline(enc, &pipe);
+    a7xx_render_bind_rasterizer(enc, &rast_cso);
+    a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+    a7xx_render_bind_blend(enc, &blend_cso);
+    a7xx_render_bind_depth_stencil(enc, &ds_cso);
+    a7xx_render_bind_vertex_input(enc, &vi_cso);
+    a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+    a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+    struct a7xx_rp_end_stats st4;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st4) == M2A_OK);
+    M2A_ASSERT(!st4.used_gmem);
+    uint32_t dw4 = m2a_cs_dwords(&cs4);
+    M2A_ASSERT_EQ_U64(count_pkt7_event7(w4, dw4, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+    M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(w4, dw4, M2A_CP_WAIT_FOR_IDLE), 0ULL);
+
+    struct m2a_bo *ex[4] = {NULL, NULL, NULL, NULL};
+    const uint32_t *warr[4] = {w1, w2, w3, w4};
+    const uint32_t dwarr[4] = {dw1, dw2, dw3, dw4};
+    for (uint32_t i = 0u; i < 4u; i++) {
+        M2A_ASSERT(m2a_bo_alloc(dev, (uint64_t)dwarr[i] * 4ULL,
+                                M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &ex[i]) == M2A_OK);
+        memcpy(m2a_bo_cpu_map(ex[i]), warr[i], (size_t)dwarr[i] * 4u);
+        m2a_bo_sync_cache(ex[i], 0ULL, (uint64_t)dwarr[i] * 4ULL, M2A_CACHE_CLEAN);
+        M2A_ASSERT(m2a_cmdbuf_attach_bo(cb, ex[i]) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_add_ib(cb, ex[i], dwarr[i]) == M2A_OK);
+        m2a_bo_release(ex[i]);
+    }
+    uint64_t ep = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    free(w1); free(w2); free(w3); free(w4);
+    m2a_cmdbuf_release(cb);
+    m2a_bo_release(bo_a);
+    m2a_bo_release(bo_b);
+    m2a_bo_release(bo_c);
+    m2a_bo_release(vb_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
+static void test_t6_2584x4056_and_1800x2880_multirt_gmem_pruning_and_hazards(void) {
+    struct m2a_chip_info chip = make_gmem_test_chip();
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *vs_bo = NULL, *fs_bo = NULL, *vb_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &vs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_SHADER | M2A_BO_CPU_CACHED, false, &fs_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, false, &vb_bo) == M2A_OK);
+    memcpy(m2a_bo_cpu_map(vs_bo), vs_pos_col_bin, sizeof(vs_pos_col_bin));
+    memcpy(m2a_bo_cpu_map(fs_bo), fs_col_bin, sizeof(fs_col_bin));
+    m2a_bo_sync_cache(vs_bo, 0ULL, sizeof(vs_pos_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(fs_bo, 0ULL, sizeof(fs_col_bin), M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(vb_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+
+    /* Pipelines: MRT0-only write (+ fb_fetch on MRT0 only) vs 2-MRT write. */
+    struct a7xx_graphics_pipeline_desc pd_w0_fb;
+    memset(&pd_w0_fb, 0, sizeof(pd_w0_fb));
+    fill_vs_pos_col_desc(&pd_w0_fb.vs, vs_bo, 0ULL);
+    fill_fs_col_desc(&pd_w0_fb.fs, fs_bo, 0ULL);
+    pd_w0_fb.fs.mrt_regid[0] = 0u;
+    pd_w0_fb.fs.mrt_regid[1] = M2A_A7XX_REG_INVALID;
+    pd_w0_fb.fs.uses_fb_fetch = true;
+    pd_w0_fb.fs.fbfetch_mrt_mask = 0x1u;
+    pd_w0_fb.prim_type = A7XX_PRIM_TRILIST;
+    pd_w0_fb.mrt_count = 2u;
+    pd_w0_fb.mrt_formats[0] = M2A_FMT_RGBA16_FLOAT;
+    pd_w0_fb.mrt_formats[1] = M2A_FMT_RGBA8_UNORM;
+    pd_w0_fb.chip = &chip;
+    struct a7xx_graphics_pipeline pipe_w0_fb;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_w0_fb, &pd_w0_fb) == M2A_OK);
+
+    struct a7xx_graphics_pipeline_desc pd_w0 = pd_w0_fb;
+    pd_w0.fs.uses_fb_fetch = false;
+    pd_w0.fs.fbfetch_mrt_mask = 0u;
+    struct a7xx_graphics_pipeline pipe_w0;
+    M2A_ASSERT(a7xx_graphics_pipeline_bake(&pipe_w0, &pd_w0) == M2A_OK);
+
+    struct a7xx_rasterizer_desc rd = {.cull_mode = A7XX_CULL_NONE, .polygon_mode = A7XX_POLY_FILL, .line_width = 1.0f};
+    struct a7xx_rasterizer_cso rast_cso;
+    M2A_ASSERT(a7xx_rasterizer_cso_bake(&rast_cso, &rd) == M2A_OK);
+    struct a7xx_blend_desc bd = {.mrt_count = 2u, .sample_mask = 0xffffu};
+    bd.attachments[0].write_mask = 0xfu;
+    bd.attachments[1].write_mask = 0xfu;
+    struct a7xx_blend_cso blend_cso;
+    M2A_ASSERT(a7xx_blend_cso_bake(&blend_cso, &bd) == M2A_OK);
+    struct a7xx_depth_stencil_desc dsd = {.depth_compare_op = A7XX_CMP_ALWAYS};
+    struct a7xx_depth_stencil_cso ds_cso;
+    M2A_ASSERT(a7xx_depth_stencil_cso_bake(&ds_cso, &dsd) == M2A_OK);
+    struct a7xx_vertex_input_desc vid = {.binding_count = 1u, .attrib_count = 2u};
+    vid.bindings[0].stride = 32u;
+    vid.attribs[0] = (struct a7xx_vertex_attrib_desc){0u, 0u, M2A_FMT_RGBA32_FLOAT, 0u};
+    vid.attribs[1] = (struct a7xx_vertex_attrib_desc){1u, 0u, M2A_FMT_RGBA32_FLOAT, 16u};
+    struct a7xx_vertex_input_cso vi_cso;
+    M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
+
+    struct a7xx_tex_desc td_lg0 = {
+        .format = M2A_FMT_RGBA16_FLOAT, .type = A7XX_TEX_TYPE_2D,
+        .width = 2584u, .height = 4056u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_desc td_lg1 = td_lg0;
+    td_lg1.format = M2A_FMT_RGBA8_UNORM;
+    struct a7xx_tex_desc td_ds_lg = td_lg0;
+    td_ds_lg.format = M2A_FMT_D32_FLOAT;
+    struct a7xx_tex_layout rt_lg0_l, rt_lg1_l, ds_lg_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_lg0_l, &td_lg0, &chip) == M2A_OK);
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_lg1_l, &td_lg1, &chip) == M2A_OK);
+    M2A_ASSERT(a7xx_tex_layout_init(&ds_lg_l, &td_ds_lg, &chip) == M2A_OK);
+    struct m2a_bo *rt_lg0_bo = NULL, *rt_lg1_bo = NULL, *ds_lg_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_lg0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_lg0_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_lg1_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_lg1_bo) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, ds_lg_l.total_size, M2A_BO_GPU_READ_WRITE, false, &ds_lg_bo) == M2A_OK);
+
+    uint32_t *ib_words = (uint32_t *)calloc(65536u, sizeof(uint32_t));
+    M2A_ASSERT(ib_words != NULL);
+
+    /* Case 1: 2584x4056 2-MRT (RGBA16F + RGBA8) plans 48 bins (3x16), and dead memoryless MRT1
+     * with LOAD_CLEAR + uses_fb_fetch (fbfetch_mrt_mask=0x1) prunes 48 -> 32 bins. */
+    {
+        struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+        vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 2584.0f, 4056.0f, 0.0f, 1.0f};
+        vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 2584u, 4056u};
+        struct a7xx_viewport_scissor_cso vp_cso;
+        M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 2584u; rp.height = 4056u; rp.color_count = 2u;
+        rp.colors[0].bo = rt_lg0_bo; rp.colors[0].layout = &rt_lg0_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.colors[1].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[1].load_op = A7XX_LOAD_CLEAR; rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+        rp.colors[1].memoryless = true;
+        rp.uses_fb_fetch = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+
+        bool plan_use_gmem = false;
+        struct a7xx_gmem_config cfg_2mrt;
+        M2A_ASSERT(a7xx_render_plan_gmem(&rp, &chip, &plan_use_gmem, &cfg_2mrt) == M2A_OK);
+        M2A_ASSERT(plan_use_gmem);
+        M2A_ASSERT_EQ_U64(cfg_2mrt.nbins, 48ULL);
+
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        memset(ib_words, 0, 65536u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL};
+        rp.cs = &ext_cs;
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_w0_fb);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem);
+        M2A_ASSERT_EQ_U64(st.orig_nbins, 48ULL);
+        M2A_ASSERT_EQ_U64(st.final_nbins, 32ULL);
+        M2A_ASSERT_EQ_U64(st.pruned_memless_count, 1ULL);
+        /* Only MRT0 tile clear (2u) & store (0u) (1 per tile = 32), dead MRT1 LOAD_CLEAR elided. */
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_vgt_blit(ib_words, dw, 2u), 32ULL);
+        M2A_ASSERT_EQ_U64(gmem_cs_count_vgt_blit(ib_words, dw, 0u), 32ULL);
+        m2a_cmdbuf_release(cb);
+
+        /* Also verify non-memoryless STORE_DONT_CARE unused MRT1 prunes 48 -> 32 with pruned_memless_count == 0. */
+        struct m2a_cmdbuf *cb_nm = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb_nm) == M2A_OK);
+        rp.uses_fb_fetch = false;
+        rp.colors[1].memoryless = false;
+        rp.colors[1].bo = rt_lg1_bo;
+        rp.colors[1].layout = &rt_lg1_l;
+        rp.colors[1].load_op = A7XX_LOAD_LOAD;
+        rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+        rp.cs = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb_nm, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st_nm;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st_nm) == M2A_OK);
+        M2A_ASSERT(st_nm.used_gmem);
+        M2A_ASSERT_EQ_U64(st_nm.orig_nbins, 48ULL);
+        M2A_ASSERT_EQ_U64(st_nm.final_nbins, 32ULL);
+        M2A_ASSERT_EQ_U64(st_nm.pruned_memless_count, 0ULL);
+        uint64_t ep = 0ULL;
+        M2A_ASSERT(m2a_cmdbuf_commit(cb_nm, &ep) == M2A_OK);
+        M2A_ASSERT(m2a_cmdbuf_wait_completed(cb_nm, UINT64_MAX) == M2A_OK);
+        struct m2a_fake_fault_info fi;
+        M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+        m2a_cmdbuf_release(cb_nm);
+    }
+
+    /* Case 2: 1800x2880 2-MRT (RGBA16F + RGBA8) plans 24 bins (4x6), and dead STORE_DONT_CARE
+     * MRT1 prunes 24 -> 16 bins. */
+    {
+        struct a7xx_tex_desc td_md0 = td_lg0;
+        td_md0.width = 1800u; td_md0.height = 2880u;
+        struct a7xx_tex_desc td_md1 = td_md0;
+        td_md1.format = M2A_FMT_RGBA8_UNORM;
+        struct a7xx_tex_layout rt_md0_l, rt_md1_l;
+        M2A_ASSERT(a7xx_tex_layout_init(&rt_md0_l, &td_md0, &chip) == M2A_OK);
+        M2A_ASSERT(a7xx_tex_layout_init(&rt_md1_l, &td_md1, &chip) == M2A_OK);
+        struct m2a_bo *rt_md0_bo = NULL, *rt_md1_bo = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, rt_md0_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_md0_bo) == M2A_OK);
+        M2A_ASSERT(m2a_bo_alloc(dev, rt_md1_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_md1_bo) == M2A_OK);
+
+        struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+        vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 1800.0f, 2880.0f, 0.0f, 1.0f};
+        vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 1800u, 2880u};
+        struct a7xx_viewport_scissor_cso vp_cso;
+        M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 1800u; rp.height = 2880u; rp.color_count = 2u;
+        rp.colors[0].bo = rt_md0_bo; rp.colors[0].layout = &rt_md0_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_DONT_CARE; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.colors[1].bo = rt_md1_bo; rp.colors[1].layout = &rt_md1_l;
+        rp.colors[1].format = M2A_FMT_RGBA8_UNORM;
+        rp.colors[1].load_op = A7XX_LOAD_DONT_CARE; rp.colors[1].store_op = A7XX_STORE_DONT_CARE;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.chip = &chip;
+
+        bool plan_use_gmem = false;
+        struct a7xx_gmem_config cfg_1800;
+        M2A_ASSERT(a7xx_render_plan_gmem(&rp, &chip, &plan_use_gmem, &cfg_1800) == M2A_OK);
+        M2A_ASSERT(plan_use_gmem);
+        M2A_ASSERT_EQ_U64(cfg_1800.nbins, 24ULL);
+
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        struct a7xx_rp_end_stats st;
+        M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+        M2A_ASSERT(st.used_gmem);
+        M2A_ASSERT_EQ_U64(st.orig_nbins, 24ULL);
+        M2A_ASSERT_EQ_U64(st.final_nbins, 18ULL);
+        m2a_cmdbuf_release(cb);
+        m2a_bo_release(rt_md1_bo);
+        m2a_bo_release(rt_md0_bo);
+    }
+
+    /* Case 3 & 4: GMEM -> GMEM LOAD_CLEAR + STORE_STORE reuse of rt_lg0_bo + ds_lg_bo emits 0
+     * VGT_CACHE_INVALIDATE7 at RP2 begin, and dirty VB in GMEM defers flush out of draw_cs. */
+    {
+        struct a7xx_viewport_scissor_desc vpd = {.viewport_count = 1u};
+        vpd.viewports[0] = (struct a7xx_viewport){0.0f, 0.0f, 2584.0f, 4056.0f, 0.0f, 1.0f};
+        vpd.scissors[0] = (struct a7xx_scissor){0u, 0u, 2584u, 4056u};
+        struct a7xx_viewport_scissor_cso vp_cso;
+        M2A_ASSERT(a7xx_viewport_scissor_cso_bake(&vp_cso, &vpd) == M2A_OK);
+
+        struct m2a_cmdbuf *cb = NULL;
+        M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+        struct m2a_flush_state *fst = m2a_cmdbuf_flush_state(cb);
+
+        struct m2a_render_pass rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = 2584u; rp.height = 4056u; rp.color_count = 1u;
+        rp.colors[0].bo = rt_lg0_bo; rp.colors[0].layout = &rt_lg0_l;
+        rp.colors[0].format = M2A_FMT_RGBA16_FLOAT;
+        rp.colors[0].load_op = A7XX_LOAD_CLEAR; rp.colors[0].store_op = A7XX_STORE_STORE;
+        rp.has_ds = true;
+        rp.ds.bo = ds_lg_bo; rp.ds.layout = &ds_lg_l; rp.ds.format = M2A_FMT_D32_FLOAT;
+        rp.ds.depth_load_op = A7XX_LOAD_CLEAR; rp.ds.depth_store_op = A7XX_STORE_STORE;
+        rp.ds.stencil_load_op = A7XX_LOAD_DONT_CARE; rp.ds.stencil_store_op = A7XX_STORE_DONT_CARE;
+        rp.ds.separate_ds_store_ops = true;
+        rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
+        rp.tracked_read_hazards = true;
+        rp.chip = &chip;
+
+        struct a7xx_render_encoder *enc = NULL;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+
+        /* RP2: reuses rt_lg0_bo + ds_lg_bo with LOAD_CLEAR + STORE_STORE, and binds a dirty VB. */
+        m2a_flush_record_write(fst, vb_bo, M2A_FLUSH_UCHE | M2A_INVAL_UCHE);
+        memset(ib_words, 0, 65536u * sizeof(uint32_t));
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL};
+        rp.cs = &ext_cs;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        /* Verify dirty VB flush was deferred out of draw_cs! */
+        uint32_t dcs_dw = enc->draw_cs_bo ? m2a_cs_dwords(&enc->draw_cs) : 0u;
+        if (enc->draw_cs_bo && dcs_dw > 0u) {
+            const uint32_t *dcs_w = (const uint32_t *)((const uint8_t *)m2a_bo_cpu_map(enc->draw_cs_bo) +
+                                                       enc->draw_cs_off);
+            M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w, dcs_dw, M2A_CP_WAIT_MEM_WRITES), 0ULL);
+        }
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+        uint32_t dw = m2a_cs_dwords(&ext_cs);
+        /* Only 1 begin flush for the dirty VB (not repeated inside draw_cs per tile). */
+        M2A_ASSERT_EQ_U64(count_pkt7_op(ib_words, dw, M2A_CP_WAIT_MEM_WRITES), 1ULL);
+
+        /* RP3: reuses rt_lg0_bo + ds_lg_bo with LOAD_CLEAR + STORE_STORE and NO dirty VB -> 0 CACHE_INVALIDATE7. */
+        memset(ib_words, 0, 65536u * sizeof(uint32_t));
+        struct m2a_cs ext_cs3 = {ib_words, ib_words, ib_words + 65536u, NULL};
+        rp.cs = &ext_cs3;
+        M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+        a7xx_render_bind_pipeline(enc, &pipe_w0);
+        a7xx_render_bind_rasterizer(enc, &rast_cso);
+        a7xx_render_bind_viewport_scissor(enc, &vp_cso);
+        a7xx_render_bind_blend(enc, &blend_cso);
+        a7xx_render_bind_depth_stencil(enc, &ds_cso);
+        a7xx_render_bind_vertex_input(enc, &vi_cso);
+        a7xx_render_bind_vb(enc, 0u, vb_bo, 0ULL, 4096u, 32u);
+        a7xx_render_draw(enc, 3u, 1u, 0u, 0u);
+        M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
+        uint32_t dw3 = m2a_cs_dwords(&ext_cs3);
+        M2A_ASSERT_EQ_U64(count_pkt7_event7(ib_words, dw3, M2A_VGT_CACHE_INVALIDATE7), 0ULL);
+
+        m2a_cmdbuf_release(cb);
+    }
+
+    free(ib_words);
+    m2a_bo_release(ds_lg_bo);
+    m2a_bo_release(rt_lg1_bo);
+    m2a_bo_release(rt_lg0_bo);
+    m2a_bo_release(vb_bo);
+    m2a_bo_release(fs_bo);
+    m2a_bo_release(vs_bo);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
 void run_a7xx_gmem_tests(void) {
     M2A_RUN_TEST(test_gmem_partitioner_bounds_and_alignments);
     M2A_RUN_TEST(test_gmem_bv_br_markers_memoryless_dontcare);
@@ -4290,4 +8811,26 @@ void run_a7xx_gmem_tests(void) {
     M2A_RUN_TEST(test_w34_default_gmem_visibility_override_unless_forced);
     M2A_RUN_TEST(test_w35_gmem_tile_clear_resolve_clean_and_wfi);
     M2A_RUN_TEST(test_w51_d32_float_s8_uint_separate_stencil_and_sc_cntl);
+    M2A_RUN_TEST(test_p2_multi_ib_native_and_overflow_coalesce);
+    M2A_RUN_TEST(test_p2_gmem_direct_small_load_and_ds_dontcare);
+    M2A_RUN_TEST(test_p3_bo_pool_lru_and_large_best_fit);
+    M2A_RUN_TEST(test_p3_deferred_sysmem_demotion_and_oob);
+    M2A_RUN_TEST(test_p5vis3_war_barrier_and_rgb10a2_2d_ifmt);
+    M2A_RUN_TEST(test_linear_rgba16f_pitch_wrap_forces_sysmem);
+    M2A_RUN_TEST(test_p5e_fbfetch_mrt_mask_per_mrt_barriers);
+    M2A_RUN_TEST(test_p5g_auto_hw_binning_with_dead_memless_pruning_and_cached_vsc);
+    M2A_RUN_TEST(test_vsc_empty_bin_cond_load_store);
+    M2A_RUN_TEST(test_prebaked_pso_state_bo_skip_state_cs);
+    M2A_RUN_TEST(test_gmem_scissor_union_tile_cull);
+    M2A_RUN_TEST(test_gmem_p5s_fbfetch_init_sync_and_vsc_threshold);
+    M2A_RUN_TEST(test_gmem_p5t_stall_elision_and_hoisted_tile_loop);
+    M2A_RUN_TEST(test_p6e_sysmem_to_gmem_zero_begin_wfi_and_gmem_reuse);
+    M2A_RUN_TEST(test_p6g_demoted_sysmem_inlines_draw_cs_no_ib2);
+    M2A_RUN_TEST(test_p6h_deferred_gmem_plan_demote_and_prune);
+    M2A_RUN_TEST(test_p6j_deferred_oob_pre_gmem_blit_and_noop);
+    M2A_RUN_TEST(test_r41_clear3d_pipelined_and_fallbacks);
+    M2A_RUN_TEST(test_r55_gmem_overlap_midpass_demote_flip);
+    M2A_RUN_TEST(test_r75_gmem_unaligned_dont_care_edge_tiles_only);
+    M2A_RUN_TEST(test_r77_gmem_deferred_end_wfi_and_vsc_guard);
+    M2A_RUN_TEST(test_t6_2584x4056_and_1800x2880_multirt_gmem_pruning_and_hazards);
 }

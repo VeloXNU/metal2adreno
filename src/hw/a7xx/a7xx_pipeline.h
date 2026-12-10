@@ -110,9 +110,11 @@ struct a7xx_rasterizer_desc {
 };
 
 struct a7xx_rasterizer_cso {
-    uint32_t pm4_blob[48];
-    uint32_t pm4_dwords;
-    bool     depth_clamp_enable;
+    uint32_t       pm4_blob[48];
+    uint32_t       pm4_dwords;
+    bool           depth_clamp_enable;
+    struct m2a_bo *state_bo;
+    uint64_t       state_iova;
 };
 
 struct a7xx_blend_attachment_desc {
@@ -137,10 +139,13 @@ struct a7xx_blend_desc {
 };
 
 struct a7xx_blend_cso {
-    uint32_t pm4_blob[64];
-    uint32_t pm4_dwords;
-    uint32_t mrt_count;
-    bool     alpha_to_coverage;
+    uint32_t       pm4_blob[64];
+    uint32_t       pm4_dwords;
+    uint32_t       mrt_count;
+    bool           alpha_to_coverage;
+    uint8_t        active_write_mask;
+    struct m2a_bo *state_bo;
+    uint64_t       state_iova;
 };
 
 struct a7xx_stencil_face_desc {
@@ -170,12 +175,14 @@ struct a7xx_depth_stencil_desc {
 };
 
 struct a7xx_depth_stencil_cso {
-    uint32_t pm4_blob[32];
-    uint32_t pm4_dwords;
-    bool     depth_test_enable;
-    bool     depth_write_enable;
-    bool     stencil_write_enable;
-    bool     late_z;
+    uint32_t       pm4_blob[32];
+    uint32_t       pm4_dwords;
+    bool           depth_test_enable;
+    bool           depth_write_enable;
+    bool           stencil_write_enable;
+    bool           late_z;
+    struct m2a_bo *state_bo;
+    uint64_t       state_iova;
 };
 
 struct a7xx_viewport {
@@ -206,6 +213,11 @@ struct a7xx_viewport_scissor_cso {
     uint32_t pm4_blob[96];
     uint32_t pm4_dwords;
     uint32_t viewport_count;
+    bool     scissor_valid;
+    uint32_t scissor_min_x;
+    uint32_t scissor_min_y;
+    uint32_t scissor_max_x; /* exclusive */
+    uint32_t scissor_max_y; /* exclusive */
 };
 
 struct a7xx_vertex_binding_desc {
@@ -229,11 +241,13 @@ struct a7xx_vertex_input_desc {
 };
 
 struct a7xx_vertex_input_cso {
-    uint32_t pm4_blob[96];
-    uint32_t pm4_dwords;
-    uint32_t attrib_count;
-    uint32_t binding_count;
-    uint32_t binding_strides[M2A_A7XX_MAX_VERTEX_ATTRS];
+    uint32_t       pm4_blob[96];
+    uint32_t       pm4_dwords;
+    uint32_t       attrib_count;
+    uint32_t       binding_count;
+    uint32_t       binding_strides[M2A_A7XX_MAX_VERTEX_ATTRS];
+    struct m2a_bo *state_bo;
+    uint64_t       state_iova;
 };
 
 /* --------------------------------------------------------------------------
@@ -344,6 +358,7 @@ struct a7xx_fs_desc {
     uint8_t                    fragcoord_compmask;
     bool                       frag_face;
     bool                       uses_fb_fetch;
+    uint8_t                    fbfetch_mrt_mask;
     bool                       dual_src_blend;
     bool                       per_samp;
     bool                       has_kill;
@@ -397,6 +412,8 @@ struct a7xx_graphics_pipeline {
     enum a7xx_prim_type     prim_type;
     uint32_t                samples;
     uint32_t                mrt_count;
+    uint8_t                 written_mrt_mask;
+    uint8_t                 fbfetch_mrt_mask;
     bool                    uses_fb_fetch;
     bool                    fs_force_late_z;
     bool                    fs_has_kill;
@@ -406,6 +423,8 @@ struct a7xx_graphics_pipeline {
     enum a7xx_pixel_format  mrt_formats[M2A_A7XX_MAX_MRTS];
     uint32_t                prog_blob[512];
     uint32_t                prog_dwords;
+    struct m2a_bo          *state_bo;
+    uint64_t                state_iova;
 };
 
 /* --------------------------------------------------------------------------

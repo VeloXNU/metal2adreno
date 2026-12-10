@@ -1,6 +1,8 @@
 #include "m2a/m2a_compiler.h"
 #include "hw/a7xx/a7xx_pipeline.h"
 #include "hw/a7xx/a7xx_pm4.h"
+#include "hw/a7xx/a7xx_render.h"
+#include "m2a/m2a.h"
 #include "m2a_test_harness.h"
 #include "test_suites.h"
 
@@ -227,10 +229,11 @@ test_lower_a7xx_and_compile_stages(void)
     ralloc_free(vs);
     m2a_shader_bin_free(vs_bin);
 
-    /* 3. Fragment stage with stage tex (Set 1), stage sampler (Set 2), and fbfetch (Set 5) */
+    /* 3. Fragment stage with stage buf (Set 6), stage tex (Set 1), stage sampler (Set 2), and fbfetch (Set 5) */
     nir_shader *fs = build_test_fragment_nir(nir_opts);
     M2A_ASSERT(m2a_nir_lower_a7xx(fs, &lower_opts));
-    M2A_ASSERT(shader_has_bindless_set(fs, M2A_BINDLESS_SET_STAGE_BUF));
+    M2A_ASSERT(shader_has_bindless_set(fs, M2A_BINDLESS_SET_STAGE_BUF_FS));
+    M2A_ASSERT(!shader_has_bindless_set(fs, M2A_BINDLESS_SET_STAGE_BUF));
     M2A_ASSERT(shader_has_bindless_set(fs, M2A_BINDLESS_SET_STAGE_TEX));
     M2A_ASSERT(shader_has_bindless_set(fs, M2A_BINDLESS_SET_STAGE_SAMP));
     nir_validate_shader(fs, "test_fragment_lowered");
@@ -1522,6 +1525,661 @@ test_w45_linked_visible_functions(void)
     free(ir_buf);
 }
 
+static void
+test_fp16_fine_derivatives_compile(void)
+{
+    struct m2a_compiler_ctx *ctx = NULL;
+    M2A_ASSERT(m2a_compiler_create(M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID, NULL, &ctx) == M2A_OK);
+
+    const nir_shader_compiler_options *nir_opts = m2a_compiler_get_nir_options(ctx);
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, nir_opts, "t_fp16_fine_deriv");
+    b.shader->info.internal = false;
+
+    nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_f16vec_type(4), "in_h4");
+    in_uv->data.location = VARYING_SLOT_VAR0;
+    in_uv->data.driver_location = 0;
+    in_uv->data.interpolation = INTERP_MODE_SMOOTH;
+
+    nir_variable *out_col = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_f16vec_type(4), "out_h4");
+    out_col->data.location = FRAG_RESULT_DATA0;
+    out_col->data.driver_location = 0;
+
+    nir_def *h = nir_load_var(&b, in_uv);
+    nir_def *dx = nir_ddx_fine(&b, h);
+    nir_def *dy = nir_ddy_fine(&b, h);
+    nir_def *sum = nir_fadd(&b, nir_fabs(&b, dx), nir_fabs(&b, dy));
+    nir_store_var(&b, out_col, sum, 0xf);
+
+    nir_assign_io_var_locations(b.shader, nir_var_shader_in,
+                                &b.shader->num_inputs, MESA_SHADER_FRAGMENT);
+    nir_assign_io_var_locations(b.shader, nir_var_shader_out,
+                                &b.shader->num_outputs, MESA_SHADER_FRAGMENT);
+    nir_shader_gather_info(b.shader, b.impl);
+
+    struct m2a_lower_a7xx_options lower_opts;
+    memset(&lower_opts, 0, sizeof(lower_opts));
+    lower_opts.heap_tex_cap_mask  = 0x000fffffu;
+    lower_opts.heap_samp_cap_mask = 0x0000ffffu;
+    lower_opts.heap_buf_cap_mask  = 0x000fffffu;
+    lower_opts.fb_read_set        = M2A_BINDLESS_SET_INTERNAL_FB;
+    lower_opts.fb_read_slot       = 0u;
+    lower_opts.preserve_fp16      = true;
+    (void)m2a_nir_lower_a7xx(b.shader, &lower_opts);
+
+    char err[256] = {0};
+    struct m2a_shader_bin *bin = NULL;
+    M2A_ASSERT(m2a_ir3_compile_nir(ctx, b.shader, &bin, err, sizeof(err)) == M2A_OK);
+    M2A_ASSERT(bin != NULL && bin->code != NULL && bin->code_bytes > 0u);
+    M2A_ASSERT(bin->need_full_quad);
+    m2a_shader_bin_free(bin);
+    ralloc_free(b.shader);
+    m2a_compiler_destroy(ctx);
+}
+
+static void
+test_shader_pack_roundtrip_and_validation(void)
+{
+    struct m2a_compiler_ctx *ctx = NULL;
+    M2A_ASSERT(m2a_compiler_create(M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID, NULL, &ctx) == M2A_OK);
+
+    struct m2a_hw_limits limits;
+    M2A_ASSERT(m2a_compiler_get_hw_limits(ctx, &limits) == M2A_OK);
+
+    const nir_shader_compiler_options *nir_opts = m2a_compiler_get_nir_options(ctx);
+    struct m2a_lower_a7xx_options lower_opts;
+    memset(&lower_opts, 0, sizeof(lower_opts));
+    lower_opts.heap_tex_cap_mask  = 0x000fffffu;
+    lower_opts.heap_samp_cap_mask = 0x0000ffffu;
+    lower_opts.heap_buf_cap_mask  = 0x000fffffu;
+    lower_opts.fb_read_set        = M2A_BINDLESS_SET_INTERNAL_FB;
+    lower_opts.fb_read_slot       = 0u;
+    lower_opts.preserve_fp16      = true;
+
+    nir_shader *vs = build_test_vertex_nir(nir_opts);
+    M2A_ASSERT(m2a_nir_lower_a7xx(vs, &lower_opts));
+    char err[256] = {0};
+    struct m2a_shader_bin *bin1 = NULL;
+    M2A_ASSERT(m2a_ir3_compile_nir(ctx, vs, &bin1, err, sizeof(err)) == M2A_OK);
+    ralloc_free(vs);
+
+    nir_shader *fs = build_test_fragment_nir(nir_opts);
+    M2A_ASSERT(m2a_nir_lower_a7xx(fs, &lower_opts));
+    struct m2a_shader_bin *bin2 = NULL;
+    M2A_ASSERT(m2a_ir3_compile_nir(ctx, fs, &bin2, err, sizeof(err)) == M2A_OK);
+    ralloc_free(fs);
+
+    uint8_t *blob1 = NULL, *blob2 = NULL;
+    size_t blob1_len = 0u, blob2_len = 0u;
+    M2A_ASSERT(m2a_shader_cache_serialize(bin1, M2A_SHADER_CACHE_ABI_VER, &blob1, &blob1_len) == M2A_OK);
+    M2A_ASSERT(m2a_shader_cache_serialize(bin2, M2A_SHADER_CACHE_ABI_VER, &blob2, &blob2_len) == M2A_OK);
+
+    uint8_t d_hi[32], d_lo[32], d_miss[32];
+    memset(d_hi, 0x99, sizeof(d_hi));
+    memset(d_lo, 0x22, sizeof(d_lo));
+    memset(d_miss, 0x55, sizeof(d_miss));
+
+    /* Deliberately provide unsorted order + duplicate digest to verify sort & dedup. */
+    struct m2a_shader_pack_input inputs[3];
+    memcpy(inputs[0].digest, d_hi, 32u);
+    inputs[0].blob = blob2;
+    inputs[0].blob_len = blob2_len;
+    memcpy(inputs[1].digest, d_lo, 32u);
+    inputs[1].blob = blob1;
+    inputs[1].blob_len = blob1_len;
+    memcpy(inputs[2].digest, d_hi, 32u);
+    inputs[2].blob = blob2;
+    inputs[2].blob_len = blob2_len;
+
+    char pack_tmpl[] = "/tmp/m2a_pack_test_XXXXXX";
+    int tmp_fd = mkstemp(pack_tmpl);
+    M2A_ASSERT(tmp_fd >= 0);
+    close(tmp_fd);
+
+    M2A_ASSERT(m2a_shader_pack_write_file(pack_tmpl, M2A_DEFAULT_GPU_ID,
+                                          M2A_DEFAULT_CHIP_ID, M2A_SHADER_CACHE_ABI_VER,
+                                          inputs, 3u) == M2A_OK);
+
+    struct m2a_shader_pack *pack = NULL;
+    M2A_ASSERT(m2a_shader_pack_open(pack_tmpl, M2A_DEFAULT_GPU_ID,
+                                    M2A_DEFAULT_CHIP_ID, M2A_SHADER_CACHE_ABI_VER,
+                                    &pack) == M2A_OK);
+    M2A_ASSERT(pack != NULL);
+    M2A_ASSERT_EQ_U64(m2a_shader_pack_count(pack), 2ULL);
+
+    struct m2a_shader_bin *out1 = NULL, *out2 = NULL, *out_miss = NULL;
+    M2A_ASSERT(m2a_shader_pack_lookup(pack, d_lo, M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                      M2A_SHADER_CACHE_ABI_VER, &limits, &out1) == M2A_OK);
+    M2A_ASSERT(out1 != NULL && out1->code_bytes == bin1->code_bytes);
+    M2A_ASSERT(memcmp(out1->code, bin1->code, bin1->code_bytes) == 0);
+    m2a_shader_bin_free(out1);
+
+    M2A_ASSERT(m2a_shader_pack_lookup(pack, d_hi, M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                      M2A_SHADER_CACHE_ABI_VER, &limits, &out2) == M2A_OK);
+    M2A_ASSERT(out2 != NULL && out2->code_bytes == bin2->code_bytes);
+    M2A_ASSERT(memcmp(out2->code, bin2->code, bin2->code_bytes) == 0);
+    m2a_shader_bin_free(out2);
+
+    M2A_ASSERT(m2a_shader_pack_lookup(pack, d_miss, M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                      M2A_SHADER_CACHE_ABI_VER, &limits, &out_miss) != M2A_OK);
+    M2A_ASSERT(out_miss == NULL);
+    m2a_shader_pack_close(pack);
+
+    /* Reject ABI & GPU ID mismatches */
+    M2A_ASSERT(m2a_shader_pack_open(pack_tmpl, M2A_DEFAULT_GPU_ID,
+                                    M2A_DEFAULT_CHIP_ID, M2A_SHADER_CACHE_ABI_VER + 1u,
+                                    &pack) == M2A_ERR_BAD_HANDLE);
+    M2A_ASSERT(m2a_shader_pack_open(pack_tmpl, 740u,
+                                    M2A_DEFAULT_CHIP_ID, M2A_SHADER_CACHE_ABI_VER,
+                                    &pack) == M2A_ERR_BAD_HANDLE);
+
+    /* Payload tamper inside pack must be rejected by BLAKE3 check at lookup */
+    FILE *fp = fopen(pack_tmpl, "r+b");
+    M2A_ASSERT(fp != NULL);
+    M2A_ASSERT(fseek(fp, -1, SEEK_END) == 0);
+    int last_b = fgetc(fp);
+    M2A_ASSERT(last_b != EOF);
+    M2A_ASSERT(fseek(fp, -1, SEEK_END) == 0);
+    M2A_ASSERT(fputc((last_b ^ 0x55) & 0xff, fp) != EOF);
+    fclose(fp);
+
+    M2A_ASSERT(m2a_shader_pack_open(pack_tmpl, M2A_DEFAULT_GPU_ID,
+                                    M2A_DEFAULT_CHIP_ID, M2A_SHADER_CACHE_ABI_VER,
+                                    &pack) == M2A_OK);
+    M2A_ASSERT(m2a_shader_pack_lookup(pack, d_hi, M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                      M2A_SHADER_CACHE_ABI_VER, &limits, &out_miss) != M2A_OK);
+    M2A_ASSERT(out_miss == NULL);
+    m2a_shader_pack_close(pack);
+
+    /* Magic tamper must reject at open */
+    fp = fopen(pack_tmpl, "r+b");
+    M2A_ASSERT(fp != NULL);
+    M2A_ASSERT(fputc('X', fp) != EOF);
+    fclose(fp);
+    M2A_ASSERT(m2a_shader_pack_open(pack_tmpl, M2A_DEFAULT_GPU_ID,
+                                    M2A_DEFAULT_CHIP_ID, M2A_SHADER_CACHE_ABI_VER,
+                                    &pack) == M2A_ERR_BAD_HANDLE);
+
+    /* Empty pack (0 entries) opens cleanly and misses lookups */
+    M2A_ASSERT(m2a_shader_pack_write_file(pack_tmpl, M2A_DEFAULT_GPU_ID,
+                                          M2A_DEFAULT_CHIP_ID, M2A_SHADER_CACHE_ABI_VER,
+                                          NULL, 0u) == M2A_OK);
+    M2A_ASSERT(m2a_shader_pack_open(pack_tmpl, M2A_DEFAULT_GPU_ID,
+                                    M2A_DEFAULT_CHIP_ID, M2A_SHADER_CACHE_ABI_VER,
+                                    &pack) == M2A_OK);
+    M2A_ASSERT_EQ_U64(m2a_shader_pack_count(pack), 0ULL);
+    M2A_ASSERT(m2a_shader_pack_lookup(pack, d_lo, M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                      M2A_SHADER_CACHE_ABI_VER, &limits, &out_miss) != M2A_OK);
+    m2a_shader_pack_close(pack);
+
+    (void)unlink(pack_tmpl);
+    free(blob1);
+    free(blob2);
+    m2a_shader_bin_free(bin1);
+    m2a_shader_bin_free(bin2);
+    m2a_compiler_destroy(ctx);
+}
+
+static void
+test_bindless_64bit_storage_image_uses_heap_tex_set(void)
+{
+    struct m2a_compiler_ctx *ctx = NULL;
+    M2A_ASSERT(m2a_compiler_create(M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID, NULL, &ctx) == M2A_OK);
+    M2A_ASSERT(ctx != NULL);
+
+    const nir_shader_compiler_options *nir_opts = m2a_compiler_get_nir_options(ctx);
+    M2A_ASSERT(nir_opts != NULL);
+
+    struct m2a_lower_a7xx_options lower_opts;
+    memset(&lower_opts, 0, sizeof(lower_opts));
+    lower_opts.heap_tex_cap_mask  = 0x000fffffu;
+    lower_opts.heap_samp_cap_mask = 0x0000ffffu;
+    lower_opts.heap_buf_cap_mask  = 0x000fffffu;
+    lower_opts.fb_read_set        = M2A_BINDLESS_SET_INTERNAL_FB;
+
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts, "t_img_sets");
+    b.shader->info.workgroup_size[0] = 8;
+    b.shader->info.workgroup_size[1] = 8;
+    b.shader->info.workgroup_size[2] = 1;
+    b.shader->info.num_images = 1;
+
+    nir_def *gid = nir_load_global_invocation_id(&b, 32);
+    nir_def *coord = nir_pad_vector(&b, gid, 4);
+    nir_def *val = nir_imm_vec4(&b, 1.0f, 0.5f, 0.25f, 1.0f);
+
+    /* 32-bit direct image_store -> M2A_BINDLESS_SET_STAGE_BUF (Set 0) with M2A_STAGE_BUF_IMG_BASE_VS */
+    nir_image_store(&b, nir_imm_int(&b, 2), coord, nir_imm_int(&b, 0), val, nir_imm_int(&b, 0),
+                    .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_RGBA8888_UNORM,
+                    .src_type = nir_type_float32);
+
+    /* 64-bit heap image_store -> M2A_BINDLESS_SET_HEAP_TEX (Set 3) with heap_tex_cap_mask */
+    nir_def *heap_rid = nir_imm_int64(&b, (int64_t)((0x1234ULL << 32) | 9ULL));
+    nir_image_store(&b, heap_rid, coord, nir_imm_int(&b, 0), val, nir_imm_int(&b, 0),
+                    .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_RGBA8888_UNORM,
+                    .src_type = nir_type_float32);
+
+    M2A_ASSERT(m2a_nir_lower_a7xx(b.shader, &lower_opts));
+    nir_validate_shader(b.shader, "test_bindless_64bit_storage_image");
+
+    bool saw_stage_img = false;
+    bool saw_heap_img = false;
+    nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+    nir_foreach_block(blk, impl) {
+        nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_bindless_image_store) continue;
+            nir_intrinsic_instr *res = nir_instr_as_intrinsic(intr->src[0].ssa->parent_instr);
+            M2A_ASSERT(res->intrinsic == nir_intrinsic_bindless_resource_ir3);
+            unsigned dset = nir_intrinsic_desc_set(res);
+            if (dset == M2A_BINDLESS_SET_STAGE_BUF) {
+                saw_stage_img = true;
+            } else if (dset == M2A_BINDLESS_SET_HEAP_TEX) {
+                saw_heap_img = true;
+            }
+        }
+    }
+    M2A_ASSERT(saw_stage_img);
+    M2A_ASSERT(saw_heap_img);
+
+    ralloc_free(b.shader);
+    m2a_compiler_destroy(ctx);
+}
+
+static void
+test_compile_clear3d_shaders_and_zero_imm(void)
+{
+    struct m2a_compiler_ctx *ctx = NULL;
+    M2A_ASSERT(m2a_compiler_create(M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID, NULL, &ctx) == M2A_OK);
+
+    struct m2a_shader_bin *vs_bin = NULL;
+    struct m2a_shader_bin *fs_bin = NULL;
+    char err[256] = {0};
+    M2A_ASSERT(m2a_ir3_compile_clear3d_shaders(ctx, &vs_bin, &fs_bin, err, sizeof(err)) == M2A_OK);
+    M2A_ASSERT(vs_bin != NULL && fs_bin != NULL);
+    M2A_ASSERT(vs_bin->stage == M2A_SHADER_STAGE_VERTEX);
+    M2A_ASSERT(vs_bin->writes_pos);
+    M2A_ASSERT(vs_bin->inputs_count >= 1u);
+    M2A_ASSERT(fs_bin->stage == M2A_SHADER_STAGE_FRAGMENT);
+    M2A_ASSERT(fs_bin->constlen >= 1u);
+    M2A_ASSERT_EQ_U64(fs_bin->immediate_dwords, 0ULL);
+    M2A_ASSERT_EQ_U64(fs_bin->num_ubo_ranges, 0ULL);
+    M2A_ASSERT_EQ_U64(fs_bin->num_driver_params, 0ULL);
+    M2A_ASSERT(fs_bin->driver_params_ubo_idx < 0);
+    M2A_ASSERT(fs_bin->outputs_count >= 1u);
+
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    fcfg.strict_cache_sync = true;
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct a7xx_sysmem_clear3d *c3 = NULL;
+    M2A_ASSERT(a7xx_sysmem_clear3d_create(dev, vs_bin, fs_bin, 0u, &c3) == M2A_OK);
+    M2A_ASSERT(c3 != NULL);
+    m2a_device_set_clear3d(dev, c3);
+
+    struct a7xx_tex_desc td = {
+        .format = M2A_FMT_BGRA8_SRGB, .type = A7XX_TEX_TYPE_2D,
+        .width = 128u, .height = 128u, .mip_levels = 1u, .array_layers = 1u, .samples = 1u,
+        .usage_flags = M2A_TEX_USAGE_RENDER_TARGET,
+    };
+    struct a7xx_tex_layout rt_l;
+    M2A_ASSERT(a7xx_tex_layout_init(&rt_l, &td, m2a_device_chip_info(dev)) == M2A_OK);
+    struct m2a_bo *rt_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, rt_l.total_size, M2A_BO_GPU_READ_WRITE, false, &rt_bo) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    struct m2a_render_pass rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.width = 128u; rp.height = 128u; rp.color_count = 1u;
+    rp.colors[0].bo = rt_bo; rp.colors[0].layout = &rt_l;
+    rp.colors[0].format = M2A_FMT_BGRA8_SRGB;
+    rp.colors[0].load_op = A7XX_LOAD_CLEAR;
+    rp.colors[0].store_op = A7XX_STORE_STORE;
+    rp.colors[0].clear_color[0] = 0.25f;
+    rp.colors[0].clear_color[1] = 0.5f;
+    rp.colors[0].clear_color[2] = 0.75f;
+    rp.colors[0].clear_color[3] = 1.0f;
+    rp.mode_pref = A7XX_RP_MODE_FORCE_SYSMEM;
+    rp.tracked_read_hazards = true;
+    rp.chip = m2a_device_chip_info(dev);
+
+    struct a7xx_render_encoder *enc = NULL;
+    M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
+    struct a7xx_rp_end_stats st;
+    M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
+    M2A_ASSERT(!st.used_gmem);
+    M2A_ASSERT(st.used_clear3d);
+
+    uint64_t ep = 0ULL;
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, &ep) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    struct m2a_fake_fault_info fi;
+    M2A_ASSERT(!m2a_fake_a750_last_fault(fctx, &fi));
+
+    m2a_cmdbuf_release(cb);
+    m2a_bo_release(rt_bo);
+    m2a_device_set_clear3d(dev, NULL);
+    a7xx_sysmem_clear3d_destroy(c3);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+    m2a_shader_bin_free(vs_bin);
+    m2a_shader_bin_free(fs_bin);
+    m2a_compiler_destroy(ctx);
+}
+
+static void
+format_hex32(const uint8_t digest[32], char out_hex[65])
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 32u; i++) {
+        out_hex[i * 2u]      = hex[(digest[i] >> 4u) & 0xfu];
+        out_hex[i * 2u + 1u] = hex[digest[i] & 0xfu];
+    }
+    out_hex[64] = '\0';
+}
+
+static void
+test_shader_negative_cache_roundtrip_and_validation(void)
+{
+    char dir_tmpl[] = "/tmp/m2a_neg_cache_test_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    M2A_ASSERT(dir != NULL);
+    M2A_ASSERT(chmod(dir, 0700) == 0);
+
+    uint8_t hash_a[32];
+    uint8_t hash_b[32];
+    memset(hash_a, 0xa1, sizeof(hash_a));
+    memset(hash_b, 0xb2, sizeof(hash_b));
+
+    char hex_a[65];
+    char hex_b[65];
+    format_hex32(hash_a, hex_a);
+    format_hex32(hash_b, hex_b);
+
+    char fail_path_a[256];
+    char fail_path_b[256];
+    (void)snprintf(fail_path_a, sizeof(fail_path_a), "%s/%s.fail", dir, hex_a);
+    (void)snprintf(fail_path_b, sizeof(fail_path_b), "%s/%s.fail", dir, hex_b);
+
+    /* 1. Transient / OK statuses must never be persisted to negative cache. */
+    M2A_ASSERT(m2a_shader_cache_store_fail(dir, hash_a,
+                                           M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                           M2A_SHADER_CACHE_ABI_VER,
+                                           M2A_ERR_NO_MEM, "fn_oom", "oom") == M2A_ERR_INVALID_ARG);
+    M2A_ASSERT(m2a_shader_cache_store_fail(dir, hash_a,
+                                           M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                           M2A_SHADER_CACHE_ABI_VER,
+                                           M2A_ERR_IO, "fn_io", "io") == M2A_ERR_INVALID_ARG);
+    M2A_ASSERT(m2a_shader_cache_store_fail(dir, hash_a,
+                                           M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                           M2A_SHADER_CACHE_ABI_VER,
+                                           M2A_OK, "fn_ok", "ok") == M2A_ERR_INVALID_ARG);
+
+    int32_t out_st = -1;
+    char out_fn[64];
+    char out_err[128];
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_ERR_IO);
+
+    /* 2. Round-trip store_fail / lookup_fail + truncation safety for fn_name & err_msg. */
+    char long_fn[128];
+    char long_err[256];
+    memset(long_fn, 'F', sizeof(long_fn) - 1u);
+    long_fn[sizeof(long_fn) - 1u] = '\0';
+    memset(long_err, 'E', sizeof(long_err) - 1u);
+    long_err[sizeof(long_err) - 1u] = '\0';
+
+    M2A_ASSERT(m2a_shader_cache_store_fail(dir, hash_a,
+                                           M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                           M2A_SHADER_CACHE_ABI_VER,
+                                           M2A_ERR_UNSUPPORTED,
+                                           long_fn, long_err) == M2A_OK);
+
+    struct stat fst;
+    M2A_ASSERT(stat(fail_path_a, &fst) == 0);
+    M2A_ASSERT_EQ_U64((uint64_t)fst.st_size, 248ULL);
+
+    /* Verify magic header bytes match M2A_NEG_CACHE_MAGIC. */
+    uint8_t raw_buf[248];
+    int fd = open(fail_path_a, O_RDONLY);
+    M2A_ASSERT(fd >= 0);
+    M2A_ASSERT(read(fd, raw_buf, sizeof(raw_buf)) == (ssize_t)sizeof(raw_buf));
+    close(fd);
+    uint32_t disk_magic = 0u;
+    memcpy(&disk_magic, raw_buf, sizeof(disk_magic));
+    M2A_ASSERT_EQ_U64(disk_magic, (uint64_t)M2A_NEG_CACHE_MAGIC);
+
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_OK);
+    M2A_ASSERT(out_st == M2A_ERR_UNSUPPORTED);
+    M2A_ASSERT_EQ_U64(strlen(out_fn), 63ULL);
+    M2A_ASSERT_EQ_U64(strlen(out_err), 127ULL);
+    M2A_ASSERT(memcmp(out_fn, long_fn, 63u) == 0);
+    M2A_ASSERT(memcmp(out_err, long_err, 127u) == 0);
+
+    /* Caller-side smaller output buffer truncation + optional NULL outputs. */
+    char small_fn[10];
+    char small_err[12];
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, small_fn, sizeof(small_fn),
+                                            small_err, sizeof(small_err)) == M2A_OK);
+    M2A_ASSERT_EQ_U64(strlen(small_fn), 9ULL);
+    M2A_ASSERT_EQ_U64(strlen(small_err), 11ULL);
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, NULL, 0u, NULL, 0u) == M2A_OK);
+
+    /* NULL fn_name / err_msg store_fail round-trip. */
+    M2A_ASSERT(m2a_shader_cache_store_fail(dir, hash_b,
+                                           M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                           M2A_SHADER_CACHE_ABI_VER,
+                                           M2A_ERR_BOUNDS, NULL, NULL) == M2A_OK);
+    memset(out_fn, 'X', sizeof(out_fn));
+    memset(out_err, 'Y', sizeof(out_err));
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_b,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_OK);
+    M2A_ASSERT(out_st == M2A_ERR_BOUNDS);
+    M2A_ASSERT(out_fn[0] == '\0');
+    M2A_ASSERT(out_err[0] == '\0');
+
+    /* 3. ABI version bump invalidation. */
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER + 1u,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_ERR_BAD_HANDLE);
+
+    /* 4. gpu_id / chip_id mismatch rejection. */
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID + 1u, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_ERR_BAD_HANDLE);
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID + 1u,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_ERR_BAD_HANDLE);
+
+    /* 5. Corrupted checksum & truncated file rejection. */
+    uint8_t corrupt_buf[248];
+    memcpy(corrupt_buf, raw_buf, sizeof(corrupt_buf));
+    corrupt_buf[sizeof(corrupt_buf) - 1u] ^= 0x5au; /* flip blake3 byte */
+    fd = open(fail_path_a, O_WRONLY | O_TRUNC);
+    M2A_ASSERT(fd >= 0);
+    M2A_ASSERT(write(fd, corrupt_buf, sizeof(corrupt_buf)) == (ssize_t)sizeof(corrupt_buf));
+    close(fd);
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_ERR_BAD_HANDLE);
+
+    /* Flip payload byte without updating checksum -> rejected. */
+    memcpy(corrupt_buf, raw_buf, sizeof(corrupt_buf));
+    corrupt_buf[24] ^= 0x01u;
+    fd = open(fail_path_a, O_WRONLY | O_TRUNC);
+    M2A_ASSERT(fd >= 0);
+    M2A_ASSERT(write(fd, corrupt_buf, sizeof(corrupt_buf)) == (ssize_t)sizeof(corrupt_buf));
+    close(fd);
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_ERR_BAD_HANDLE);
+
+    /* Truncated file -> M2A_ERR_BOUNDS. */
+    fd = open(fail_path_a, O_WRONLY | O_TRUNC);
+    M2A_ASSERT(fd >= 0);
+    M2A_ASSERT(write(fd, raw_buf, 100u) == 100);
+    close(fd);
+    M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_a,
+                                            M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                            M2A_SHADER_CACHE_ABI_VER,
+                                            &out_st, out_fn, sizeof(out_fn),
+                                            out_err, sizeof(out_err)) == M2A_ERR_BOUNDS);
+
+    /* Sandbox denial (non-root EACCES): lookup_fail -> UNSUPPORTED, store_fail -> OK. */
+    if (geteuid() != 0u) {
+        M2A_ASSERT(chmod(dir, 0000u) == 0);
+        M2A_ASSERT(m2a_shader_cache_lookup_fail(dir, hash_b,
+                                                M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                                M2A_SHADER_CACHE_ABI_VER,
+                                                &out_st, out_fn, sizeof(out_fn),
+                                                out_err, sizeof(out_err)) == M2A_ERR_UNSUPPORTED);
+        M2A_ASSERT(m2a_shader_cache_store_fail(dir, hash_b,
+                                               M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID,
+                                               M2A_SHADER_CACHE_ABI_VER,
+                                               M2A_ERR_UNSUPPORTED,
+                                               "fn_ro", "ro") == M2A_OK);
+        M2A_ASSERT(chmod(dir, 0700u) == 0);
+    }
+
+    (void)unlink(fail_path_a);
+    (void)unlink(fail_path_b);
+    (void)rmdir(dir);
+}
+
+static void
+test_b43_split_stage_buf_sets_and_transient_min_off(void)
+{
+    struct m2a_compiler_ctx *ctx = NULL;
+    M2A_ASSERT(m2a_compiler_create(M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID, NULL, &ctx) == M2A_OK);
+    const nir_shader_compiler_options *nir_opts = m2a_compiler_get_nir_options(ctx);
+
+    struct m2a_lower_a7xx_options lower_opts;
+    memset(&lower_opts, 0, sizeof(lower_opts));
+    lower_opts.heap_tex_cap_mask  = 0x000fffffu;
+    lower_opts.heap_samp_cap_mask = 0x0000ffffu;
+    lower_opts.heap_buf_cap_mask  = 0x000fffffu;
+    lower_opts.fb_read_set        = M2A_BINDLESS_SET_INTERNAL_FB;
+    lower_opts.preserve_fp16      = true;
+
+    /* VS UBO lowers to Set 0 with UBO base 0. */
+    nir_builder b_vs = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, nir_opts, "vs_set0");
+    b_vs.shader->info.num_ubos = 1u;
+    nir_def *vu = nir_load_ubo(&b_vs, 4, 32, nir_imm_int(&b_vs, 2), nir_imm_int(&b_vs, 0),
+                               .align_mul = 16, .align_offset = 0, .range = 16);
+    nir_variable *vpos = nir_create_variable_with_location(b_vs.shader, nir_var_shader_out,
+                                                           VARYING_SLOT_POS, glsl_vec4_type());
+    nir_store_var(&b_vs, vpos, vu, 0xf);
+    M2A_ASSERT(m2a_nir_lower_a7xx(b_vs.shader, &lower_opts));
+    M2A_ASSERT(shader_has_bindless_set(b_vs.shader, M2A_BINDLESS_SET_STAGE_BUF));
+    M2A_ASSERT(!shader_has_bindless_set(b_vs.shader, M2A_BINDLESS_SET_STAGE_BUF_FS));
+    ralloc_free(b_vs.shader);
+
+    /* FS UBO and direct image lower to Set 6 with base 0 / 64. */
+    nir_builder b_fs = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, nir_opts, "fs_set6");
+    b_fs.shader->info.num_ubos = 1u;
+    b_fs.shader->info.num_images = 1u;
+    nir_def *fu = nir_load_ubo(&b_fs, 4, 32, nir_imm_int(&b_fs, 1), nir_imm_int(&b_fs, 0),
+                               .align_mul = 16, .align_offset = 0, .range = 16);
+    nir_image_store(&b_fs, nir_imm_int(&b_fs, 3), nir_imm_ivec4(&b_fs, 0, 0, 0, 0),
+                    nir_imm_int(&b_fs, 0), fu, nir_imm_int(&b_fs, 0),
+                    .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_RGBA8888_UNORM,
+                    .src_type = nir_type_float32);
+    nir_variable *fout = nir_create_variable_with_location(b_fs.shader, nir_var_shader_out,
+                                                           FRAG_RESULT_DATA0, glsl_vec4_type());
+    nir_store_var(&b_fs, fout, fu, 0xf);
+    M2A_ASSERT(m2a_nir_lower_a7xx(b_fs.shader, &lower_opts));
+    M2A_ASSERT(shader_has_bindless_set(b_fs.shader, M2A_BINDLESS_SET_STAGE_BUF_FS));
+    M2A_ASSERT(!shader_has_bindless_set(b_fs.shader, M2A_BINDLESS_SET_STAGE_BUF));
+    bool saw_ubo = false, saw_img = false;
+    nir_function_impl *fimpl = nir_shader_get_entrypoint(b_fs.shader);
+    nir_foreach_block(blk, fimpl) {
+        nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_bindless_resource_ir3 &&
+                nir_intrinsic_desc_set(intr) == M2A_BINDLESS_SET_STAGE_BUF_FS) {
+                uint64_t slot = nir_src_as_uint(intr->src[0]);
+                if (slot == M2A_STAGE_BUF_UBO_BASE_FS + 1u) saw_ubo = true;
+                if (slot == M2A_STAGE_BUF_IMG_BASE_FS + 3u) saw_img = true;
+            }
+        }
+    }
+    M2A_ASSERT(saw_ubo && saw_img);
+    ralloc_free(b_fs.shader);
+    m2a_compiler_destroy(ctx);
+
+    /* Verify m2a_cmdbuf_alloc_transient_min_off honors min_offset=2048 and caches cpu_base. */
+    const struct m2a_transport_ops *tops = NULL;
+    void *fctx = NULL;
+    struct m2a_fake_a750_config fcfg;
+    memset(&fcfg, 0, sizeof(fcfg));
+    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(tops, fctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+
+    struct m2a_bo *b0 = NULL, *b1 = NULL;
+    uint64_t off0 = 0ULL, off1 = 0ULL;
+    void *ptr0 = NULL, *ptr1 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_alloc_transient_min_off(
+                   cb, 128ULL, 64ULL, 2048ULL,
+                   M2A_BO_DESC_HEAP | M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                   &b0, &off0, &ptr0) == M2A_OK);
+    M2A_ASSERT(b0 != NULL && ptr0 != NULL && off0 >= 2048ULL);
+    M2A_ASSERT(m2a_cmdbuf_alloc_transient_min_off(
+                   cb, 128ULL, 64ULL, 2048ULL,
+                   M2A_BO_DESC_HEAP | M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                   &b1, &off1, &ptr1) == M2A_OK);
+    M2A_ASSERT(b1 == b0 && off1 >= off0 + 128ULL);
+    M2A_ASSERT((uint8_t *)ptr1 - (uint8_t *)ptr0 == (ptrdiff_t)(off1 - off0));
+
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, NULL) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    m2a_cmdbuf_release(cb);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fctx);
+}
+
 void
 run_compiler_and_cache_tests(void)
 {
@@ -1537,4 +2195,10 @@ run_compiler_and_cache_tests(void)
     M2A_RUN_TEST(test_metallib_list_fc_names);
     M2A_RUN_TEST(test_w40_fixed_frag_lph_fast_prune);
     M2A_RUN_TEST(test_w45_linked_visible_functions);
+    M2A_RUN_TEST(test_fp16_fine_derivatives_compile);
+    M2A_RUN_TEST(test_shader_pack_roundtrip_and_validation);
+    M2A_RUN_TEST(test_bindless_64bit_storage_image_uses_heap_tex_set);
+    M2A_RUN_TEST(test_compile_clear3d_shaders_and_zero_imm);
+    M2A_RUN_TEST(test_shader_negative_cache_roundtrip_and_validation);
+    M2A_RUN_TEST(test_b43_split_stage_buf_sets_and_transient_min_off);
 }

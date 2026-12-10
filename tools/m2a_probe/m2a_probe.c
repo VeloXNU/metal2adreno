@@ -2438,8 +2438,10 @@ static m2a_status_t run_ladder_case(struct m2a_device *dev, void *tr_ctx, bool u
         a7xx_render_bind_bindless(enc0, 3u, heap_tex_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
         a7xx_render_bind_bindless(enc0, 4u, heap_samp_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_16B);
         a7xx_render_bind_bindless(enc0, 0u, tbl_bo_draw[0], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
+        a7xx_render_bind_bindless(enc0, M2A_BINDLESS_SET_STAGE_BUF_FS, tbl_bo_draw[0], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
     } else if (cfg->use_ubo) {
         a7xx_render_bind_bindless(enc0, 0u, tbl_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
+        a7xx_render_bind_bindless(enc0, M2A_BINDLESS_SET_STAGE_BUF_FS, tbl_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
     }
 
     a7xx_render_bind_pipeline(enc0, &pipe_d0);
@@ -2448,6 +2450,7 @@ static m2a_status_t run_ladder_case(struct m2a_device *dev, void *tr_ctx, bool u
 
     if (cfg->per_draw_bindless) {
         a7xx_render_bind_bindless(enc0, 0u, tbl_bo_draw[1], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
+        a7xx_render_bind_bindless(enc0, M2A_BINDLESS_SET_STAGE_BUF_FS, tbl_bo_draw[1], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
     }
     a7xx_render_bind_pipeline(enc0, &pipe_d1);
     a7xx_render_bind_blend(enc0, &blend_rt1);
@@ -2458,6 +2461,7 @@ static m2a_status_t run_ladder_case(struct m2a_device *dev, void *tr_ctx, bool u
     }
     if (cfg->per_draw_bindless) {
         a7xx_render_bind_bindless(enc0, 0u, tbl_bo_draw[2], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
+        a7xx_render_bind_bindless(enc0, M2A_BINDLESS_SET_STAGE_BUF_FS, tbl_bo_draw[2], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
     }
     a7xx_render_bind_pipeline(enc0, &pipe_d2);
     a7xx_render_bind_blend(enc0, &blend_on);
@@ -2465,6 +2469,7 @@ static m2a_status_t run_ladder_case(struct m2a_device *dev, void *tr_ctx, bool u
 
     if (cfg->per_draw_bindless) {
         a7xx_render_bind_bindless(enc0, 0u, tbl_bo_draw[3], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
+        a7xx_render_bind_bindless(enc0, M2A_BINDLESS_SET_STAGE_BUF_FS, tbl_bo_draw[3], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
     }
     if (cfg->fragcoord_ddx_rt1fb) {
         a7xx_render_bind_pipeline(enc0, &pipe_d3);
@@ -2515,8 +2520,10 @@ static m2a_status_t run_ladder_case(struct m2a_device *dev, void *tr_ctx, bool u
             a7xx_render_bind_bindless(encn, 3u, heap_tex_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
             a7xx_render_bind_bindless(encn, 4u, heap_samp_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_16B);
             a7xx_render_bind_bindless(encn, 0u, tbl_bo_draw[0], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
+            a7xx_render_bind_bindless(encn, M2A_BINDLESS_SET_STAGE_BUF_FS, tbl_bo_draw[0], 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
         } else if (cfg->use_ubo) {
             a7xx_render_bind_bindless(encn, 0u, tbl_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
+            a7xx_render_bind_bindless(encn, M2A_BINDLESS_SET_STAGE_BUF_FS, tbl_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
         }
         a7xx_render_bind_pipeline(encn, &pipe_d0);
         a7xx_render_bind_blend(encn, &blend_off);

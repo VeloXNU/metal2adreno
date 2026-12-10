@@ -136,6 +136,7 @@ enum a7xx_tex_usage_flags {
     M2A_TEX_USAGE_RENDER_TARGET = 1u << 2,
     M2A_TEX_USAGE_LINEAR        = 1u << 3,
     M2A_TEX_USAGE_ALLOW_UBWC    = 1u << 4,
+    M2A_TEX_USAGE_MUTABLE       = 1u << 5,
 };
 
 struct a7xx_format_hw_info {
@@ -189,6 +190,7 @@ struct a7xx_tex_layout {
     uint8_t                pitchalign; /* log2(pitchalign_bytes) */
     bool                   tile_all;
     bool                   ubwc_enabled;
+    bool                   is_mutable;
     uint32_t               pitch0;
     uint32_t               ubwc_width0;
     uint64_t               layer_size;

@@ -7,11 +7,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
+#include <sys/sysctl.h>
+#if __has_include(<ptrauth.h>)
+#include <ptrauth.h>
+#endif
 #endif
 
 #define M2A_SIDE_TABLE_MAX 64u
@@ -158,6 +166,13 @@ void m2a_plugin_diag_hit(id<MTLDevice> dev, uint32_t bit, const char *tag, uint6
     m2a_plugin_emit_diag_line((id)dev, line);
 }
 
+void m2a_plugin_note_gpu_write_bo(id<MTLDevice> dev, const struct m2a_bo *bo) {
+    if (bo && (bo->flags & M2A_BO_GPU_READ_ONLY) != 0u) {
+        m2a_plugin_diag_hit(dev, M2A_DIAG_WRITE_RO_BO, "WRITE_RO_BO",
+                            bo->iova, bo->logical_size);
+    }
+}
+
 void m2a_plugin_diag_compile_fail(id<MTLDevice> dev, const char *fn_name, int64_t code, uint64_t lib_bytes) {
     const char *tag = (fn_name && fn_name[0] != '\0') ? fn_name : "COMPILE_FAILED";
     char code_buf[32];
@@ -181,6 +196,22 @@ void m2a_plugin_diag_note(id<MTLDevice> dev, const char *kind, const char *key_a
         return;
     }
     m2a_plugin_emit_diag_line((id)dev, line);
+}
+
+atomic_int g_m2a_bb_cached = -1;
+static pthread_once_t g_m2a_bb_once = PTHREAD_ONCE_INIT;
+static bool           g_m2a_is_bb = false;
+static void m2a_init_backboardd_flag(void) {
+#ifdef __APPLE__
+    const char *p = getprogname();
+    g_m2a_is_bb = (p && strcmp(p, "backboardd") == 0);
+#endif
+    atomic_store_explicit(&g_m2a_bb_cached, g_m2a_is_bb ? 1 : 0, memory_order_relaxed);
+}
+
+bool m2a_plugin_is_backboardd_slow(void) {
+    (void)pthread_once(&g_m2a_bb_once, m2a_init_backboardd_flag);
+    return g_m2a_is_bb;
 }
 
 bool m2a_plugin_copy_mirror_range(struct m2a_bo *bo, const void *extPtr, uint64_t totalLen,
@@ -219,6 +250,46 @@ bool m2a_plugin_copy_mirror_range(struct m2a_bo *bo, const void *extPtr, uint64_
     memcpy((uint8_t *)dst + offset, (const uint8_t *)extPtr + offset, (size_t)len);
     m2a_bo_sync_cache(bo, offset, len, M2A_CACHE_CLEAN);
 #endif
+    return true;
+}
+
+bool m2a_plugin_copy_mirror_range_fast(struct m2a_bo *bo, const void *extPtr, uint64_t totalLen,
+                                       uint64_t offset, uint64_t bytes) {
+    if (!bo || !extPtr || totalLen == 0ULL || offset >= totalLen || bytes == 0ULL) {
+        return false;
+    }
+    uint64_t avail = totalLen - offset;
+    uint64_t len = (bytes < avail) ? bytes : avail;
+    if (offset >= bo->logical_size) {
+        return false;
+    }
+    uint64_t boAvail = bo->logical_size - offset;
+    if (len > boAvail) {
+        len = boAvail;
+    }
+    if (len == 0ULL) {
+        return false;
+    }
+    void *dst = m2a_bo_cpu_map(bo);
+    if (!dst) {
+        return false;
+    }
+    memcpy((uint8_t *)dst + offset, (const uint8_t *)extPtr + offset, (size_t)len);
+    m2a_bo_sync_cache(bo, offset, len, M2A_CACHE_CLEAN);
+    return true;
+}
+
+bool m2a_plugin_copy_mirror_readback(struct m2a_bo *bo, void *extPtr, uint64_t totalLen) {
+    if (!bo || !extPtr || totalLen == 0ULL || bo->logical_size == 0ULL) {
+        return false;
+    }
+    uint64_t len = (totalLen < bo->logical_size) ? totalLen : bo->logical_size;
+    void *src = m2a_bo_cpu_map(bo);
+    if (!src) {
+        return false;
+    }
+    m2a_bo_sync_cache(bo, 0ULL, len, M2A_CACHE_INVALIDATE);
+    memcpy(extPtr, src, (size_t)len);
     return true;
 }
 
@@ -361,7 +432,13 @@ static bool m2a_iosurf_entry_is_dead(const struct m2a_iosurface_cache_entry *e) 
 #endif
 }
 
-static void m2a_iosurf_trim_state(struct m2a_plugin_device_state *st, bool dropAll) {
+static uint64_t m2a_dev_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void m2a_iosurf_trim_state_ex(struct m2a_plugin_device_state *st, bool dropAll, bool ignoreAge) {
     if (!st) {
         return;
     }
@@ -378,9 +455,22 @@ static void m2a_iosurf_trim_state(struct m2a_plugin_device_state *st, bool dropA
         st->surface_cache_cap = 0u;
         st->surface_cache_bytes = 0ULL;
     } else {
+        uint64_t cacheLimitBytes = st->surface_cache_max_bytes
+                                       ? st->surface_cache_max_bytes
+                                       : M2A_IOSURF_CACHE_MAX_BYTES;
+        uint32_t cacheLimitEntries = st->surface_cache_max_entries
+                                         ? st->surface_cache_max_entries
+                                         : M2A_IOSURF_CACHE_MAX_ENTRIES;
+        bool underHalf = (!ignoreAge &&
+                          st->surface_cache_bytes <= (cacheLimitBytes >> 1) &&
+                          st->surface_cache_count <= (cacheLimitEntries >> 1));
+        uint64_t nowNs = underHalf ? m2a_dev_now_ns() : 0ULL;
         uint32_t i = 0u;
         while (i < st->surface_cache_count) {
             if (m2a_iosurf_entry_is_dead(&st->surface_cache[i]) &&
+                (!underHalf ||
+                 (nowNs > st->surface_cache[i].last_used_ns &&
+                  (nowNs - st->surface_cache[i].last_used_ns) >= 4000000000ULL)) &&
                 m2a_iosurf_append_evicted(&evicted, &evCount, &evCap, &st->surface_cache[i])) {
                 st->surface_cache_bytes -= st->surface_cache[i].alloc_bytes;
                 st->surface_cache[i] = st->surface_cache[--st->surface_cache_count];
@@ -391,12 +481,177 @@ static void m2a_iosurf_trim_state(struct m2a_plugin_device_state *st, bool dropA
     }
     pthread_mutex_unlock(&st->surface_cache_lock);
 
+    if (evCount > 0u) {
+        atomic_fetch_add_explicit(&st->surface_cache_evicts, (uint64_t)evCount, memory_order_relaxed);
+    }
     m2a_iosurf_release_entries(evicted, evCount);
+}
+
+static void m2a_iosurf_trim_state(struct m2a_plugin_device_state *st, bool dropAll) {
+    m2a_iosurf_trim_state_ex(st, dropAll, false);
 }
 
 void m2a_plugin_trim_iosurface_cache(id<MTLDevice> dev, bool dropAll) {
     struct m2a_plugin_device_state *st = m2a_plugin_device_state_for(dev);
     m2a_iosurf_trim_state(st, dropAll);
+}
+
+void m2a_plugin_note_daemon_activity(id<MTLDevice> dev) {
+    struct m2a_plugin_device_state *st = m2a_plugin_device_state_for(dev);
+    if (!st || !st->idle_trim_timer) {
+        return;
+    }
+#ifdef __APPLE__
+    atomic_store_explicit(&st->idle_trim_last_ns, m2a_dev_now_ns(), memory_order_release);
+    if (!atomic_exchange_explicit(&st->idle_trim_armed, true, memory_order_acq_rel)) {
+        dispatch_source_set_timer((dispatch_source_t)st->idle_trim_timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500ULL * NSEC_PER_MSEC)),
+                                  DISPATCH_TIME_FOREVER, 200ULL * NSEC_PER_MSEC);
+    }
+#endif
+}
+
+#define M2A_PSO_SLAB_BYTES 65536ULL
+
+static bool alloc_pso_state_locked(struct m2a_plugin_device_state *st,
+                                   const uint32_t *words, uint32_t dwords,
+                                   struct m2a_bo **outBO, uint64_t *outIOVA) {
+    if (!st || !st->core_dev || !words || dwords == 0u || !outBO || !outIOVA) {
+        return false;
+    }
+    uint64_t rawBytes = (uint64_t)dwords * 4ULL;
+    uint64_t alignedBytes = (rawBytes + 63ULL) & ~63ULL;
+    if (alignedBytes > M2A_PSO_SLAB_BYTES) {
+        return false;
+    }
+
+    struct m2a_bo *slab =
+        (st->pso_slab_count > 0u) ? st->pso_slabs[st->pso_slab_count - 1u] : NULL;
+    if (!slab || st->pso_slab_used + alignedBytes > slab->logical_size) {
+        struct m2a_bo *newSlab = NULL;
+        if (m2a_bo_alloc(st->core_dev, M2A_PSO_SLAB_BYTES,
+                         M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED | M2A_BO_EXPLICIT_SYNC,
+                         true, &newSlab) != M2A_OK || !newSlab) {
+            return false;
+        }
+        if (st->pso_slab_count == st->pso_slab_cap) {
+            uint32_t nextCap = st->pso_slab_cap ? (st->pso_slab_cap * 2u) : 8u;
+            struct m2a_bo **grown =
+                (struct m2a_bo **)realloc(st->pso_slabs, (size_t)nextCap * sizeof(*grown));
+            if (!grown) {
+                m2a_bo_release(newSlab);
+                return false;
+            }
+            st->pso_slabs = grown;
+            st->pso_slab_cap = nextCap;
+        }
+        st->pso_slabs[st->pso_slab_count++] = newSlab;
+        st->pso_slab_used = 0ULL;
+        slab = newSlab;
+    }
+
+    uint64_t off = st->pso_slab_used;
+    void *mapped = m2a_bo_cpu_map(slab);
+    if (!mapped) {
+        return false;
+    }
+    memcpy((uint8_t *)mapped + off, words, (size_t)rawBytes);
+    st->pso_slab_used = off + alignedBytes;
+
+    m2a_bo_sync_cache(slab, off, alignedBytes, M2A_CACHE_CLEAN);
+    *outBO = slab;
+    *outIOVA = slab->iova + off;
+    return true;
+}
+
+bool m2a_plugin_alloc_pso_state(id<MTLDevice> dev, const uint32_t *words, uint32_t dwords,
+                                struct m2a_bo **outBO, uint64_t *outIOVA) {
+    if (outBO) {
+        *outBO = NULL;
+    }
+    if (outIOVA) {
+        *outIOVA = 0ULL;
+    }
+    struct m2a_plugin_device_state *st = m2a_plugin_device_state_for(dev);
+    if (!st) {
+        return false;
+    }
+    pthread_mutex_lock(&st->pso_slab_lock);
+    bool ok = alloc_pso_state_locked(st, words, dwords, outBO, outIOVA);
+    pthread_mutex_unlock(&st->pso_slab_lock);
+    return ok;
+}
+
+void m2a_plugin_ensure_default_csos(id<MTLDevice> dev, struct m2a_plugin_device_state *st) {
+    if (!st) {
+        st = m2a_plugin_device_state_for(dev);
+    }
+    if (!st || atomic_load_explicit(&st->default_csos_ready, memory_order_acquire)) {
+        return;
+    }
+
+    struct a7xx_depth_stencil_cso dsCSO;
+    struct a7xx_depth_stencil_desc dsd;
+    memset(&dsd, 0, sizeof(dsd));
+    dsd.depth_compare_op = A7XX_CMP_ALWAYS;
+    (void)a7xx_depth_stencil_cso_bake(&dsCSO, &dsd);
+
+    struct a7xx_blend_cso blendCSO;
+    struct a7xx_blend_desc bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.mrt_count = 1u;
+    bd.sample_mask = 0xffffu;
+    bd.attachments[0].write_mask = 0xfu;
+    (void)a7xx_blend_cso_bake(&blendCSO, &bd);
+
+    struct a7xx_vertex_input_cso viCSO;
+    struct a7xx_vertex_input_desc vid;
+    memset(&vid, 0, sizeof(vid));
+    (void)a7xx_vertex_input_cso_bake(&viCSO, &vid);
+
+    struct a7xx_rasterizer_cso rastCSO;
+    struct a7xx_rasterizer_desc rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.front_cw = true; /* Metal default frontFacingWinding is MTLWindingClockwise. */
+    rd.cull_mode = A7XX_CULL_NONE;
+    rd.polygon_mode = A7XX_POLY_FILL;
+    rd.depth_clip_enable = true;
+    rd.line_width = 1.0f;
+    (void)a7xx_rasterizer_cso_bake(&rastCSO, &rd);
+
+    pthread_mutex_lock(&st->pso_slab_lock);
+    if (!atomic_load_explicit(&st->default_csos_ready, memory_order_relaxed)) {
+        st->default_ds_cso = dsCSO;
+        if (st->default_ds_cso.pm4_dwords > 0u) {
+            (void)alloc_pso_state_locked(st, st->default_ds_cso.pm4_blob,
+                                         st->default_ds_cso.pm4_dwords,
+                                         &st->default_ds_cso.state_bo,
+                                         &st->default_ds_cso.state_iova);
+        }
+        st->default_blend_cso = blendCSO;
+        if (st->default_blend_cso.pm4_dwords > 0u) {
+            (void)alloc_pso_state_locked(st, st->default_blend_cso.pm4_blob,
+                                         st->default_blend_cso.pm4_dwords,
+                                         &st->default_blend_cso.state_bo,
+                                         &st->default_blend_cso.state_iova);
+        }
+        st->default_vi_cso = viCSO;
+        if (st->default_vi_cso.pm4_dwords > 0u) {
+            (void)alloc_pso_state_locked(st, st->default_vi_cso.pm4_blob,
+                                         st->default_vi_cso.pm4_dwords,
+                                         &st->default_vi_cso.state_bo,
+                                         &st->default_vi_cso.state_iova);
+        }
+        st->default_rast_cso = rastCSO;
+        if (st->default_rast_cso.pm4_dwords > 0u) {
+            (void)alloc_pso_state_locked(st, st->default_rast_cso.pm4_blob,
+                                         st->default_rast_cso.pm4_dwords,
+                                         &st->default_rast_cso.state_bo,
+                                         &st->default_rast_cso.state_iova);
+        }
+        atomic_store_explicit(&st->default_csos_ready, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&st->pso_slab_lock);
 }
 
 m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef surf,
@@ -408,12 +663,17 @@ m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef 
     *outBO = NULL;
 
     uint32_t sid = IOSurfaceGetID(surf);
+    if (sid == 0u) {
+        atomic_fetch_add_explicit(&st->surface_cache_sid0, 1u, memory_order_relaxed);
+    }
     uint64_t allocBytes = (uint64_t)IOSurfaceGetAllocSize(surf);
     void *base = m2a_iosurf_read_base(surf);
     uintptr_t baseAddr = (uintptr_t)base;
     bool reqWrite = (needsWrite != NO);
-    bool cacheable = (sid != 0u && base != NULL && allocBytes > 0ULL &&
-                      allocBytes <= M2A_IOSURF_CACHE_MAX_BYTES);
+    bool cacheable = (base != NULL && allocBytes > 0ULL &&
+                      allocBytes <= (st->surface_cache_max_bytes
+                                         ? st->surface_cache_max_bytes
+                                         : M2A_IOSURF_CACHE_MAX_BYTES));
 
     struct m2a_iosurface_cache_entry *evicted = NULL;
     uint32_t evCount = 0u;
@@ -426,9 +686,15 @@ m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef 
             if (e->surface_id == sid && e->base_addr == baseAddr && e->alloc_bytes == allocBytes) {
                 if (e->writable || !reqWrite) {
                     e->last_used = ++st->surface_cache_tick;
-                    *outBO = m2a_bo_retain(e->bo);
+                    e->last_used_ns = m2a_dev_now_ns();
+                    struct m2a_bo *hitBo = m2a_bo_retain(e->bo);
+                    bool needSync = (e->writable || reqWrite) && (allocBytes <= (16ULL * 1024ULL * 1024ULL));
                     atomic_fetch_add_explicit(&st->surface_cache_hits, 1u, memory_order_relaxed);
                     pthread_mutex_unlock(&st->surface_cache_lock);
+                    if (needSync && hitBo && hitBo->alloc_size > 0ULL) {
+                        m2a_bo_sync_cache(hitBo, 0ULL, hitBo->alloc_size, M2A_CACHE_CLEAN);
+                    }
+                    *outBO = hitBo;
                     return M2A_OK;
                 }
                 /* Existing RO import needs RW upgrade: unlink and release outside lock first. */
@@ -442,32 +708,39 @@ m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef 
         pthread_mutex_unlock(&st->surface_cache_lock);
     }
 
-    bool upgradedFromRO = (evCount > 0u);
-    if (upgradedFromRO) {
+    if (evCount > 0u) {
+        atomic_fetch_add_explicit(&st->surface_cache_evicts, (uint64_t)evCount, memory_order_relaxed);
         m2a_iosurf_release_entries(evicted, evCount);
         evicted = NULL;
         evCount = 0u;
         evCap = 0u;
-        (void)m2a_bo_pool_drain_deferred(st->core_dev, true);
     }
 
     atomic_fetch_add_explicit(&st->surface_cache_misses, 1u, memory_order_relaxed);
 
-    bool actualWritable = reqWrite;
-    uint32_t iosFlags =
-        (reqWrite ? M2A_BO_GPU_READ_WRITE : M2A_BO_GPU_READ_ONLY) | M2A_BO_CPU_CACHED;
+    /* Always try RW import first: Metal allows blit/view writes to ShaderRead IOSurfaces,
+     * and RO SMMU mapping triggers PF (fsr=0x80000408) if the GPU writes to it later. */
+    bool actualWritable = true;
+    uint32_t iosFlags = M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED;
     uint64_t impBytes = allocBytes;
     struct m2a_bo *bo = NULL;
     m2a_status_t impSt = m2a_ios_import_iosurface(st->core_dev, sid, (void *)surf,
                                                   0u, impBytes, iosFlags, &bo);
     if (impSt == M2A_ERR_IO) {
         /* Fallback when an existing aliasClass or unretired RO mapping collides in NativeAdrenoVm. */
-        (void)m2a_bo_pool_drain_deferred(st->core_dev, reqWrite);
+        (void)m2a_bo_pool_drain_deferred(st->core_dev, true);
         actualWritable = true;
         bo = NULL;
         impSt = m2a_ios_import_iosurface(st->core_dev, sid, (void *)surf,
                                          0u, impBytes,
                                          M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, &bo);
+    }
+    if ((impSt != M2A_OK || !bo) && !reqWrite) {
+        actualWritable = false;
+        bo = NULL;
+        impSt = m2a_ios_import_iosurface(st->core_dev, sid, (void *)surf,
+                                         0u, impBytes,
+                                         M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, &bo);
     }
     if (impSt != M2A_OK || !bo) {
         if (bo) {
@@ -518,11 +791,18 @@ m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef 
                 .bo = retainedBO,
                 .retained_surface = retainedSurf,
                 .last_used = ++st->surface_cache_tick,
+                .last_used_ns = m2a_dev_now_ns(),
             };
             st->surface_cache_bytes += allocBytes;
 
-            if (st->surface_cache_count > M2A_IOSURF_CACHE_MAX_ENTRIES ||
-                st->surface_cache_bytes > M2A_IOSURF_CACHE_MAX_BYTES) {
+            uint64_t cacheLimitBytes = st->surface_cache_max_bytes
+                                           ? st->surface_cache_max_bytes
+                                           : M2A_IOSURF_CACHE_MAX_BYTES;
+            uint32_t cacheLimitEntries = st->surface_cache_max_entries
+                                             ? st->surface_cache_max_entries
+                                             : M2A_IOSURF_CACHE_MAX_ENTRIES;
+            if (st->surface_cache_count > cacheLimitEntries ||
+                st->surface_cache_bytes > cacheLimitBytes) {
                 uint32_t idx = 0u;
                 while (idx < st->surface_cache_count) {
                     if (m2a_iosurf_entry_is_dead(&st->surface_cache[idx]) &&
@@ -535,8 +815,8 @@ m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef 
                     idx++;
                 }
             }
-            while ((st->surface_cache_count > M2A_IOSURF_CACHE_MAX_ENTRIES ||
-                    st->surface_cache_bytes > M2A_IOSURF_CACHE_MAX_BYTES) &&
+            while ((st->surface_cache_count > cacheLimitEntries ||
+                    st->surface_cache_bytes > cacheLimitBytes) &&
                    st->surface_cache_count > 1u) {
                 uint32_t lruIdx = 0u;
                 uint64_t minTick = st->surface_cache[0].last_used;
@@ -566,6 +846,9 @@ m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef 
         }
         pthread_mutex_unlock(&st->surface_cache_lock);
 
+        if (evCount > 0u) {
+            atomic_fetch_add_explicit(&st->surface_cache_evicts, (uint64_t)evCount, memory_order_relaxed);
+        }
         m2a_iosurf_release_entries(evicted, evCount);
     }
 
@@ -633,6 +916,143 @@ void m2a_plugin_maybe_log_perf(id<MTLDevice> dev) {
             break;
         }
         cur = (uint32_t)expected;
+    }
+}
+
+void m2a_plugin_maybe_log_bo_stat(id<MTLDevice> dev) {
+    struct m2a_plugin_device_state *st = m2a_plugin_device_state_for(dev);
+    if (!st || !st->core_dev) {
+        return;
+    }
+    uint64_t nowNs = m2a_dev_now_ns();
+    uint64_t prev = (uint64_t)atomic_load_explicit(&st->bo_stat_last_ns, memory_order_relaxed);
+    if (prev == 0ULL) {
+        uint_fast64_t expected = 0u;
+        (void)atomic_compare_exchange_strong_explicit(&st->bo_stat_last_ns, &expected,
+                                                      (uint_fast64_t)nowNs,
+                                                      memory_order_acq_rel, memory_order_relaxed);
+        return;
+    }
+    if (nowNs <= prev || (nowNs - prev) < 8000000000ULL) {
+        return;
+    }
+    uint_fast64_t expected = (uint_fast64_t)prev;
+    if (!atomic_compare_exchange_strong_explicit(&st->bo_stat_last_ns, &expected,
+                                                 (uint_fast64_t)nowNs,
+                                                 memory_order_acq_rel, memory_order_relaxed)) {
+        return;
+    }
+
+    uint64_t cur_ic_hit = (uint64_t)atomic_load_explicit(&st->surface_cache_hits, memory_order_relaxed);
+    uint64_t cur_ic_miss = (uint64_t)atomic_load_explicit(&st->surface_cache_misses, memory_order_relaxed);
+    uint64_t cur_evict = (uint64_t)atomic_load_explicit(&st->surface_cache_evicts, memory_order_relaxed);
+    uint64_t cur_nc_cnt = (uint64_t)atomic_load_explicit(&st->nocopy_import_cnt, memory_order_relaxed);
+    uint64_t cur_nc_kib = (uint64_t)atomic_load_explicit(&st->nocopy_import_kib, memory_order_relaxed);
+    uint64_t cur_nm_cnt = (uint64_t)atomic_load_explicit(&st->nocopy_mirror_cnt, memory_order_relaxed);
+    uint64_t cur_nm_kib = (uint64_t)atomic_load_explicit(&st->nocopy_mirror_kib, memory_order_relaxed);
+    uint64_t cur_fb_cnt = (uint64_t)atomic_load_explicit(&st->iosurf_fallback_cnt, memory_order_relaxed);
+    uint64_t cur_ms_cnt = (uint64_t)atomic_load_explicit(&st->mirror_sync_cnt, memory_order_relaxed);
+    uint64_t cur_ms_kib = (uint64_t)atomic_load_explicit(&st->mirror_sync_kib, memory_order_relaxed);
+    uint64_t cur_ms_rs_cnt = (uint64_t)atomic_load_explicit(&st->mirror_sync_rs_cnt, memory_order_relaxed);
+    uint64_t cur_mp_cnt = (uint64_t)atomic_load_explicit(&st->mirror_promote_cnt, memory_order_relaxed);
+    uint64_t cur_mp_kib = (uint64_t)atomic_load_explicit(&st->mirror_promote_kib, memory_order_relaxed);
+    struct m2a_bo_pool_stats bps;
+    memset(&bps, 0, sizeof(bps));
+    m2a_bo_pool_get_stats(st->core_dev, &bps);
+
+    struct m2a_ios_transport_stats iosStats;
+    memset(&iosStats, 0, sizeof(iosStats));
+    bool hasIosStats = (st->transport_ctx != NULL &&
+                        m2a_ios_adreno_get_stats(st->transport_ctx, &iosStats) == M2A_OK);
+
+    uint64_t prev_ic_hit = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_ic_hit, (uint_fast64_t)cur_ic_hit, memory_order_relaxed);
+    uint64_t prev_ic_miss = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_ic_miss, (uint_fast64_t)cur_ic_miss, memory_order_relaxed);
+    uint64_t prev_evict = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_evict, (uint_fast64_t)cur_evict, memory_order_relaxed);
+    uint64_t prev_nc_cnt = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_nc_cnt, (uint_fast64_t)cur_nc_cnt, memory_order_relaxed);
+    uint64_t prev_nc_kib = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_nc_kib, (uint_fast64_t)cur_nc_kib, memory_order_relaxed);
+    uint64_t prev_nm_cnt = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_nm_cnt, (uint_fast64_t)cur_nm_cnt, memory_order_relaxed);
+    uint64_t prev_nm_kib = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_nm_kib, (uint_fast64_t)cur_nm_kib, memory_order_relaxed);
+    uint64_t prev_fb_cnt = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_fb_cnt, (uint_fast64_t)cur_fb_cnt, memory_order_relaxed);
+    uint64_t prev_ms_cnt = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_ms_cnt, (uint_fast64_t)cur_ms_cnt, memory_order_relaxed);
+    uint64_t prev_ms_kib = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_ms_kib, (uint_fast64_t)cur_ms_kib, memory_order_relaxed);
+    uint64_t prev_ms_rs_cnt = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_ms_rs_cnt, (uint_fast64_t)cur_ms_rs_cnt, memory_order_relaxed);
+    uint64_t prev_mp_cnt = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_mp_cnt, (uint_fast64_t)cur_mp_cnt, memory_order_relaxed);
+    uint64_t prev_mp_kib = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_mp_kib, (uint_fast64_t)cur_mp_kib, memory_order_relaxed);
+    uint64_t prev_bp_hit = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_bp_hit, (uint_fast64_t)bps.hit_count, memory_order_relaxed);
+    uint64_t prev_bp_miss = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_bp_miss, (uint_fast64_t)bps.miss_count, memory_order_relaxed);
+
+    uint64_t d_ic_hit = (cur_ic_hit >= prev_ic_hit) ? (cur_ic_hit - prev_ic_hit) : 0ULL;
+    uint64_t d_ic_miss = (cur_ic_miss >= prev_ic_miss) ? (cur_ic_miss - prev_ic_miss) : 0ULL;
+    uint64_t d_evict = (cur_evict >= prev_evict) ? (cur_evict - prev_evict) : 0ULL;
+    uint64_t d_nc_cnt = (cur_nc_cnt >= prev_nc_cnt) ? (cur_nc_cnt - prev_nc_cnt) : 0ULL;
+    uint64_t d_nc_kib = (cur_nc_kib >= prev_nc_kib) ? (cur_nc_kib - prev_nc_kib) : 0ULL;
+    uint64_t d_nm_cnt = (cur_nm_cnt >= prev_nm_cnt) ? (cur_nm_cnt - prev_nm_cnt) : 0ULL;
+    uint64_t d_nm_kib = (cur_nm_kib >= prev_nm_kib) ? (cur_nm_kib - prev_nm_kib) : 0ULL;
+    uint64_t d_fb_cnt = (cur_fb_cnt >= prev_fb_cnt) ? (cur_fb_cnt - prev_fb_cnt) : 0ULL;
+    uint64_t d_ms_cnt = (cur_ms_cnt >= prev_ms_cnt) ? (cur_ms_cnt - prev_ms_cnt) : 0ULL;
+    uint64_t d_ms_kib = (cur_ms_kib >= prev_ms_kib) ? (cur_ms_kib - prev_ms_kib) : 0ULL;
+    uint64_t d_ms_rs_cnt = (cur_ms_rs_cnt >= prev_ms_rs_cnt) ? (cur_ms_rs_cnt - prev_ms_rs_cnt) : 0ULL;
+    uint64_t d_mp_cnt = (cur_mp_cnt >= prev_mp_cnt) ? (cur_mp_cnt - prev_mp_cnt) : 0ULL;
+    uint64_t d_mp_kib = (cur_mp_kib >= prev_mp_kib) ? (cur_mp_kib - prev_mp_kib) : 0ULL;
+    uint64_t d_bp_hit = (bps.hit_count >= prev_bp_hit) ? (bps.hit_count - prev_bp_hit) : 0ULL;
+    uint64_t d_bp_miss = (bps.miss_count >= prev_bp_miss) ? (bps.miss_count - prev_bp_miss) : 0ULL;
+    uint64_t prev_cs_skip = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_cs_skip, (uint_fast64_t)iosStats.iosurf_clean_skip_count, memory_order_relaxed);
+    uint64_t prev_cs_run = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_cs_run, (uint_fast64_t)iosStats.iosurf_clean_run_count, memory_order_relaxed);
+    uint64_t prev_cs_kib = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_cs_kib, (uint_fast64_t)iosStats.iosurf_clean_kib, memory_order_relaxed);
+    uint64_t prev_nc_run = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_nc_run, (uint_fast64_t)iosStats.nocopy_clean_run_count, memory_order_relaxed);
+    uint64_t prev_nc_cs_kib = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_nc_cs_kib, (uint_fast64_t)iosStats.nocopy_clean_kib, memory_order_relaxed);
+    uint64_t prev_ro_skip = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_ro_skip, (uint_fast64_t)iosStats.nocopy_ro_skip_count, memory_order_relaxed);
+    uint64_t prev_ro_skip_kib = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_ro_skip_kib, (uint_fast64_t)iosStats.nocopy_ro_skip_kib, memory_order_relaxed);
+    uint64_t prev_sro_cnt = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_sro_cnt, (uint_fast64_t)iosStats.nocopy_sro_clean_count, memory_order_relaxed);
+    uint64_t prev_sro_kib = (uint64_t)atomic_exchange_explicit(&st->bo_stat_prev_sro_kib, (uint_fast64_t)iosStats.nocopy_sro_clean_kib, memory_order_relaxed);
+    uint64_t d_cs_skip = hasIosStats && (iosStats.iosurf_clean_skip_count >= prev_cs_skip) ? (iosStats.iosurf_clean_skip_count - prev_cs_skip) : 0ULL;
+    uint64_t d_cs_run = hasIosStats && (iosStats.iosurf_clean_run_count >= prev_cs_run) ? (iosStats.iosurf_clean_run_count - prev_cs_run) : 0ULL;
+    uint64_t d_cs_kib = hasIosStats && (iosStats.iosurf_clean_kib >= prev_cs_kib) ? (iosStats.iosurf_clean_kib - prev_cs_kib) : 0ULL;
+    uint64_t d_nc_run = hasIosStats && (iosStats.nocopy_clean_run_count >= prev_nc_run) ? (iosStats.nocopy_clean_run_count - prev_nc_run) : 0ULL;
+    uint64_t d_nc_cs_kib = hasIosStats && (iosStats.nocopy_clean_kib >= prev_nc_cs_kib) ? (iosStats.nocopy_clean_kib - prev_nc_cs_kib) : 0ULL;
+    uint64_t d_ro_skip = hasIosStats && (iosStats.nocopy_ro_skip_count >= prev_ro_skip) ? (iosStats.nocopy_ro_skip_count - prev_ro_skip) : 0ULL;
+    uint64_t d_ro_skip_kib = hasIosStats && (iosStats.nocopy_ro_skip_kib >= prev_ro_skip_kib) ? (iosStats.nocopy_ro_skip_kib - prev_ro_skip_kib) : 0ULL;
+    uint64_t d_sro_cnt = hasIosStats && (iosStats.nocopy_sro_clean_count >= prev_sro_cnt) ? (iosStats.nocopy_sro_clean_count - prev_sro_cnt) : 0ULL;
+    uint64_t d_sro_kib = hasIosStats && (iosStats.nocopy_sro_clean_kib >= prev_sro_kib) ? (iosStats.nocopy_sro_clean_kib - prev_sro_kib) : 0ULL;
+    (void)d_cs_run;
+    (void)d_cs_kib;
+
+    if ((d_ic_miss + d_nc_cnt + d_nm_cnt + d_fb_cnt + d_ms_cnt + d_mp_cnt + d_bp_miss) >= 20ULL) {
+#ifdef __APPLE__
+        const char *pname = getprogname();
+#else
+        const char *pname = "linux";
+#endif
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "M2A_BO_STAT prog=%.16s ic=%llu/%llu ev=%llu nc=%llu/%lluK nm=%llu/%lluK ms=%llu/%lluK mp=%llu/%lluK rs=%llu bp=%llu/%llu pc=%u",
+                 pname ? pname : "?",
+                 (unsigned long long)d_ic_hit, (unsigned long long)d_ic_miss,
+                 (unsigned long long)d_evict,
+                 (unsigned long long)d_nc_cnt, (unsigned long long)d_nc_kib,
+                 (unsigned long long)d_nm_cnt, (unsigned long long)d_nm_kib,
+                 (unsigned long long)d_ms_cnt, (unsigned long long)d_ms_kib,
+                 (unsigned long long)d_mp_cnt, (unsigned long long)d_mp_kib,
+                 (unsigned long long)d_ms_rs_cnt,
+                 (unsigned long long)d_bp_hit, (unsigned long long)d_bp_miss,
+                 (unsigned)bps.pooled_count);
+        m2a_device_send_log_note(st->core_dev, line);
+    }
+    if (hasIosStats && (d_cs_skip + d_cs_run + d_nc_run + d_ro_skip) >= 20ULL) {
+#ifdef __APPLE__
+        const char *pname = getprogname();
+#else
+        const char *pname = "linux";
+#endif
+        char csLine[116];
+        snprintf(csLine, sizeof(csLine),
+                 "M2A_CS_STAT prog=%.14s is=%llu ro=%llu/%lluK sr=%llu/%lluK nc=%llu/%lluK",
+                 pname ? pname : "?",
+                 (unsigned long long)d_cs_skip,
+                 (unsigned long long)d_ro_skip, (unsigned long long)d_ro_skip_kib,
+                 (unsigned long long)d_sro_cnt, (unsigned long long)d_sro_kib,
+                 (unsigned long long)d_nc_run, (unsigned long long)d_nc_cs_kib);
+        m2a_device_send_log_note(st->core_dev, csLine);
     }
 }
 
@@ -730,9 +1150,44 @@ static void destroy_device_state(struct m2a_plugin_device_state *st) {
     if (!st) {
         return;
     }
+#ifdef __APPLE__
+    if (st->idle_trim_timer) {
+        dispatch_source_t tmr = (dispatch_source_t)st->idle_trim_timer;
+        dispatch_source_cancel(tmr);
+        dispatch_release(tmr);
+        st->idle_trim_timer = NULL;
+    }
+    if (st->mem_pressure_src) {
+        dispatch_source_t src = (dispatch_source_t)st->mem_pressure_src;
+        dispatch_source_cancel(src);
+        dispatch_release(src);
+        st->mem_pressure_src = NULL;
+    }
+    if (st->mem_pressure_queue) {
+        dispatch_queue_t pq = (dispatch_queue_t)st->mem_pressure_queue;
+        dispatch_sync(pq, ^{});
+        dispatch_release(pq);
+        st->mem_pressure_queue = NULL;
+    }
+#endif
     if (st->core_dev) {
         (void)m2a_device_wait_idle(st->core_dev);
     }
+    pthread_mutex_lock(&st->pso_slab_lock);
+    if (st->pso_slabs) {
+        for (uint32_t i = 0u; i < st->pso_slab_count; i++) {
+            if (st->pso_slabs[i]) {
+                m2a_bo_release(st->pso_slabs[i]);
+            }
+        }
+        free(st->pso_slabs);
+        st->pso_slabs = NULL;
+        st->pso_slab_count = 0u;
+        st->pso_slab_cap = 0u;
+        st->pso_slab_used = 0ULL;
+    }
+    pthread_mutex_unlock(&st->pso_slab_lock);
+    pthread_mutex_destroy(&st->pso_slab_lock);
 #ifdef M2A_ENABLE_COMPILER
     pthread_mutex_lock(&st->compiler_lock);
     if (st->mem_shader_cache) {
@@ -756,7 +1211,16 @@ static void destroy_device_state(struct m2a_plugin_device_state *st) {
         m2a_compiler_destroy(st->compiler_ctx);
         st->compiler_ctx = NULL;
     }
+    if (st->shader_pack) {
+        m2a_shader_pack_close(st->shader_pack);
+        st->shader_pack = NULL;
+    }
 #endif
+    if (st->blit_queue) {
+        m2a_queue_destroy(st->blit_queue);
+        st->blit_queue = NULL;
+    }
+    pthread_mutex_destroy(&st->blit_lock);
     pthread_mutex_lock(&st->mirror_lock);
     free(st->mirrored_bufs);
     st->mirrored_bufs = NULL;
@@ -766,13 +1230,33 @@ static void destroy_device_state(struct m2a_plugin_device_state *st) {
     pthread_mutex_destroy(&st->mirror_lock);
     m2a_iosurf_trim_state(st, true);
     pthread_mutex_destroy(&st->surface_cache_lock);
+    pthread_mutex_lock(&st->bb_shadow_lock);
+    for (uint32_t bi = 0u; bi < M2A_BB_SHADOW_MAX; bi++) {
+        if (st->bb_shadows[bi].shadow_bo) {
+            m2a_bo_release(st->bb_shadows[bi].shadow_bo);
+        }
+    }
+    memset(st->bb_shadows, 0, sizeof(st->bb_shadows));
+    atomic_store_explicit(&st->bb_shadow_count, 0u, memory_order_release);
+    pthread_mutex_unlock(&st->bb_shadow_lock);
+    pthread_mutex_destroy(&st->bb_shadow_lock);
     if (st->null_tex_bo) {
         m2a_bo_release(st->null_tex_bo);
         st->null_tex_bo = NULL;
     }
     if (st->border_color_bo) {
+        if (st->core_dev) {
+            m2a_device_set_border_color_bo(st->core_dev, NULL);
+        }
         m2a_bo_release(st->border_color_bo);
         st->border_color_bo = NULL;
+    }
+    if (st->clear3d) {
+        if (st->core_dev) {
+            m2a_device_set_clear3d(st->core_dev, NULL);
+        }
+        a7xx_sysmem_clear3d_destroy(st->clear3d);
+        st->clear3d = NULL;
     }
     if (st->tex_heap) {
         m2a_desc_heap_destroy(st->tex_heap);
@@ -985,6 +1469,166 @@ id m2a_plugin_create_system_default_device(void) {
 
 @implementation M2ADeviceMethods
 
+#ifdef __APPLE__
+static const char *m2a_boot_arg_token(const char *args, const char *prefix) {
+    size_t len = strlen(prefix);
+    for (const char *at = args; (at = strstr(at, prefix)) != NULL; at += len) {
+        if (at == args || at[-1] == ' ') {
+            return at;
+        }
+    }
+    return NULL;
+}
+
+static BOOL m2a_boot_arg_set(const char *key) {
+    char args[4096];
+    memset(args, 0, sizeof(args));
+    size_t size = sizeof(args) - 1u;
+    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0u) != 0) {
+        return NO;
+    }
+    const char *at = m2a_boot_arg_token(args, key);
+    size_t len = strlen(key);
+    return (at && (at[len] == '\0' || at[len] == ' ')) ? YES : NO;
+}
+
+static unsigned m2a_patch_qc_fb_branch(uintptr_t site) {
+    uint32_t word = 0u;
+    vm_size_t got = 0u;
+    if (vm_read_overwrite(mach_task_self(), site, sizeof(word), (vm_address_t)&word, &got) != KERN_SUCCESS ||
+        got != sizeof(word)) {
+        return 0x6E40u;
+    }
+    if (word == 0xd503201fu) {
+        return 0x6E42u;
+    }
+    if (word != 0x37000608u) {
+        return 0x6E41u;
+    }
+    vm_address_t page = site & ~(uintptr_t)(vm_page_size - 1u);
+    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+        return 0x6E51u;
+    }
+    uint32_t nop = 0xd503201fu;
+    BOOL wrote = (vm_write(mach_task_self(), site, (vm_offset_t)&nop, sizeof(nop)) == KERN_SUCCESS);
+    BOOL restored = (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                                VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS);
+    sys_icache_invalidate((void *)site, sizeof(nop));
+    if (!wrote) {
+        return 0x6E52u;
+    }
+    if (!restored) {
+        return 0x6E53u;
+    }
+    return 0x6E42u;
+}
+
+static char g_m2a_ca_opt_info[112];
+static int g_m2a_ca_opt_set = 0;
+static unsigned g_m2a_ca_opt_idx = 0u;
+static atomic_bool g_m2a_ca_opt_applied = false;
+static atomic_bool g_m2a_ca_opt_logged = false;
+
+static void m2a_apply_ca_triple_buffer(void) {
+    if (atomic_load_explicit(&g_m2a_ca_opt_applied, memory_order_acquire)) {
+        return;
+    }
+    const char *prog = getprogname();
+    if (!prog || (strcmp(prog, "backboardd") != 0 && strcmp(prog, "WindowServer") != 0)) {
+        return;
+    }
+    if (!m2a_boot_arg_set("ca-triple-buffer=1")) {
+        return;
+    }
+    setenv("CA_FORCE_TRIPLE_BUFFERED_LATENCY", "1", 1);
+    typedef void (*m2a_ca_set_opt_fn)(unsigned, bool);
+    typedef const char *(*m2a_ca_opt_name_fn)(unsigned);
+    m2a_ca_set_opt_fn setOption = (m2a_ca_set_opt_fn)dlsym(RTLD_DEFAULT, "CASetDebugOption");
+    m2a_ca_opt_name_fn optionName =
+        (m2a_ca_opt_name_fn)dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName");
+    unsigned index = ~0u;
+    unsigned count = 0u;
+    for (unsigned i = 0u; optionName && i < 1024u; i++) {
+        const char *name = optionName(i);
+        if (!name) {
+            break;
+        }
+        count++;
+        if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) {
+            index = i;
+            break;
+        }
+    }
+    int set = (setOption && index != ~0u) ? 1 : 0;
+    g_m2a_ca_opt_set = set;
+    g_m2a_ca_opt_idx = index;
+    if (set) {
+        setOption(index, true);
+        atomic_store_explicit(&g_m2a_ca_opt_applied, true, memory_order_release);
+    }
+    snprintf(g_m2a_ca_opt_info, sizeof(g_m2a_ca_opt_info),
+             "M2A_CA_OPT set=%d idx=%u total=%u fn=%d/%d prog=%s",
+             set, index, count, setOption != NULL ? 1 : 0, optionName != NULL ? 1 : 0, prog);
+}
+
+__attribute__((constructor)) static void m2a_ca_triple_buffer_ctor(void) {
+    m2a_apply_ca_triple_buffer();
+}
+
+static void m2a_apply_compositor_bgra_quirks(struct m2a_device *core_dev) {
+    setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+    setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+    setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+    setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+    CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"),
+                             kCFBooleanFalse, kCFPreferencesCurrentApplication);
+    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"),
+                             kCFBooleanFalse, kCFPreferencesCurrentApplication);
+
+    unsigned pstat = 0u;
+    uint32_t wbits = 0u;
+    void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart");
+    if (start) {
+#if __has_include(<ptrauth.h>)
+        uintptr_t stripped = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer);
+#else
+        uintptr_t stripped = (uintptr_t)start;
+#endif
+        uintptr_t slide = stripped - (uintptr_t)0x1846dce88ULL;
+        float one = 1.0f;
+        float never = 1e30f;
+        uint8_t off = 0u;
+        if (vm_write(mach_task_self(), (vm_address_t)(0x1e7021014ULL + slide),
+                     (vm_offset_t)&one, sizeof(one)) == KERN_SUCCESS) {
+            wbits |= 1u;
+        }
+        if (vm_write(mach_task_self(), (vm_address_t)(0x1e7021104ULL + slide),
+                     (vm_offset_t)&never, sizeof(never)) == KERN_SUCCESS) {
+            wbits |= 2u;
+        }
+        if (vm_write(mach_task_self(), (vm_address_t)(0x1e702116cULL + 156ULL + slide),
+                     (vm_offset_t)&off, sizeof(off)) == KERN_SUCCESS) {
+            wbits |= 4u;
+        }
+        if (m2a_boot_arg_set("fb-bgra=1")) {
+            pstat = m2a_patch_qc_fb_branch(0x184461928ULL + slide);
+        }
+    }
+    m2a_apply_ca_triple_buffer();
+    if (core_dev) {
+        char line[112];
+        snprintf(line, sizeof(line), "M2A_BB_QUIRK start=%p w=0x%x patch=0x%x ca=%d/%u",
+                 start, wbits, pstat, g_m2a_ca_opt_set, g_m2a_ca_opt_idx);
+        m2a_device_send_log_note(core_dev, line);
+        if (g_m2a_ca_opt_info[0] != '\0' &&
+            !atomic_exchange_explicit(&g_m2a_ca_opt_logged, true, memory_order_acq_rel)) {
+            m2a_device_send_log_note(core_dev, g_m2a_ca_opt_info);
+        }
+    }
+}
+#endif
+
 - (instancetype)initWithAcceleratorPort:(unsigned int)port {
     if (m2a_plugin_is_force_disabled()) {
         [self release];
@@ -1008,7 +1652,10 @@ id m2a_plugin_create_system_default_device(void) {
         return nil;
     }
     pthread_mutex_init(&st->mirror_lock, NULL);
+    pthread_mutex_init(&st->blit_lock, NULL);
     pthread_mutex_init(&st->surface_cache_lock, NULL);
+    pthread_mutex_init(&st->pso_slab_lock, NULL);
+    pthread_mutex_init(&st->bb_shadow_lock, NULL);
 #ifdef M2A_ENABLE_COMPILER
     pthread_mutex_init(&st->compiler_lock, NULL);
     pthread_mutex_init(&st->perf_lock, NULL);
@@ -1040,7 +1687,54 @@ id m2a_plugin_create_system_default_device(void) {
 
     struct m2a_device_config dev_cfg;
     memset(&dev_cfg, 0, sizeof(dev_cfg));
-    dev_cfg.bo_pool_max_bytes = 256ULL * 1024ULL * 1024ULL;
+    {
+        bool is_compositor = false;
+        bool is_snapshot_svc = false;
+        bool is_tiny_daemon = false;
+        bool is_extension = false;
+#ifdef __APPLE__
+        const char *prog = getprogname();
+        is_compositor = (prog && (strcmp(prog, "backboardd") == 0 ||
+                                  strcmp(prog, "SpringBoard") == 0 ||
+                                  strcmp(prog, "WindowServer") == 0));
+        is_snapshot_svc = (!is_compositor && prog && strstr(prog, "SnapshotService") != NULL);
+        is_tiny_daemon = (!is_compositor && !is_snapshot_svc && prog &&
+                          (strcmp(prog, "iconservicesagent") == 0 ||
+                           strstr(prog, "agent") != NULL ||
+                           strstr(prog, "Agent") != NULL));
+        is_extension = (!is_compositor && !is_snapshot_svc && !is_tiny_daemon && prog &&
+                        (strstr(prog, "Extension") != NULL ||
+                         strstr(prog, "Widget") != NULL ||
+                         strstr(prog, "Service") != NULL));
+#endif
+        if (is_compositor) {
+            dev_cfg.bo_pool_max_bytes = 512ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_bytes = 384ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_entries = 512u;
+            st->nocopy_mirror_max_bytes = 4ULL * 1024ULL * 1024ULL;
+        } else if (is_snapshot_svc) {
+            dev_cfg.bo_pool_max_bytes = 2ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_bytes = 2ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_entries = 8u;
+            st->nocopy_mirror_max_bytes = 64ULL * 1024ULL;
+        } else if (is_tiny_daemon) {
+            dev_cfg.bo_pool_max_bytes = 12ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_bytes = 4ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_entries = 16u;
+            st->nocopy_mirror_max_bytes = 64ULL * 1024ULL;
+        } else if (is_extension) {
+            dev_cfg.bo_pool_max_bytes = 64ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_bytes = 32ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_entries = 64u;
+            st->nocopy_mirror_max_bytes = 256ULL * 1024ULL;
+        } else {
+            dev_cfg.bo_pool_max_bytes = 256ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_bytes = 128ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_entries = 256u;
+            st->nocopy_mirror_max_bytes = 1ULL * 1024ULL * 1024ULL;
+        }
+        st->bo_pool_max_bytes = dev_cfg.bo_pool_max_bytes;
+    }
     if (m2a_device_create(tr_ops, st->transport_ctx, &dev_cfg, &st->core_dev) != M2A_OK) {
         destroy_device_state(st);
         [self release];
@@ -1068,6 +1762,18 @@ id m2a_plugin_create_system_default_device(void) {
     if (m2a_compiler_create(gpu_id, chip_id, NULL, &st->compiler_ctx) == M2A_OK &&
         st->compiler_ctx) {
         (void)m2a_compiler_get_hw_limits(st->compiler_ctx, &st->hw_limits);
+        struct m2a_shader_bin *c3_vs = NULL;
+        struct m2a_shader_bin *c3_fs = NULL;
+        if (m2a_ir3_compile_clear3d_shaders(st->compiler_ctx, &c3_vs, &c3_fs,
+                                            NULL, 0u) == M2A_OK) {
+            if (a7xx_sysmem_clear3d_create(st->core_dev, c3_vs, c3_fs, 0u,
+                                           &st->clear3d) == M2A_OK &&
+                st->clear3d) {
+                m2a_device_set_clear3d(st->core_dev, st->clear3d);
+            }
+            m2a_shader_bin_free(c3_vs);
+            m2a_shader_bin_free(c3_fs);
+        }
     }
     const char *env_cache = getenv("M2A_SHADER_CACHE_DIR");
     if (env_cache && env_cache[0] != '\0') {
@@ -1079,18 +1785,42 @@ id m2a_plugin_create_system_default_device(void) {
             }
         }
     } else {
-        char candidates[4][512];
+        char candidates[8][512];
         uint32_t candCount = 0u;
+        uid_t euid = geteuid();
 #ifdef __APPLE__
         const char *pname = getprogname();
         if (pname && strcmp(pname, "backboardd") == 0) {
+            (void)mkdir("/private/var/mobile/Library/Caches", 0755);
             (void)mkdir("/private/var/mobile/Library/Caches/com.apple.backboardd", 0755);
             (void)snprintf(candidates[candCount++], sizeof(candidates[0]),
                            "/private/var/mobile/Library/Caches/com.apple.backboardd/m2a_shader_cache");
+        } else if (pname && pname[0] != '\0') {
+            char parentDir[512];
+            (void)mkdir("/private/var/mobile/Library/Caches", 0755);
+            (void)snprintf(parentDir, sizeof(parentDir),
+                           "/private/var/mobile/Library/Caches/com.apple.%.64s", pname);
+            (void)mkdir(parentDir, 0755);
+            (void)snprintf(candidates[candCount++], sizeof(candidates[0]),
+                           "%s/m2a_shader_cache", parentDir);
         }
+        (void)mkdir("/private/var/mobile/Library/Caches", 0755);
+        (void)snprintf(candidates[candCount++], sizeof(candidates[0]),
+                       "/private/var/mobile/Library/Caches/m2a_shader_cache_u%u",
+                       (unsigned)euid);
+        (void)mkdir("/private/var/db", 0755);
+        (void)snprintf(candidates[candCount++], sizeof(candidates[0]),
+                       "/private/var/db/m2a_shader_cache_u%u",
+                       (unsigned)euid);
 #endif
         const char *homeDir = getenv("HOME");
         if (homeDir && homeDir[0] != '\0') {
+            char libDir[512];
+            char cachesDir[512];
+            (void)snprintf(libDir, sizeof(libDir), "%s/Library", homeDir);
+            (void)mkdir(libDir, 0755);
+            (void)snprintf(cachesDir, sizeof(cachesDir), "%s/Library/Caches", homeDir);
+            (void)mkdir(cachesDir, 0755);
             (void)snprintf(candidates[candCount++], sizeof(candidates[0]),
                            "%s/Library/Caches/m2a_shader_cache", homeDir);
         }
@@ -1101,13 +1831,37 @@ id m2a_plugin_create_system_default_device(void) {
         }
         (void)snprintf(candidates[candCount++], sizeof(candidates[0]), "/tmp/m2a_shader_cache");
         for (uint32_t ci = 0u; ci < candCount; ci++) {
+            struct stat dsb;
             if (mkdir(candidates[ci], 0700) == 0 ||
-                (errno == EEXIST && access(candidates[ci], R_OK | W_OK | X_OK) == 0)) {
+                (errno == EEXIST && stat(candidates[ci], &dsb) == 0 &&
+                 S_ISDIR(dsb.st_mode) && dsb.st_uid == euid &&
+                 access(candidates[ci], R_OK | W_OK | X_OK) == 0)) {
                 (void)snprintf(st->shader_cache_dir, sizeof(st->shader_cache_dir),
                                "%s", candidates[ci]);
                 break;
             }
         }
+    }
+    const char *env_pack = getenv("M2A_SHADER_PACK_PATH");
+    if (env_pack && env_pack[0] != '\0') {
+        (void)m2a_shader_pack_open(env_pack, gpu_id, chip_id,
+                                   M2A_SHADER_CACHE_ABI_VER, &st->shader_pack);
+    } else {
+#ifdef __APPLE__
+        Dl_info dli;
+        if (dladdr((const void *)&m2a_plugin_device_state_for, &dli) != 0 && dli.dli_fname) {
+            const char *slash = strrchr(dli.dli_fname, '/');
+            if (slash && slash > dli.dli_fname) {
+                char pack_path[512];
+                int n = snprintf(pack_path, sizeof(pack_path), "%.*s/m2a_prewarm.pack",
+                                 (int)(slash - dli.dli_fname), dli.dli_fname);
+                if (n > 0 && (size_t)n < sizeof(pack_path)) {
+                    (void)m2a_shader_pack_open(pack_path, gpu_id, chip_id,
+                                               M2A_SHADER_CACHE_ABI_VER, &st->shader_pack);
+                }
+            }
+        }
+#endif
     }
 #else
     (void)chip_id;
@@ -1118,6 +1872,108 @@ id m2a_plugin_create_system_default_device(void) {
         [self release];
         return nil;
     }
+
+#ifdef __APPLE__
+    {
+        dispatch_queue_t pq = dispatch_queue_create("com.metal2adreno.mempressure",
+                                                    DISPATCH_QUEUE_SERIAL);
+        if (pq) {
+            unsigned long mask = DISPATCH_MEMORYPRESSURE_WARN |
+                                 DISPATCH_MEMORYPRESSURE_CRITICAL |
+                                 0x10UL | 0x20UL; /* PROC_LIMIT_WARN | PROC_LIMIT_CRITICAL */
+            dispatch_source_t src =
+                dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0u, mask, pq);
+            if (!src) {
+                src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0u,
+                                             DISPATCH_MEMORYPRESSURE_WARN |
+                                                 DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                             pq);
+            }
+            if (src) {
+                struct m2a_plugin_device_state *memSt = st;
+                dispatch_source_set_event_handler(src, ^{
+                    unsigned long flags = dispatch_source_get_data(src);
+                    bool crit = (flags & (DISPATCH_MEMORYPRESSURE_CRITICAL | 0x20UL)) != 0UL;
+                    m2a_iosurf_trim_state_ex(memSt, crit, true);
+                    if (memSt->core_dev) {
+                        if (crit) {
+                            (void)m2a_bo_pool_evict_ex(memSt->core_dev, 0ULL, false);
+                        } else if (memSt->bo_pool_max_bytes > 0ULL &&
+                                   memSt->bo_pool_max_bytes <= (16ULL * 1024ULL * 1024ULL)) {
+                            (void)m2a_bo_pool_evict_ex(memSt->core_dev, 0ULL, true);
+                        } else {
+                            struct m2a_bo_pool_stats bps;
+                            m2a_bo_pool_get_stats(memSt->core_dev, &bps);
+                            uint64_t keepFloor = (memSt->bo_pool_max_bytes > 0ULL)
+                                                     ? (memSt->bo_pool_max_bytes >> 4)
+                                                     : (4ULL * 1024ULL * 1024ULL);
+                            if (bps.pooled_bytes > keepFloor) {
+                                (void)m2a_bo_pool_evict_ex(memSt->core_dev, bps.pooled_bytes >> 1, true);
+                            }
+                        }
+                    }
+                });
+                st->mem_pressure_queue = (void *)pq;
+                st->mem_pressure_src = (void *)src;
+                dispatch_resume(src);
+                if (st->bo_pool_max_bytes > 0ULL &&
+                    st->bo_pool_max_bytes <= (16ULL * 1024ULL * 1024ULL)) {
+                    dispatch_source_t tmr =
+                        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0u, 0u, pq);
+                    if (tmr) {
+                        atomic_init(&st->idle_trim_last_ns, 0ULL);
+                        atomic_init(&st->idle_trim_armed, false);
+                        dispatch_source_set_timer(tmr, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER,
+                                                  200ULL * NSEC_PER_MSEC);
+                        dispatch_source_set_event_handler(tmr, ^{
+                            uint64_t nowNs = m2a_dev_now_ns();
+                            uint64_t lastNs = (uint64_t)atomic_load_explicit(
+                                &memSt->idle_trim_last_ns, memory_order_acquire);
+                            if (nowNs > lastNs && (nowNs - lastNs) < 1400000000ULL) {
+                                uint64_t remNs = 1500000000ULL - (nowNs - lastNs);
+                                dispatch_source_set_timer(
+                                    tmr, dispatch_time(DISPATCH_TIME_NOW, (int64_t)remNs),
+                                    DISPATCH_TIME_FOREVER, 200ULL * NSEC_PER_MSEC);
+                                return;
+                            }
+                            atomic_store_explicit(&memSt->idle_trim_armed, false,
+                                                  memory_order_release);
+                            m2a_iosurf_trim_state_ex(memSt, false, true);
+                            if (memSt->core_dev) {
+                                (void)m2a_bo_pool_evict_ex(memSt->core_dev, 0ULL, true);
+                            }
+                        });
+                        st->idle_trim_timer = (void *)tmr;
+                        dispatch_resume(tmr);
+                    }
+                }
+            } else {
+                dispatch_release(pq);
+            }
+        }
+    }
+    {
+        static dispatch_once_t s_m2a_open_once;
+        dispatch_once(&s_m2a_open_once, ^{
+            const char *pname = getprogname();
+            if (st->core_dev) {
+                char openLine[112];
+                snprintf(openLine, sizeof(openLine), "M2A_OPEN prog=%.28s port=%u",
+                         pname ? pname : "?", port);
+                m2a_device_send_log_note(st->core_dev, openLine);
+                char cacheLine[192];
+                snprintf(cacheLine, sizeof(cacheLine),
+                         "M2A_CACHE_DIR pid=%d prog=%.24s uid=%u dir=%.96s",
+                         (int)getpid(), pname ? pname : "?", (unsigned)geteuid(),
+                         st->shader_cache_dir[0] ? st->shader_cache_dir : "NONE");
+                m2a_device_send_log_note(st->core_dev, cacheLine);
+            }
+            if (pname && strcmp(pname, "backboardd") == 0) {
+                m2a_apply_compositor_bgra_quirks(st->core_dev);
+            }
+        });
+    }
+#endif
 
     return self;
 }
@@ -1549,54 +2405,47 @@ id m2a_plugin_create_system_default_device(void) {
 - (NSUInteger)maxViewportCount { return 16u; }
 - (NSUInteger)maxColorAttachments { return 8u; }
 - (NSUInteger)minConstantBufferAlignmentBytes { return 64u; }
-- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 256u; }
-- (NSUInteger)iosurfaceTextureAlignmentBytes { return 256u; }
-- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 256u; }
-- (NSUInteger)deviceLinearTextureAlignmentBytes { return 256u; }
-- (NSUInteger)linearTextureAlignmentBytes { return 256u; }
+static NSUInteger m2a_linear_tex_bpp_for_format(MTLPixelFormat format) {
+    const struct a7xx_format_hw_info *fi =
+        a7xx_get_format_info(m2a_a7xx_format_from_mtl(format));
+    if (fi && fi->cpp > 0u) {
+        return (NSUInteger)fi->cpp;
+    }
+    return 4u;
+}
+
+static NSUInteger m2a_linear_tex_align_for_format(MTLPixelFormat format) {
+    NSUInteger bpp = m2a_linear_tex_bpp_for_format(format);
+    /* A7xx linear pitch granularity is 64B, and GMEM RB_BLIT store writes
+     * 16-pixel-aligned rows (16 * bpp bytes). max(64, 16 * bpp) satisfies both
+     * while accepting 128B-aligned IOSurfaces (e.g. 1800px BGRA8 stride 7296). */
+    NSUInteger gmemRowAlign = 16u * bpp;
+    return (gmemRowAlign > 64u) ? gmemRowAlign : 64u;
+}
+
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 64u; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 64u; }
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64u; }
+- (NSUInteger)deviceLinearTextureAlignmentBytes { return 64u; }
+- (NSUInteger)linearTextureAlignmentBytes { return 64u; }
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
-    (void)format;
-    return 256u;
+    return m2a_linear_tex_align_for_format(format);
 }
 
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
-    (void)format;
-    return 256u;
+    return m2a_linear_tex_align_for_format(format);
 }
 
 - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)descriptor {
     if (!descriptor) {
-        return 256u;
+        return 64u;
     }
     NSUInteger w = descriptor.width > 0u ? descriptor.width : 1u;
-    NSUInteger bpp = 4u;
-    switch (descriptor.pixelFormat) {
-    case MTLPixelFormatR8Unorm:
-    case MTLPixelFormatR8Snorm:
-    case MTLPixelFormatR8Uint:
-    case MTLPixelFormatStencil8:
-        bpp = 1u;
-        break;
-    case MTLPixelFormatR16Float:
-    case MTLPixelFormatRG8Unorm:
-    case MTLPixelFormatDepth16Unorm:
-        bpp = 2u;
-        break;
-    case MTLPixelFormatRG32Float:
-    case MTLPixelFormatRGBA16Float:
-        bpp = 8u;
-        break;
-    case MTLPixelFormatRGBA32Uint:
-    case MTLPixelFormatRGBA32Float:
-        bpp = 16u;
-        break;
-    default:
-        bpp = 4u;
-        break;
-    }
+    NSUInteger bpp = m2a_linear_tex_bpp_for_format(descriptor.pixelFormat);
+    NSUInteger align = m2a_linear_tex_align_for_format(descriptor.pixelFormat);
     NSUInteger raw = w * bpp;
-    return (raw + 255u) & ~(NSUInteger)255u;
+    return (raw + (align - 1u)) & ~(align - 1u);
 }
 
 - (NSUInteger)currentAllocatedSize {
@@ -1719,6 +2568,10 @@ id m2a_plugin_create_system_default_device(void) {
 
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
     return [[M2AHeap alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+}
+
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray *)arguments {
+    return [[M2AArgumentEncoder alloc] initWithDevice:(id<MTLDevice>)self arguments:arguments];
 }
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length

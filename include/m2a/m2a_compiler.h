@@ -14,21 +14,21 @@ struct m2a_compiler_ctx;
 
 #define M2A_DEFAULT_GPU_ID         750u
 #define M2A_DEFAULT_CHIP_ID        0x43051401u
-#define M2A_SHADER_CACHE_ABI_VER   9u
+#define M2A_SHADER_CACHE_ABI_VER   10u
 #define M2A_MAX_SHADER_IO          64u
 #define M2A_MAX_UBO_PUSH_RANGES    64u
 #define M2A_MAX_SAMPLER_PREFETCH   4u
 #define M2A_MAX_INLINE_SAMPLERS    32u
 #define M2A_MAX_IMMEDIATES         64u
 
-/* Stage-isolated slot layout inside Set 0 (STAGE_BUF), Set 1 (STAGE_TEX), Set 2 (STAGE_SAMP). */
+/* Stage-isolated slot layout: Set 0 = VS/CS STAGE_BUF, Set 6 = FS STAGE_BUF, Set 1 = TEX, Set 2 = SAMP. */
 #define M2A_STAGE_BUF_UBO_BASE_VS   0u
 #define M2A_STAGE_BUF_IBO_BASE_VS  32u
-#define M2A_STAGE_BUF_UBO_BASE_FS  64u
-#define M2A_STAGE_BUF_IBO_BASE_FS  96u
-#define M2A_STAGE_BUF_IMG_BASE_VS 128u
-#define M2A_STAGE_BUF_IMG_BASE_FS 160u
-#define M2A_STAGE_BUF_SLOT_COUNT  192u
+#define M2A_STAGE_BUF_IMG_BASE_VS  64u
+#define M2A_STAGE_BUF_UBO_BASE_FS   0u
+#define M2A_STAGE_BUF_IBO_BASE_FS  32u
+#define M2A_STAGE_BUF_IMG_BASE_FS  64u
+#define M2A_STAGE_BUF_SLOT_COUNT   96u
 
 #define M2A_STAGE_TEX_BASE_VS       0u
 #define M2A_STAGE_TEX_BASE_FS      32u
@@ -79,13 +79,14 @@ enum m2a_nir_frag_result_id {
 
 /* ADR-003 Bindless Descriptor Set Allocation (Gen7 SP_*_BINDLESS_BASE[0..7]) */
 enum m2a_bindless_set {
-    M2A_BINDLESS_SET_STAGE_BUF   = 0u, /* 64 B UBO / SSBO / IBO */
-    M2A_BINDLESS_SET_STAGE_TEX   = 1u, /* 64 B direct stage textures */
-    M2A_BINDLESS_SET_STAGE_SAMP  = 2u, /* 16 B direct stage samplers */
-    M2A_BINDLESS_SET_HEAP_TEX    = 3u, /* 64 B global texture descriptor heap */
-    M2A_BINDLESS_SET_HEAP_SAMP   = 4u, /* 16 B global sampler descriptor heap */
-    M2A_BINDLESS_SET_INTERNAL_FB = 5u, /* 64 B framebuffer fetch / internal */
-    M2A_BINDLESS_SET_COUNT       = 6u,
+    M2A_BINDLESS_SET_STAGE_BUF    = 0u, /* 64 B VS/CS UBO / SSBO / IBO */
+    M2A_BINDLESS_SET_STAGE_TEX    = 1u, /* 64 B direct stage textures */
+    M2A_BINDLESS_SET_STAGE_SAMP   = 2u, /* 16 B direct stage samplers */
+    M2A_BINDLESS_SET_HEAP_TEX     = 3u, /* 64 B global texture descriptor heap */
+    M2A_BINDLESS_SET_HEAP_SAMP    = 4u, /* 16 B global sampler descriptor heap */
+    M2A_BINDLESS_SET_INTERNAL_FB  = 5u, /* 64 B framebuffer fetch / internal */
+    M2A_BINDLESS_SET_STAGE_BUF_FS = 6u, /* 64 B FS UBO / SSBO / IBO */
+    M2A_BINDLESS_SET_COUNT        = 7u,
 };
 
 enum m2a_shader_stage {
@@ -103,6 +104,7 @@ struct m2a_lower_a7xx_options {
     uint32_t fb_read_slot;        /* Default: 0 */
     uint32_t fb_read_samples;     /* 0 or 1 = single-sampled 2D txf (no SAMPLEID); >1 = MSAA txf_ms */
     bool     preserve_fp16;       /* Never auto-demote FP32 to FP16 */
+    uint8_t *out_fbfetch_mrt_mask; /* Optional bitmask of FRAG_RESULT_DATA0..7 fb_fetch reads */
 };
 
 struct m2a_fc_value {
@@ -207,6 +209,7 @@ struct m2a_shader_bin {
     bool      no_earlyz;
     bool      early_fragment_tests;
     bool      writes_stencilref;
+    uint8_t   fbfetch_mrt_mask;
     uint8_t   fragcoord_compmask;
     int32_t   null_texture_index;
     uint32_t  inline_sampler_count;
@@ -278,6 +281,13 @@ m2a_status_t m2a_ir3_compile_nir(struct m2a_compiler_ctx *ctx,
                                  struct m2a_shader_bin **out_bin,
                                  char *err_buf,
                                  size_t err_cap);
+
+/* Compile internal fullscreen-triangle 3D SYSMEM clear VS + FS pair (c0.xyzw clear color). */
+m2a_status_t m2a_ir3_compile_clear3d_shaders(struct m2a_compiler_ctx *ctx,
+                                             struct m2a_shader_bin **out_vs,
+                                             struct m2a_shader_bin **out_fs,
+                                             char *err_buf,
+                                             size_t err_cap);
 
 struct m2a_linked_fn_desc {
     const char                *linked_name;
@@ -372,6 +382,70 @@ m2a_status_t m2a_shader_cache_store(const char *cache_dir,
                                     const uint8_t key_digest[32],
                                     uint32_t abi_version,
                                     const struct m2a_shader_bin *bin);
+
+/* Persistent negative shader compile cache (<hex_hash>.fail). */
+#define M2A_NEG_CACHE_MAGIC 0x4641324Du
+
+m2a_status_t m2a_shader_cache_store_fail(const char *cache_dir,
+                                         const uint8_t hash[32],
+                                         uint32_t gpu_id,
+                                         uint32_t chip_id,
+                                         uint32_t abi_version,
+                                         int32_t fail_status,
+                                         const char *fn_name,
+                                         const char *err_msg);
+
+m2a_status_t m2a_shader_cache_lookup_fail(const char *cache_dir,
+                                          const uint8_t hash[32],
+                                          uint32_t gpu_id,
+                                          uint32_t chip_id,
+                                          uint32_t abi_version,
+                                          int32_t *out_fail_status,
+                                          char *out_fn_name,
+                                          size_t fn_cap,
+                                          char *out_err_msg,
+                                          size_t err_cap);
+
+/* Read-only mmap'd shader prewarm pack (M2APACK1, sorted BLAKE3 index). */
+struct m2a_shader_pack;
+
+struct m2a_shader_pack_input {
+    uint8_t        digest[32];
+    const uint8_t *blob;
+    size_t         blob_len;
+};
+
+m2a_status_t m2a_shader_pack_build_mem(uint32_t gpu_id,
+                                       uint32_t chip_id,
+                                       uint32_t abi_version,
+                                       const struct m2a_shader_pack_input *entries,
+                                       uint32_t entry_count,
+                                       uint8_t **out_buf,
+                                       size_t *out_len);
+
+m2a_status_t m2a_shader_pack_write_file(const char *path,
+                                        uint32_t gpu_id,
+                                        uint32_t chip_id,
+                                        uint32_t abi_version,
+                                        const struct m2a_shader_pack_input *entries,
+                                        uint32_t entry_count);
+
+m2a_status_t m2a_shader_pack_open(const char *path,
+                                  uint32_t expected_gpu_id,
+                                  uint32_t expected_chip_id,
+                                  uint32_t expected_abi_version,
+                                  struct m2a_shader_pack **out_pack);
+
+void m2a_shader_pack_close(struct m2a_shader_pack *pack);
+uint32_t m2a_shader_pack_count(const struct m2a_shader_pack *pack);
+
+m2a_status_t m2a_shader_pack_lookup(const struct m2a_shader_pack *pack,
+                                    const uint8_t key_digest[32],
+                                    uint32_t expected_gpu_id,
+                                    uint32_t expected_chip_id,
+                                    uint32_t expected_abi_version,
+                                    const struct m2a_hw_limits *hw_limits,
+                                    struct m2a_shader_bin **out_bin);
 
 #ifdef __cplusplus
 }

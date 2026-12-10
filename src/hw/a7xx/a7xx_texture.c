@@ -115,12 +115,12 @@ static const struct a7xx_format_hw_info g_format_table[] = {
     [M2A_FMT_R16_UNORM] = {
         .cpp = 2u, .channels = 1u, .vtx_fmt = HW_FMT_16_UNORM, .tex_fmt = HW_FMT_16_UNORM,
         .rb_fmt = HW_FMT_16_UNORM, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
-        .ifmt_2d = HW_2D_IFMT_UNORM8, .has_alpha = false,
+        .ifmt_2d = HW_2D_IFMT_FLOAT32, .has_alpha = false,
     },
     [M2A_FMT_R16_SNORM] = {
         .cpp = 2u, .channels = 1u, .vtx_fmt = HW_FMT_16_SNORM, .tex_fmt = HW_FMT_16_SNORM,
         .rb_fmt = HW_FMT_16_SNORM, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
-        .ifmt_2d = HW_2D_IFMT_UNORM8, .has_alpha = false,
+        .ifmt_2d = HW_2D_IFMT_FLOAT32, .has_alpha = false,
     },
     [M2A_FMT_R16_FLOAT] = {
         .cpp = 2u, .channels = 1u, .vtx_fmt = HW_FMT_16_FLOAT, .tex_fmt = HW_FMT_16_FLOAT,
@@ -180,12 +180,12 @@ static const struct a7xx_format_hw_info g_format_table[] = {
     [M2A_FMT_RG16_UNORM] = {
         .cpp = 4u, .channels = 2u, .vtx_fmt = HW_FMT_16_16_UNORM, .tex_fmt = HW_FMT_16_16_UNORM,
         .rb_fmt = HW_FMT_16_16_UNORM, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
-        .ifmt_2d = HW_2D_IFMT_UNORM8, .has_alpha = false,
+        .ifmt_2d = HW_2D_IFMT_FLOAT32, .has_alpha = false,
     },
     [M2A_FMT_RG16_SNORM] = {
         .cpp = 4u, .channels = 2u, .vtx_fmt = HW_FMT_16_16_SNORM, .tex_fmt = HW_FMT_16_16_SNORM,
         .rb_fmt = HW_FMT_16_16_SNORM, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
-        .ifmt_2d = HW_2D_IFMT_UNORM8, .has_alpha = false,
+        .ifmt_2d = HW_2D_IFMT_FLOAT32, .has_alpha = false,
     },
     [M2A_FMT_RG16_FLOAT] = {
         .cpp = 4u, .channels = 2u, .vtx_fmt = HW_FMT_16_16_FLOAT, .tex_fmt = HW_FMT_16_16_FLOAT,
@@ -265,12 +265,12 @@ static const struct a7xx_format_hw_info g_format_table[] = {
     [M2A_FMT_RGB10A2_UNORM] = {
         .cpp = 4u, .channels = 4u, .vtx_fmt = HW_FMT_10_10_10_2_UNORM, .tex_fmt = HW_FMT_10_10_10_2_UNORM,
         .rb_fmt = HW_FMT_10_10_10_2_UNORM_DEST, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
-        .ifmt_2d = HW_2D_IFMT_UNORM8, .has_alpha = true,
+        .ifmt_2d = HW_2D_IFMT_FLOAT16, .has_alpha = true,
     },
     [M2A_FMT_BGR10A2_UNORM] = {
         .cpp = 4u, .channels = 4u, .vtx_fmt = HW_FMT_10_10_10_2_UNORM, .tex_fmt = HW_FMT_10_10_10_2_UNORM,
         .rb_fmt = HW_FMT_10_10_10_2_UNORM_DEST, .swap = HW_SWAP_WXYZ, .depth_fmt = HW_DEPTH_NONE,
-        .ifmt_2d = HW_2D_IFMT_UNORM8, .has_alpha = true,
+        .ifmt_2d = HW_2D_IFMT_FLOAT16, .has_alpha = true,
     },
     [M2A_FMT_RGB10A2_SNORM] = {
         .cpp = 4u, .channels = 4u, .vtx_fmt = HW_FMT_10_10_10_2_SNORM, .tex_fmt = HW_FMT_NONE,
@@ -280,12 +280,12 @@ static const struct a7xx_format_hw_info g_format_table[] = {
     [M2A_FMT_RGBA16_UNORM] = {
         .cpp = 8u, .channels = 4u, .vtx_fmt = HW_FMT_16_16_16_16_UNORM, .tex_fmt = HW_FMT_16_16_16_16_UNORM,
         .rb_fmt = HW_FMT_16_16_16_16_UNORM, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
-        .ifmt_2d = HW_2D_IFMT_UNORM8, .has_alpha = true,
+        .ifmt_2d = HW_2D_IFMT_FLOAT32, .has_alpha = true,
     },
     [M2A_FMT_RGBA16_SNORM] = {
         .cpp = 8u, .channels = 4u, .vtx_fmt = HW_FMT_16_16_16_16_SNORM, .tex_fmt = HW_FMT_16_16_16_16_SNORM,
         .rb_fmt = HW_FMT_16_16_16_16_SNORM, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
-        .ifmt_2d = HW_2D_IFMT_UNORM8, .has_alpha = true,
+        .ifmt_2d = HW_2D_IFMT_FLOAT32, .has_alpha = true,
     },
     [M2A_FMT_RGBA16_FLOAT] = {
         .cpp = 8u, .channels = 4u, .vtx_fmt = HW_FMT_16_16_16_16_FLOAT, .tex_fmt = HW_FMT_16_16_16_16_FLOAT,
@@ -512,6 +512,9 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
         return M2A_ERR_INVALID_ARG;
     }
     uint32_t layers = desc->array_layers ? desc->array_layers : 1u;
+    if (desc->type == A7XX_TEX_TYPE_CUBE && (layers % 6u) != 0u) {
+        layers *= 6u;
+    }
     uint32_t depth = desc->depth ? desc->depth : 1u;
     uint32_t samples = desc->samples ? desc->samples : 1u;
 
@@ -542,6 +545,8 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
     } else {
         out->tile_mode = A7XX_TILE_3;
     }
+    out->is_mutable = !is_ds && (out->tile_mode == A7XX_TILE_3) &&
+                      ((desc->usage_flags & M2A_TEX_USAGE_MUTABLE) != 0u);
 
     /*
      * Enforce ShaderWrite UBWC downgrade rule (docs/HW-A7XX.md §3.4) and A750
@@ -697,6 +702,20 @@ uint64_t a7xx_tex_ubwc_offset(const struct a7xx_tex_layout *layout,
            layout->ubwc_layer_size * (uint64_t)layer;
 }
 
+static uint32_t a7xx_effective_swap(const struct a7xx_format_hw_info *fi,
+                                    enum a7xx_tile_mode tm,
+                                    bool is_mutable) {
+    if (!fi) {
+        return HW_SWAP_WZYX;
+    }
+    /* Turnip fd6_pipe2swap: CCU ignores COLOR_SWAP and always uses WZYX when
+     * tiled unless MUTABLEEN is set, whereas TPL1 always honors SWAP. */
+    if (tm != A7XX_TILE_LINEAR && !is_mutable) {
+        return HW_SWAP_WZYX;
+    }
+    return (uint32_t)fi->swap & 0x3u;
+}
+
 static void fill_format_swiz(enum a7xx_pixel_format fmt,
                              const struct a7xx_format_hw_info *fi,
                              enum a7xx_tex_swiz out_swiz[4]) {
@@ -762,6 +781,16 @@ static m2a_status_t pack_tex_or_storage_const64(uint32_t out_dwords[16],
 
     enum a7xx_tex_swiz format_swiz[4];
     fill_format_swiz(fmt, fi, format_swiz);
+    bool is_mutable = l->is_mutable && (tm == A7XX_TILE_3);
+    if (!is_storage && tm != A7XX_TILE_LINEAR && !is_mutable &&
+        view->format_override != M2A_FMT_NONE && view->format_override != l->format) {
+        const struct a7xx_format_hw_info *pfi = a7xx_get_format_info(l->format);
+        if (pfi && !pfi->is_depth && !pfi->is_stencil && pfi->swap != fi->swap &&
+            format_swiz[0] == A7XX_TEX_SWIZ_X && format_swiz[2] == A7XX_TEX_SWIZ_Z) {
+            format_swiz[0] = A7XX_TEX_SWIZ_Z;
+            format_swiz[2] = A7XX_TEX_SWIZ_X;
+        }
+    }
 
     /* All-zero view->swiz[] means default identity XYZW; compose with format_swiz. */
     bool default_swiz = (view->swiz[0] == 0 && view->swiz[1] == 0 &&
@@ -777,6 +806,7 @@ static m2a_status_t pack_tex_or_storage_const64(uint32_t out_dwords[16],
     uint32_t swiz1 = (uint32_t)out_swiz[1];
     uint32_t swiz2 = (uint32_t)out_swiz[2];
     uint32_t swiz3 = (uint32_t)out_swiz[3];
+    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
 
     memset(out_dwords, 0, 16u * sizeof(uint32_t));
 
@@ -789,9 +819,11 @@ static m2a_status_t pack_tex_or_storage_const64(uint32_t out_dwords[16],
                     (mip_lvls_enc << 16) |
                     ((samples_log2 & 0x3u) << 20) |
                     ((hw_fmt & 0xffu) << 22) |
-                    (((uint32_t)fi->swap & 0x3u) << 30);
+                    (eff_swap << 30);
 
-    out_dwords[1] = (w & 0x7fffu) | ((h & 0x7fffu) << 15);
+    out_dwords[1] = (w & 0x7fffu) |
+                    ((h & 0x7fffu) << 15) |
+                    (is_mutable ? (1u << 31) : 0u);
 
     uint32_t pitchalign_val = (!is_storage && l->pitchalign >= 6u)
                                   ? (uint32_t)(l->pitchalign - 6u)
@@ -937,10 +969,13 @@ uint32_t a7xx_encode_rb_mrt_buf_info(const struct a7xx_tex_layout *layout,
     const struct a7xx_format_hw_info *fi = a7xx_get_format_info(fmt);
     enum a7xx_tile_mode tm = layout ? a7xx_tex_mip_tile_mode(layout, level) : A7XX_TILE_LINEAR;
     bool ubwc = layout ? (layout->ubwc_enabled && tm != A7XX_TILE_LINEAR) : false;
+    bool is_mutable = layout ? (layout->is_mutable && tm == A7XX_TILE_3) : false;
+    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
     return ((uint32_t)fi->rb_fmt & 0xffu) |
            (((uint32_t)tm & 0x3u) << 8) |
            (ubwc ? (1u << 11) : 0u) |
-           (((uint32_t)fi->swap & 0x3u) << 13);
+           (eff_swap << 13) |
+           (is_mutable ? (1u << 16) : 0u);
 }
 
 uint32_t a7xx_encode_sp_fs_mrt_reg(enum a7xx_pixel_format fmt) {
@@ -956,13 +991,15 @@ uint32_t a7xx_encode_rb_blit_dst_info(const struct a7xx_tex_layout *layout,
     const struct a7xx_format_hw_info *fi = a7xx_get_format_info(fmt);
     enum a7xx_tile_mode tm = layout ? a7xx_tex_mip_tile_mode(layout, level) : A7XX_TILE_LINEAR;
     bool ubwc = layout ? (layout->ubwc_enabled && tm != A7XX_TILE_LINEAR) : false;
+    bool is_mutable = (tm == A7XX_TILE_3) && (mutable_en || (layout && layout->is_mutable));
+    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
     uint32_t samples_log2 = a7xx_samples_log2(layout ? layout->samples : 1u);
     return ((uint32_t)tm & 0x3u) |
            (ubwc ? (1u << 2) : 0u) |
            ((samples_log2 & 0x3u) << 3) |
-           (((uint32_t)fi->swap & 0x3u) << 5) |
+           (eff_swap << 5) |
            (((uint32_t)fi->rb_fmt & 0xffu) << 7) |
-           (mutable_en ? (1u << 16) : 0u);
+           (is_mutable ? (1u << 16) : 0u);
 }
 
 uint32_t a7xx_encode_rb_2d_dst_info(const struct a7xx_tex_layout *layout,
@@ -970,13 +1007,16 @@ uint32_t a7xx_encode_rb_2d_dst_info(const struct a7xx_tex_layout *layout,
     const struct a7xx_format_hw_info *fi = a7xx_get_format_info(fmt);
     enum a7xx_tile_mode tm = layout ? a7xx_tex_mip_tile_mode(layout, level) : A7XX_TILE_LINEAR;
     bool ubwc = layout ? (layout->ubwc_enabled && tm != A7XX_TILE_LINEAR) : false;
+    bool is_mutable = layout ? (layout->is_mutable && tm == A7XX_TILE_3) : false;
+    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
     uint32_t samples_log2 = a7xx_samples_log2(layout ? layout->samples : 1u);
     return ((uint32_t)fi->rb_fmt & 0xffu) |
            (((uint32_t)tm & 0x3u) << 8) |
-           (((uint32_t)fi->swap & 0x3u) << 10) |
+           (eff_swap << 10) |
            (ubwc ? (1u << 12) : 0u) |
            (fi->is_srgb ? (1u << 13) : 0u) |
-           ((samples_log2 & 0x3u) << 14);
+           ((samples_log2 & 0x3u) << 14) |
+           (is_mutable ? (1u << 17) : 0u);
 }
 
 uint32_t a7xx_encode_sp_ps_2d_src_info(const struct a7xx_tex_layout *layout,
@@ -985,14 +1025,17 @@ uint32_t a7xx_encode_sp_ps_2d_src_info(const struct a7xx_tex_layout *layout,
     const struct a7xx_format_hw_info *fi = a7xx_get_format_info(fmt);
     enum a7xx_tile_mode tm = layout ? a7xx_tex_mip_tile_mode(layout, level) : A7XX_TILE_LINEAR;
     bool ubwc = layout ? (layout->ubwc_enabled && tm != A7XX_TILE_LINEAR) : false;
+    bool is_mutable = layout ? (layout->is_mutable && tm == A7XX_TILE_3) : false;
+    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
     uint32_t samples_log2 = a7xx_samples_log2(layout ? layout->samples : 1u);
     return ((uint32_t)fi->tex_fmt & 0xffu) |
            (((uint32_t)tm & 0x3u) << 8) |
-           (((uint32_t)fi->swap & 0x3u) << 10) |
+           (eff_swap << 10) |
            (ubwc ? (1u << 12) : 0u) |
            (fi->is_srgb ? (1u << 13) : 0u) |
            ((samples_log2 & 0x3u) << 14) |
            (bilinear_filter ? (1u << 16) : 0u) |
            (1u << 20) |
-           (1u << 22);
+           (1u << 22) |
+           (is_mutable ? (1u << 29) : 0u);
 }

@@ -1,11 +1,12 @@
 #include "m2a_internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define M2A_BO_POOL_MAX_COUNT       1024u
-#define M2A_BO_DEFERRED_MAX_BYTES   (256ULL * 1024ULL * 1024ULL)
-#define M2A_BO_DEFERRED_MAX_COUNT   1024u
+#define M2A_BO_POOL_MAX_COUNT       2048u
+#define M2A_BO_DEFERRED_MAX_BYTES   (512ULL * 1024ULL * 1024ULL)
+#define M2A_BO_DEFERRED_MAX_COUNT   2048u
 
 static uint32_t size_to_bucket(uint64_t bytes) {
     if (bytes == 0u) {
@@ -67,6 +68,7 @@ static void pool_unlink_locked(struct m2a_bo_pool *pool, struct m2a_bo *bo) {
 static void pool_push_locked(struct m2a_bo_pool *pool, struct m2a_bo *bo) {
     uint32_t b = size_to_bucket(bo->alloc_size);
     bo->pool_bucket = b;
+    bo->pool_lru_seq = ++pool->lru_clock;
     bo->pool_prev = pool->tails[b];
     bo->pool_next = NULL;
     if (pool->tails[b]) {
@@ -137,11 +139,20 @@ static bool bo_destroy_final(struct m2a_device *dev, struct m2a_bo *bo) {
     return true;
 }
 
-static uint32_t destroy_or_defer_list(struct m2a_device *dev, struct m2a_bo *list) {
+static uint32_t destroy_or_defer_list(struct m2a_device *dev, struct m2a_bo *list, bool stop_if_busy) {
     uint32_t freed_cnt = 0u;
     struct m2a_bo *busy_head = NULL;
     struct m2a_bo *busy_tail = NULL;
     while (list) {
+        if (stop_if_busy &&
+            atomic_load_explicit(&dev->total_in_flight, memory_order_acquire) > 0u) {
+            if (busy_tail) {
+                busy_tail->pool_next = list;
+            } else {
+                busy_head = list;
+            }
+            break;
+        }
         struct m2a_bo *next = list->pool_next;
         list->pool_next = NULL;
         list->pool_prev = NULL;
@@ -179,16 +190,16 @@ uint32_t m2a_bo_pool_drain_deferred(struct m2a_device *dev, bool force) {
     struct m2a_bo *reclaim_list = NULL;
     pthread_mutex_lock(&dev->bo_pool.lock);
     uint32_t inflight = (uint32_t)atomic_load_explicit(&dev->total_in_flight, memory_order_acquire);
-    if (!force && inflight > 0u &&
-        dev->bo_pool.deferred_bytes < M2A_BO_DEFERRED_MAX_BYTES &&
-        dev->bo_pool.deferred_count < M2A_BO_DEFERRED_MAX_COUNT) {
+    bool over_cap = (dev->bo_pool.deferred_bytes >= M2A_BO_DEFERRED_MAX_BYTES ||
+                     dev->bo_pool.deferred_count >= M2A_BO_DEFERRED_MAX_COUNT);
+    if (!force && inflight > 0u && !over_cap) {
         pthread_mutex_unlock(&dev->bo_pool.lock);
         return 0u;
     }
     struct m2a_bo *c = dev->bo_pool.deferred_head;
     while (c) {
         struct m2a_bo *next = c->pool_next;
-        if (force || m2a_bo_is_retired(dev, c)) {
+        if ((force && inflight == 0u) || m2a_bo_is_retired(dev, c)) {
             deferred_unlink_locked(&dev->bo_pool, c);
             c->pool_next = reclaim_list;
             reclaim_list = c;
@@ -196,7 +207,7 @@ uint32_t m2a_bo_pool_drain_deferred(struct m2a_device *dev, bool force) {
         c = next;
     }
     pthread_mutex_unlock(&dev->bo_pool.lock);
-    return destroy_or_defer_list(dev, reclaim_list);
+    return destroy_or_defer_list(dev, reclaim_list, (!force && !over_cap));
 }
 
 void m2a_bo_pool_init(struct m2a_bo_pool *pool, uint64_t max_bytes) {
@@ -225,7 +236,7 @@ void m2a_bo_pool_destroy(struct m2a_device *dev) {
     }
     pthread_mutex_unlock(&pool->lock);
 
-    (void)destroy_or_defer_list(dev, to_free_head);
+    (void)destroy_or_defer_list(dev, to_free_head, false);
     (void)m2a_bo_pool_drain_deferred(dev, true);
 
     /* Tear down any permanently pinned entries cleanly at device destruction. */
@@ -322,6 +333,25 @@ m2a_status_t m2a_bo_alloc(struct m2a_device *dev, uint64_t logical_bytes, uint32
     if (!m2a_align_up_u64(logical_bytes, dev->caps.host_page_size, &alloc_aligned)) {
         return M2A_ERR_OVERFLOW;
     }
+    if (use_pool) {
+        if (alloc_aligned <= (4ULL * 1024ULL * 1024ULL)) {
+            uint64_t p2 = dev->caps.host_page_size;
+            if (p2 < 4096ULL) {
+                p2 = 4096ULL;
+            }
+            if (alloc_aligned > p2) {
+                int lz = __builtin_clzll(alloc_aligned - 1ULL);
+                p2 = (lz > 0) ? (1ULL << (64 - lz)) : alloc_aligned;
+            }
+            alloc_aligned = p2;
+        } else {
+            uint64_t rounded = 0u;
+            if (!m2a_align_up_u64(alloc_aligned, 1048576ULL, &rounded)) {
+                return M2A_ERR_OVERFLOW;
+            }
+            alloc_aligned = rounded;
+        }
+    }
 
     /* Try pool reuse first when requested */
     if (use_pool) {
@@ -337,6 +367,31 @@ m2a_status_t m2a_bo_alloc(struct m2a_device *dev, uint64_t logical_bytes, uint32
                 atomic_store_explicit(&cur->refcnt, 1u, memory_order_release);
                 pthread_mutex_unlock(&dev->bo_pool.lock);
                 *out_bo = cur;
+                return M2A_OK;
+            }
+        }
+        if (alloc_aligned > (4ULL * 1024ULL * 1024ULL)) {
+            uint64_t max_slack = alloc_aligned + (alloc_aligned >> 2);
+            struct m2a_bo *best = NULL;
+            uint32_t max_b = (b + 1u < M2A_BO_POOL_BUCKETS) ? (b + 1u) : b;
+            for (uint32_t bi = b; bi <= max_b; bi++) {
+                for (struct m2a_bo *cur = dev->bo_pool.heads[bi]; cur; cur = cur->pool_next) {
+                    if (cur->flags == flags &&
+                        cur->alloc_size >= alloc_aligned &&
+                        cur->alloc_size <= max_slack &&
+                        (!best || cur->alloc_size < best->alloc_size) &&
+                        m2a_bo_is_retired(dev, cur)) {
+                        best = cur;
+                    }
+                }
+            }
+            if (best) {
+                pool_unlink_locked(&dev->bo_pool, best);
+                dev->bo_pool.hit_count++;
+                best->logical_size = logical_bytes;
+                atomic_store_explicit(&best->refcnt, 1u, memory_order_release);
+                pthread_mutex_unlock(&dev->bo_pool.lock);
+                *out_bo = best;
                 return M2A_OK;
             }
         }
@@ -423,7 +478,7 @@ m2a_status_t m2a_bo_import_host(struct m2a_device *dev, void *host_addr, uint64_
     if (bo->alloc_size < alloc_aligned) {
         bo->alloc_size = alloc_aligned;
     }
-    bo->flags = imp_flags;
+    bo->flags = imp_flags | (bo->flags & M2A_BO_IMMUTABLE_RO);
     bo->prot_flags = bo_flags_to_prot(imp_flags);
     bo->pool_owned = false; /* Imported host surfaces are never pooled */
     bo->owner_dev = dev;
@@ -470,19 +525,18 @@ void m2a_bo_release(struct m2a_bo *bo) {
                             dev->bo_pool.deferred_bytes < M2A_BO_DEFERRED_MAX_BYTES &&
                             dev->bo_pool.deferred_count < M2A_BO_DEFERRED_MAX_COUNT);
         pool_push_locked(&dev->bo_pool, bo);
-        /* Pressure eviction while pool exceeds max_bytes or max pooled BO count */
+        /* Pressure eviction while pool exceeds max_bytes or max pooled BO count (global LRU). */
         while (dev->bo_pool.pooled_bytes > dev->bo_pool.max_bytes ||
                dev->bo_pool.pooled_count > M2A_BO_POOL_MAX_COUNT) {
             struct m2a_bo *victim = NULL;
-            for (int32_t b = (int32_t)M2A_BO_POOL_BUCKETS - 1; b >= 0; b--) {
+            for (uint32_t b = 0u; b < M2A_BO_POOL_BUCKETS; b++) {
                 for (struct m2a_bo *c = dev->bo_pool.heads[b]; c; c = c->pool_next) {
                     if (m2a_bo_is_retired(dev, c)) {
-                        victim = c;
+                        if (!victim || c->pool_lru_seq < victim->pool_lru_seq) {
+                            victim = c;
+                        }
                         break;
                     }
-                }
-                if (victim) {
-                    break;
                 }
             }
             if (!victim) {
@@ -501,17 +555,21 @@ void m2a_bo_release(struct m2a_bo *bo) {
                 evict_list = victim;
             }
         }
+        bool can_stop = (dev->bo_pool.deferred_bytes < M2A_BO_DEFERRED_MAX_BYTES &&
+                         dev->bo_pool.deferred_count < M2A_BO_DEFERRED_MAX_COUNT);
         pthread_mutex_unlock(&dev->bo_pool.lock);
 
-        (void)destroy_or_defer_list(dev, evict_list);
+        (void)destroy_or_defer_list(dev, evict_list, can_stop);
         return;
     }
 
     {
+        bool retired = m2a_bo_is_retired(dev, bo);
         uint32_t inflight = (uint32_t)atomic_load_explicit(&dev->total_in_flight, memory_order_acquire);
-        if (inflight > 0u && m2a_bo_is_retired(dev, bo)) {
+        if (!retired || inflight > 0u) {
             pthread_mutex_lock(&dev->bo_pool.lock);
-            bool can_defer = (dev->bo_pool.deferred_bytes < M2A_BO_DEFERRED_MAX_BYTES &&
+            bool can_defer = !retired ||
+                             (dev->bo_pool.deferred_bytes < M2A_BO_DEFERRED_MAX_BYTES &&
                               dev->bo_pool.deferred_count < M2A_BO_DEFERRED_MAX_COUNT);
             if (can_defer) {
                 deferred_push_locked(&dev->bo_pool, bo);
@@ -522,7 +580,7 @@ void m2a_bo_release(struct m2a_bo *bo) {
         }
     }
 
-    (void)destroy_or_defer_list(dev, bo);
+    (void)destroy_or_defer_list(dev, bo, false);
 }
 
 void *m2a_bo_cpu_map(struct m2a_bo *bo) {
@@ -578,7 +636,8 @@ void m2a_bo_sync_cache(struct m2a_bo *bo, uint64_t offset, uint64_t bytes, uint3
     if (!bo || !bo->owner_dev) {
         return;
     }
-    if (bo->owner_dev->caps.cap_flags & M2A_CAP_IO_COHERENT) {
+    if ((bo->owner_dev->caps.cap_flags & M2A_CAP_IO_COHERENT) != 0u &&
+        (bo->flags & M2A_BO_HOST_IMPORTED) == 0u) {
         return;
     }
     if (!m2a_range_in_bounds(0u, bo->alloc_size, offset, bytes)) {
@@ -589,18 +648,28 @@ void m2a_bo_sync_cache(struct m2a_bo *bo, uint64_t offset, uint64_t bytes, uint3
     }
 }
 
-uint32_t m2a_bo_pool_evict(struct m2a_device *dev, uint64_t target_free_bytes) {
+uint32_t m2a_bo_pool_evict_ex(struct m2a_device *dev, uint64_t target_free_bytes, bool stop_if_busy) {
     if (!dev) {
         return 0u;
     }
     uint64_t freed = 0u;
+    uint32_t evict_cnt = 0u;
     struct m2a_bo *evict_list = NULL;
 
     pthread_mutex_lock(&dev->bo_pool.lock);
+    bool busy = stop_if_busy &&
+                (atomic_load_explicit(&dev->total_in_flight, memory_order_acquire) > 0u);
+    uint64_t soft_def_bytes = (M2A_BO_DEFERRED_MAX_BYTES * 3ULL) / 4ULL;
+    uint32_t soft_def_count = (M2A_BO_DEFERRED_MAX_COUNT * 3u) / 4u;
     for (int32_t b = (int32_t)M2A_BO_POOL_BUCKETS - 1; b >= 0; b--) {
         struct m2a_bo *c = dev->bo_pool.heads[b];
         while (c) {
             struct m2a_bo *next = c->pool_next;
+            if (busy &&
+                (dev->bo_pool.deferred_bytes + freed >= soft_def_bytes ||
+                 dev->bo_pool.deferred_count + evict_cnt >= soft_def_count)) {
+                break;
+            }
             if (m2a_bo_is_retired(dev, c)) {
                 uint64_t sz = c->alloc_size;
                 pool_unlink_locked(&dev->bo_pool, c);
@@ -608,19 +677,27 @@ uint32_t m2a_bo_pool_evict(struct m2a_device *dev, uint64_t target_free_bytes) {
                 c->pool_next = evict_list;
                 evict_list = c;
                 freed += sz;
+                evict_cnt++;
                 if (target_free_bytes > 0u && freed >= target_free_bytes) {
                     break;
                 }
             }
             c = next;
         }
-        if (target_free_bytes > 0u && freed >= target_free_bytes) {
+        if ((target_free_bytes > 0u && freed >= target_free_bytes) ||
+            (busy &&
+             (dev->bo_pool.deferred_bytes + freed >= soft_def_bytes ||
+              dev->bo_pool.deferred_count + evict_cnt >= soft_def_count))) {
             break;
         }
     }
     pthread_mutex_unlock(&dev->bo_pool.lock);
 
-    return destroy_or_defer_list(dev, evict_list);
+    return destroy_or_defer_list(dev, evict_list, stop_if_busy);
+}
+
+uint32_t m2a_bo_pool_evict(struct m2a_device *dev, uint64_t target_free_bytes) {
+    return m2a_bo_pool_evict_ex(dev, target_free_bytes, false);
 }
 
 void m2a_bo_pool_get_stats(struct m2a_device *dev, struct m2a_bo_pool_stats *out) {

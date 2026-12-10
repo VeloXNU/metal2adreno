@@ -384,7 +384,7 @@ static void test_bo_pool_logical_size_reuse_and_count_cap(void) {
     M2A_ASSERT(st.hit_count >= 1u);
     m2a_bo_release(b_larger);
 
-    enum { NUM_SMALL_BOS = 1040 };
+    enum { NUM_SMALL_BOS = 2064 };
     struct m2a_bo *arr[NUM_SMALL_BOS];
     for (uint32_t i = 0u; i < NUM_SMALL_BOS; i++) {
         arr[i] = NULL;
@@ -395,8 +395,8 @@ static void test_bo_pool_logical_size_reuse_and_count_cap(void) {
     }
 
     m2a_bo_pool_get_stats(dev, &st);
-    M2A_ASSERT(st.pooled_count <= 1024u);
-    M2A_ASSERT(st.evict_count >= (NUM_SMALL_BOS - 1024u));
+    M2A_ASSERT(st.pooled_count <= 2048u);
+    M2A_ASSERT(st.evict_count >= (NUM_SMALL_BOS - 2048u));
 
     m2a_device_destroy(dev);
     m2a_fake_a750_destroy(fake_ctx);
@@ -436,11 +436,11 @@ static void test_cmdbuf_transient_slab_alloc_and_rollover(void) {
     M2A_ASSERT_EQ_U64(off2, 0u);
     memset(p2, 0xcc, 192u);
 
-    /* Force desc slab rollover past 256 KiB */
+    /* Force desc slab rollover past 512 KiB */
     struct m2a_bo *desc_bo_roll = NULL;
     uint64_t off_roll = 0u;
     void *p_roll = NULL;
-    for (uint32_t i = 0u; i < 4u; i++) {
+    for (uint32_t i = 0u; i < 8u; i++) {
         M2A_ASSERT(m2a_cmdbuf_alloc_transient(cb, 80000u, 64u, M2A_BO_DESC_HEAP,
                                               &desc_bo_roll, &off_roll, &p_roll) == M2A_OK);
         M2A_ASSERT(p_roll != NULL);
@@ -597,9 +597,14 @@ static void test_bo_free_busy_quarantine_and_deferred_drain(void) {
 struct defer_gate_ctx {
     const struct m2a_transport_ops *inner_ops;
     void                           *inner_ctx;
+    struct m2a_device              *dev;
     pthread_mutex_t                 mu;
     pthread_cond_t                  cv;
     bool                            release_fence;
+    atomic_bool                     saw_inflight_in_submit;
+    atomic_uint                     bo_free_calls;
+    atomic_bool                     inject_busy_on_first_free;
+    atomic_bool                     first_free_done;
 };
 
 static m2a_status_t delayed_query_caps(void *v, struct m2a_gpu_caps *out) {
@@ -635,7 +640,18 @@ static void delayed_bo_sync_cache(void *v, struct m2a_bo *bo, uint64_t off, uint
 }
 static void delayed_bo_free(void *v, struct m2a_bo *bo) {
     struct defer_gate_ctx *g = (struct defer_gate_ctx *)v;
+    unsigned n = atomic_fetch_add_explicit(&g->bo_free_calls, 1u, memory_order_acq_rel);
+    bool first_busy = false;
+    if (n == 0u &&
+        atomic_exchange_explicit(&g->inject_busy_on_first_free, false, memory_order_acq_rel) &&
+        g->dev) {
+        atomic_fetch_add_explicit(&g->dev->total_in_flight, 1u, memory_order_acq_rel);
+        first_busy = true;
+    }
     g->inner_ops->bo_free(g->inner_ctx, bo);
+    if (first_busy) {
+        atomic_store_explicit(&g->first_free_done, true, memory_order_release);
+    }
 }
 static m2a_status_t delayed_queue_create(void *v, uint32_t p, uint32_t *qs, uint64_t *qid) {
     struct defer_gate_ctx *g = (struct defer_gate_ctx *)v;
@@ -649,6 +665,9 @@ static m2a_status_t delayed_submit(void *v, uint64_t qid, const struct m2a_ib *i
                                    const struct m2a_sync_point *w, uint32_t wc,
                                    const struct m2a_sync_point *sig, uint32_t sc, uint64_t *f) {
     struct defer_gate_ctx *g = (struct defer_gate_ctx *)v;
+    if (g->dev && atomic_load_explicit(&g->dev->total_in_flight, memory_order_acquire) >= 1u) {
+        atomic_store_explicit(&g->saw_inflight_in_submit, true, memory_order_release);
+    }
     return g->inner_ops->submit(g->inner_ctx, qid, ibs, n, w, wc, sig, sc, f);
 }
 static m2a_status_t delayed_wait_fence(void *v, uint64_t qid, uint64_t f, uint64_t t) {
@@ -791,12 +810,193 @@ static void test_render_draw_skipped_on_encode_failed(void) {
     m2a_fake_a750_destroy(fake_ctx);
 }
 
+static void test_deferred_drain_stops_when_concurrent_submit_starts(void) {
+    const struct m2a_transport_ops *fake_ops = NULL;
+    void *fake_ctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(NULL, &fake_ops, &fake_ctx) == M2A_OK);
+
+    struct defer_gate_ctx g;
+    memset(&g, 0, sizeof(g));
+    g.inner_ops = fake_ops;
+    g.inner_ctx = fake_ctx;
+    pthread_mutex_init(&g.mu, NULL);
+    pthread_cond_init(&g.cv, NULL);
+    g.release_fence = false;
+    atomic_init(&g.saw_inflight_in_submit, false);
+    atomic_init(&g.bo_free_calls, 0u);
+    atomic_init(&g.inject_busy_on_first_free, false);
+    atomic_init(&g.first_free_done, false);
+
+    struct m2a_transport_ops gops;
+    memset(&gops, 0, sizeof(gops));
+    gops.query_caps = delayed_query_caps;
+    gops.bo_alloc = delayed_bo_alloc;
+    gops.bo_vma_map = delayed_bo_vma_map;
+    gops.bo_vma_unmap = delayed_bo_vma_unmap;
+    gops.bo_cpu_map = delayed_bo_cpu_map;
+    gops.bo_cpu_unmap = delayed_bo_cpu_unmap;
+    gops.bo_sync_cache = delayed_bo_sync_cache;
+    gops.bo_free = delayed_bo_free;
+    gops.queue_create = delayed_queue_create;
+    gops.queue_destroy = delayed_queue_destroy;
+    gops.submit = delayed_submit;
+    gops.wait_fence = delayed_wait_fence;
+
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(&gops, &g, NULL, &dev) == M2A_OK);
+    g.dev = dev;
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_bo *cs_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096u, M2A_BO_CMD_STREAM | M2A_BO_EXPLICIT_SYNC, true, &cs_bo) == M2A_OK);
+    struct m2a_cs cs;
+    M2A_ASSERT(m2a_cs_init(&cs, cs_bo) == M2A_OK);
+    a7xx_emit_nop(&cs, 1u);
+    m2a_bo_sync_cache(cs_bo, 0u, (uint64_t)m2a_cs_dwords(&cs) * 4ULL, M2A_CACHE_CLEAN);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_add_ib(cb, cs_bo, m2a_cs_dwords(&cs)) == M2A_OK);
+    m2a_bo_release(cs_bo);
+    M2A_ASSERT(m2a_cmdbuf_commit(cb, NULL) == M2A_OK);
+    M2A_ASSERT(atomic_load_explicit(&g.saw_inflight_in_submit, memory_order_acquire));
+
+    /* Release 3 retired non-pooled BOs while CB is in flight -> all 3 deferred. */
+    for (uint32_t i = 0u; i < 3u; i++) {
+        struct m2a_bo *unrel = NULL;
+        M2A_ASSERT(m2a_bo_alloc(dev, 4096u, M2A_BO_GPU_READ_WRITE, false, &unrel) == M2A_OK);
+        m2a_bo_release(unrel);
+    }
+    pthread_mutex_lock(&dev->bo_pool.lock);
+    M2A_ASSERT_EQ_U64(dev->bo_pool.deferred_count, 3u);
+    pthread_mutex_unlock(&dev->bo_pool.lock);
+
+    /* Simulate a new submission starting immediately after the 1st BO free in the batch. */
+    atomic_store_explicit(&g.inject_busy_on_first_free, true, memory_order_release);
+    pthread_mutex_lock(&g.mu);
+    g.release_fence = true;
+    pthread_cond_broadcast(&g.cv);
+    pthread_mutex_unlock(&g.mu);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb, UINT64_MAX) == M2A_OK);
+    m2a_cmdbuf_release(cb);
+    while (!atomic_load_explicit(&g.first_free_done, memory_order_acquire)) {
+    }
+
+    /* Barrier CB on the single FIFO retire worker guarantees CB1's drain returned. */
+    struct m2a_cmdbuf *cb2 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb2) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_commit(cb2, NULL) == M2A_OK);
+    M2A_ASSERT(m2a_cmdbuf_wait_completed(cb2, UINT64_MAX) == M2A_OK);
+    m2a_cmdbuf_release(cb2);
+    M2A_ASSERT(m2a_device_wait_idle(dev) == M2A_OK);
+
+    /* 1st BO freed, remaining 2 re-deferred mid-batch because total_in_flight became > 0. */
+    M2A_ASSERT_EQ_U64(atomic_load_explicit(&g.bo_free_calls, memory_order_acquire), 1u);
+    pthread_mutex_lock(&dev->bo_pool.lock);
+    M2A_ASSERT_EQ_U64(dev->bo_pool.deferred_count, 2u);
+    pthread_mutex_unlock(&dev->bo_pool.lock);
+    M2A_ASSERT_EQ_U64(m2a_bo_pool_drain_deferred(dev, false), 0u);
+
+    /* Once concurrent submission completes (total_in_flight -> 0), remaining 2 drain cleanly. */
+    atomic_fetch_sub_explicit(&dev->total_in_flight, 1u, memory_order_acq_rel);
+    M2A_ASSERT_EQ_U64(m2a_bo_pool_drain_deferred(dev, false), 2u);
+    M2A_ASSERT_EQ_U64(atomic_load_explicit(&g.bo_free_calls, memory_order_acquire), 3u);
+    pthread_mutex_lock(&dev->bo_pool.lock);
+    M2A_ASSERT_EQ_U64(dev->bo_pool.deferred_count, 0u);
+    pthread_mutex_unlock(&dev->bo_pool.lock);
+
+    pthread_cond_destroy(&g.cv);
+    pthread_mutex_destroy(&g.mu);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fake_ctx);
+}
+
+static void test_bo_pool_evict_ex_nonblocking_while_inflight(void) {
+    const struct m2a_transport_ops *fake_ops = NULL;
+    void *fake_ctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(NULL, &fake_ops, &fake_ctx) == M2A_OK);
+
+    struct defer_gate_ctx g;
+    memset(&g, 0, sizeof(g));
+    g.inner_ops = fake_ops;
+    g.inner_ctx = fake_ctx;
+    pthread_mutex_init(&g.mu, NULL);
+    pthread_cond_init(&g.cv, NULL);
+    g.release_fence = true;
+    atomic_init(&g.bo_free_calls, 0u);
+
+    struct m2a_transport_ops gops;
+    memset(&gops, 0, sizeof(gops));
+    gops.query_caps = delayed_query_caps;
+    gops.bo_alloc = delayed_bo_alloc;
+    gops.bo_vma_map = delayed_bo_vma_map;
+    gops.bo_vma_unmap = delayed_bo_vma_unmap;
+    gops.bo_cpu_map = delayed_bo_cpu_map;
+    gops.bo_cpu_unmap = delayed_bo_cpu_unmap;
+    gops.bo_sync_cache = delayed_bo_sync_cache;
+    gops.bo_free = delayed_bo_free;
+    gops.queue_create = delayed_queue_create;
+    gops.queue_destroy = delayed_queue_destroy;
+    gops.submit = delayed_submit;
+    gops.wait_fence = delayed_wait_fence;
+
+    struct m2a_device_config dcfg = { .bo_pool_max_bytes = 64u * 1024u * 1024u };
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(&gops, &g, &dcfg, &dev) == M2A_OK);
+    g.dev = dev;
+
+    struct m2a_bo *b0 = NULL, *b1 = NULL, *b2 = NULL, *b3 = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 8192u, M2A_BO_GPU_READ_WRITE, true, &b0) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 8192u, M2A_BO_GPU_READ_WRITE, true, &b1) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 8192u, M2A_BO_GPU_READ_WRITE, true, &b2) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 8192u, M2A_BO_GPU_READ_WRITE, true, &b3) == M2A_OK);
+    m2a_bo_release(b0);
+    m2a_bo_release(b1);
+    m2a_bo_release(b2);
+    m2a_bo_release(b3);
+
+    struct m2a_bo_pool_stats st;
+    m2a_bo_pool_get_stats(dev, &st);
+    M2A_ASSERT_EQ_U64(st.pooled_count, 4u);
+
+    /* With GPU work in flight, stop_if_busy=true moves target BOs to deferred without bo_free. */
+    atomic_store_explicit(&dev->total_in_flight, 1u, memory_order_release);
+    uint32_t freed_nonblock = m2a_bo_pool_evict_ex(dev, 16384u, true);
+    M2A_ASSERT_EQ_U64(freed_nonblock, 0u);
+    M2A_ASSERT_EQ_U64(atomic_load_explicit(&g.bo_free_calls, memory_order_acquire), 0u);
+    m2a_bo_pool_get_stats(dev, &st);
+    M2A_ASSERT_EQ_U64(st.pooled_count, 2u);
+    pthread_mutex_lock(&dev->bo_pool.lock);
+    M2A_ASSERT_EQ_U64(dev->bo_pool.deferred_count, 2u);
+    pthread_mutex_unlock(&dev->bo_pool.lock);
+
+    /* Once idle, drain_deferred frees the 2 deferred BOs cleanly. */
+    atomic_store_explicit(&dev->total_in_flight, 0u, memory_order_release);
+    M2A_ASSERT_EQ_U64(m2a_bo_pool_drain_deferred(dev, false), 2u);
+    M2A_ASSERT_EQ_U64(atomic_load_explicit(&g.bo_free_calls, memory_order_acquire), 2u);
+
+    /* With stop_if_busy=false even while total_in_flight==1, remaining pooled BOs free immediately. */
+    atomic_store_explicit(&dev->total_in_flight, 1u, memory_order_release);
+    M2A_ASSERT_EQ_U64(m2a_bo_pool_evict_ex(dev, 0u, false), 2u);
+    M2A_ASSERT_EQ_U64(atomic_load_explicit(&g.bo_free_calls, memory_order_acquire), 4u);
+    atomic_store_explicit(&dev->total_in_flight, 0u, memory_order_release);
+
+    pthread_cond_destroy(&g.cv);
+    pthread_mutex_destroy(&g.mu);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fake_ctx);
+}
+
 void run_epoch_qslot_and_retire_tests(void) {
     M2A_RUN_TEST(test_bo_destruction_order);
     M2A_RUN_TEST(test_bo_pool_pressure_eviction);
+    M2A_RUN_TEST(test_bo_pool_evict_ex_nonblocking_while_inflight);
     M2A_RUN_TEST(test_bo_pool_logical_size_reuse_and_count_cap);
     M2A_RUN_TEST(test_bo_free_busy_quarantine_and_deferred_drain);
     M2A_RUN_TEST(test_deferred_free_while_in_flight_drains_on_idle);
+    M2A_RUN_TEST(test_deferred_drain_stops_when_concurrent_submit_starts);
     M2A_RUN_TEST(test_render_draw_skipped_on_encode_failed);
     M2A_RUN_TEST(test_cmdbuf_transient_slab_alloc_and_rollover);
     M2A_RUN_TEST(test_qslot_reuse_never_resets_retired_epoch);

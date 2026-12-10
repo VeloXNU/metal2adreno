@@ -31,6 +31,7 @@ enum m2a_bo_flags {
     M2A_BO_CMD_STREAM     = 1u << 7,
     M2A_BO_IOSURFACE      = 1u << 8,
     M2A_BO_EXPLICIT_SYNC  = 1u << 9,
+    M2A_BO_IMMUTABLE_RO   = 1u << 10,
 };
 
 enum m2a_prot_flags {
@@ -94,6 +95,7 @@ struct m2a_bo {
     bool                 pool_owned;
     bool                 in_pool;
     uint32_t             pool_bucket;
+    uint64_t             pool_lru_seq;
     struct m2a_bo       *pool_next;
     struct m2a_bo       *pool_prev;
     struct m2a_device   *owner_dev;

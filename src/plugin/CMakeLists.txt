@@ -22,7 +22,7 @@ target_include_directories(Metal2Adreno
 )
 
 target_compile_options(Metal2Adreno PRIVATE
-    $<$<COMPILE_LANGUAGE:OBJC>:-fno-objc-arc -fblocks -Wall -Wextra -Werror -Wshadow -Wformat=2>
+    $<$<COMPILE_LANGUAGE:OBJC>:-fno-objc-arc -fblocks $<$<NOT:$<CONFIG:Debug>>:-O2> -Wall -Wextra -Werror -Wshadow -Wformat=2>
 )
 
 target_link_libraries(Metal2Adreno

@@ -46,7 +46,8 @@ static void emit_compute_packets(struct m2a_cs *cs,
                                  struct m2a_flush_state *flush_st,
                                  const struct m2a_compute_dispatch *disp,
                                  const uint64_t set_iova[M2A_A7XX_MAX_BINDLESS_SETS],
-                                 uint32_t active_sets) {
+                                 uint32_t active_sets,
+                                 uint64_t border_color_iova) {
     uint64_t shader_iova = disp->shader_bo->iova + disp->shader_offset;
     uint32_t lx = disp->local_size[0] ? disp->local_size[0] : 1u;
     uint32_t ly = disp->local_size[1] ? disp->local_size[1] : 1u;
@@ -65,12 +66,26 @@ static void emit_compute_packets(struct m2a_cs *cs,
     uint32_t constlen_vec4 = disp->constlen_vec4;
     uint32_t const_quads = (constlen_vec4 + 3u) / 4u;
 
+    /* Ensure prior deferred render/blit writes are drained before compute dispatch and
+     * clear pending_resolve_wfi before CP_THREAD_CONTROL. */
+    if (flush_st && (flush_st->pending_flush_bits | flush_st->hazard_write_union) != 0u) {
+        uint32_t pre = m2a_flush_collect_cb_end(flush_st) | M2A_INVAL_UCHE |
+                       M2A_WAIT_MEM_WRITES | M2A_WAIT_FOR_IDLE;
+        a7xx_hw_emit_flush(cs, flush_st, pre);
+    } else if (flush_st && flush_st->gpu_busy_no_wfi) {
+        a7xx_emit_wait_for_idle(cs);
+        flush_st->gpu_busy_no_wfi = false;
+    }
+
     /* Park BV before compute timestamps/marker/dispatch so BV and BR never race. */
     a7xx_emit_thread_control_ex(cs, M2A_CP_SET_THREAD_BR, false, true);
 
     if (disp->timestamp_bo) {
         uint64_t ts_iova = disp->timestamp_bo->iova + disp->timestamp_offset;
         a7xx_emit_wait_for_idle(cs);
+        if (flush_st) {
+            flush_st->gpu_busy_no_wfi = false;
+        }
         a7xx_emit_reg_to_mem(cs, M2A_REG_A7XX_CP_ALWAYS_ON_COUNTER, 2u, true, ts_iova);
     }
 
@@ -80,6 +95,9 @@ static void emit_compute_packets(struct m2a_cs *cs,
                          (1u << 6);  /* CS_IBO */
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_INVALIDATE_CMD, inval_cmd);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_MODE_CONTROL, 0x5u);
+    if (border_color_iova != 0ULL) {
+        a7xx_hw_emit_border_color_base(cs, border_color_iova);
+    }
 
     uint32_t non_bindless_tex = disp->uses_bindless_tex ? 0u : disp->num_samp;
     uint32_t non_bindless_samp = disp->uses_bindless_samp ? 0u : disp->num_samp;
@@ -204,6 +222,13 @@ static void emit_compute_packets(struct m2a_cs *cs,
 
     uint32_t end_flush = M2A_FLUSH_UCHE | M2A_INVAL_UCHE | M2A_WAIT_MEM_WRITES | M2A_WAIT_FOR_IDLE;
     a7xx_hw_emit_flush(cs, flush_st, end_flush);
+    if (flush_st) {
+        flush_st->rp_static_emitted = false;
+        flush_st->sysmem_regs_valid = false;
+        flush_st->mrt_state_valid = false;
+        flush_st->lrz_clean = false;
+        flush_st->last_msaa_samples = 0u;
+    }
 
     if (disp->timestamp_bo) {
         uint64_t ts_iova = disp->timestamp_bo->iova + disp->timestamp_offset + 8ULL;
@@ -256,8 +281,17 @@ void a7xx_hw_emit_compute(struct m2a_cmdbuf *cb, const struct m2a_compute_dispat
         flush_st = &local_flush;
     }
 
+    struct m2a_bo *bc_bo = dev ? m2a_device_border_color_bo(dev) : NULL;
+    uint64_t bc_iova = 0ULL;
+    if (bc_bo) {
+        if (cb && m2a_cmdbuf_attach_bo(cb, bc_bo) != M2A_OK) {
+            return;
+        }
+        bc_iova = bc_bo->iova;
+    }
+
     if (disp->cs) {
-        emit_compute_packets(disp->cs, flush_st, disp, set_iova, active_sets);
+        emit_compute_packets(disp->cs, flush_st, disp, set_iova, active_sets, bc_iova);
         return;
     }
 
@@ -275,11 +309,11 @@ void a7xx_hw_emit_compute(struct m2a_cmdbuf *cb, const struct m2a_compute_dispat
         m2a_bo_release(cs_bo);
         return;
     }
-    if (!m2a_cs_reserve(&local_cs, 144u + disp->const_dword_count)) {
+    if (!m2a_cs_reserve(&local_cs, 160u + disp->const_dword_count)) {
         m2a_bo_release(cs_bo);
         return;
     }
-    emit_compute_packets(&local_cs, flush_st, disp, set_iova, active_sets);
+    emit_compute_packets(&local_cs, flush_st, disp, set_iova, active_sets, bc_iova);
     if (m2a_cs_dwords(&local_cs) > 0u) {
         m2a_bo_sync_cache(cs_bo, 0ULL, (uint64_t)m2a_cs_dwords(&local_cs) * 4ULL,
                           M2A_CACHE_CLEAN);

@@ -9,8 +9,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define FAKE_MAX_BOS      2048u
-#define FAKE_MAX_MAPPINGS 2048u
+#define FAKE_MAX_BOS      4096u
+#define FAKE_MAX_MAPPINGS 4096u
 #define FAKE_MAX_SYNCS    256u
 #define FAKE_REG_FILE_SZ  65536u
 #define FAKE_RM_BIN_END_OF_DRAWS 5u
@@ -734,6 +734,44 @@ static bool parse_and_exec_ib(struct fake_a750_ctx *ctx, uint64_t ib_iova, uint3
             } else if (op == M2A_CP_WAIT_FOR_IDLE) {
                 estate->pending_resolve_wfi = false;
                 estate->pending_ccu_wfi = false;
+            } else if (op == M2A_CP_REG_TEST) {
+                if (cnt < 1u) {
+                    record_fault(ctx, M2A_FAKE_FAULT_PM4_LENGTH, 0u, 0u, 0u, op, ib_idx, pos,
+                                 "CP_REG_TEST missing control dword");
+                    ok = false;
+                    break;
+                }
+                bool pred_update = (payload[0] & (1u << 31)) != 0u;
+                uint32_t exp_cnt = pred_update ? 3u : 1u;
+                if (cnt != exp_cnt) {
+                    record_fault(ctx, M2A_FAKE_FAULT_PM4_LENGTH, cnt, exp_cnt, 0u, op, ib_idx, pos,
+                                 "CP_REG_TEST unexpected payload length");
+                    ok = false;
+                    break;
+                }
+            } else if (op == M2A_CP_COND_REG_EXEC) {
+                if (cnt < 2u) {
+                    record_fault(ctx, M2A_FAKE_FAULT_PM4_LENGTH, cnt, 2u, 0u, op, ib_idx, pos,
+                                 "CP_COND_REG_EXEC requires at least 2 payload dwords");
+                    ok = false;
+                    break;
+                }
+                uint32_t mode = (payload[0] >> 28) & 0xfu;
+                if (mode == 1u) { /* PRED_TEST */
+                    if (cnt != 2u) {
+                        record_fault(ctx, M2A_FAKE_FAULT_PM4_LENGTH, cnt, 2u, 0u, op, ib_idx, pos,
+                                     "CP_COND_REG_EXEC PRED_TEST requires 2 payload dwords");
+                        ok = false;
+                        break;
+                    }
+                    uint32_t skip_dw = payload[1] & 0xffffffu;
+                    if (skip_dw == 0u || (uint64_t)pos + 1ULL + (uint64_t)cnt + (uint64_t)skip_dw > (uint64_t)dwords) {
+                        record_fault(ctx, M2A_FAKE_FAULT_PM4_LENGTH, skip_dw, dwords - pos - 1u - cnt, 0u,
+                                     op, ib_idx, pos, "CP_COND_REG_EXEC skip_dwords out of IB bounds");
+                        ok = false;
+                        break;
+                    }
+                }
             } else if (op == M2A_CP_BLIT) {
                 if (!validate_cp_blit_state(ctx, estate, ib_idx, pos)) {
                     ok = false;

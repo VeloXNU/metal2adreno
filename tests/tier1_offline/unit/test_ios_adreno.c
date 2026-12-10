@@ -611,7 +611,8 @@ static void test_ios_v2_mock_full_lifecycle(void) {
     M2A_ASSERT_EQ_U64(stats.submit_count, 1u);
     M2A_ASSERT_EQ_U64(stats.wait_fence_count, 1u);
     M2A_ASSERT_EQ_U64(stats.note_count, 1u);
-    M2A_ASSERT_EQ_U64(stats.cache_clean_count, 5u);
+    M2A_ASSERT_EQ_U64(stats.cache_clean_count, 4u);
+    M2A_ASSERT_EQ_U64(stats.iosurf_clean_skip_count, 1u);
 
     uint64_t saved_iova = cs_bo->iova;
     uint64_t saved_sz = cs_bo->alloc_size;
@@ -1287,6 +1288,188 @@ static void test_ios_v2_vma_cache_hit_and_invalidation(void) {
     m2a_ios_adreno_destroy(ctx);
 }
 
+static void test_ios_v2_iosurface_seed_cache_sync_gate(void) {
+    struct m2a_ios_transport_cfg cfg;
+    m2a_ios_default_config(&cfg);
+    cfg.abi_mode = M2A_IOS_ABI_V2;
+
+    const struct m2a_transport_ops *ops = NULL;
+    void *ctx = NULL;
+    M2A_ASSERT(m2a_ios_adreno_create(&cfg, &ops, &ctx) == M2A_OK);
+
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(ops, ctx, NULL, &dev) == M2A_OK);
+
+    const uint64_t small_bytes = 16384ULL;
+    void *small_backing = NULL;
+    M2A_ASSERT(posix_memalign(&small_backing, M2A_GPU_PAGE_SIZE, (size_t)small_bytes) == 0);
+    memset(small_backing, 0x3c, (size_t)small_bytes);
+
+    void *small_ref = NULL;
+    const uint32_t small_sid = 0x7101u;
+    M2A_ASSERT(m2a_ios_mock_register_surface(ctx, small_sid, small_backing, small_bytes, &small_ref) == M2A_OK);
+
+    struct m2a_bo *ro_surf = NULL;
+    M2A_ASSERT(m2a_ios_import_iosurface(dev, small_sid, small_ref, 0u, small_bytes,
+                                        M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                                        &ro_surf) == M2A_OK);
+
+    struct m2a_ios_transport_stats st;
+    /* First whole-surface clean on RO IOSurface must run and latch seed=1. */
+    m2a_bo_sync_cache(ro_surf, 0ULL, small_bytes, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_run_count, 1u);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_skip_count, 0u);
+
+    /* Repeated whole-surface clean with unchanged seed must skip. */
+    m2a_bo_sync_cache(ro_surf, 0ULL, small_bytes, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_run_count, 1u);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_skip_count, 1u);
+
+    /* Bumping mock surface seed forces one clean, then skips again. */
+    m2a_ios_mock_bump_surface_seed(ctx, small_sid);
+    m2a_bo_sync_cache(ro_surf, 0ULL, small_bytes, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(ro_surf, 0ULL, small_bytes, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_run_count, 2u);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_skip_count, 2u);
+
+    /* Partial write range and explicit CLEAN|INVALIDATE must always flush. */
+    m2a_bo_sync_cache(ro_surf, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(ro_surf, 0ULL, small_bytes, M2A_CACHE_CLEAN | M2A_CACHE_INVALIDATE);
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_run_count, 4u);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_skip_count, 2u);
+
+    /* >16 MiB GPU-only framebuffer IOSurface must skip whole-surface pre-clean. */
+    const uint64_t big_bytes = 17ULL * 1024ULL * 1024ULL;
+    void *big_backing = NULL;
+    M2A_ASSERT(posix_memalign(&big_backing, M2A_GPU_PAGE_SIZE, (size_t)big_bytes) == 0);
+    void *big_ref = NULL;
+    const uint32_t big_sid = 0x7102u;
+    M2A_ASSERT(m2a_ios_mock_register_surface(ctx, big_sid, big_backing, big_bytes, &big_ref) == M2A_OK);
+
+    struct m2a_bo *big_surf = NULL;
+    M2A_ASSERT(m2a_ios_import_iosurface(dev, big_sid, big_ref, 0u, big_bytes,
+                                        M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED,
+                                        &big_surf) == M2A_OK);
+    m2a_bo_sync_cache(big_surf, 0ULL, big_bytes, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_run_count, 4u);
+    M2A_ASSERT_EQ_U64(st.iosurf_clean_skip_count, 3u);
+
+    m2a_bo_release(big_surf);
+    m2a_bo_release(ro_surf);
+    m2a_ios_mock_unregister_surface(ctx, big_sid);
+    m2a_ios_mock_unregister_surface(ctx, small_sid);
+    free(big_backing);
+    free(small_backing);
+    m2a_device_destroy(dev);
+    m2a_ios_adreno_destroy(ctx);
+}
+
+static void test_ios_v2_nocopy_readonly_cache_sync_gate(void) {
+    struct m2a_ios_transport_cfg cfg;
+    m2a_ios_default_config(&cfg);
+    cfg.abi_mode = M2A_IOS_ABI_V2;
+
+    const struct m2a_transport_ops *ops = NULL;
+    void *ctx = NULL;
+    M2A_ASSERT(m2a_ios_adreno_create(&cfg, &ops, &ctx) == M2A_OK);
+
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(ops, ctx, NULL, &dev) == M2A_OK);
+
+    const uint64_t buf_bytes = 32768ULL;
+    void *ro_backing = NULL;
+    void *sro_backing = NULL;
+    void *rw_backing = NULL;
+    M2A_ASSERT(posix_memalign(&ro_backing, M2A_GPU_PAGE_SIZE, (size_t)buf_bytes) == 0);
+    M2A_ASSERT(posix_memalign(&sro_backing, M2A_GPU_PAGE_SIZE, (size_t)buf_bytes) == 0);
+    M2A_ASSERT(posix_memalign(&rw_backing, M2A_GPU_PAGE_SIZE, (size_t)buf_bytes) == 0);
+
+    /* 1. Private READONLY noCopy BO: whole pre-clean skips; partial/inval still cleans. */
+    m2a_ios_mock_set_host_vm_flags(ctx, M2A_IOS_VM_FLAG_READONLY | M2A_IOS_VM_FLAG_MAX_READONLY);
+    struct m2a_bo *ro_bo = NULL;
+    M2A_ASSERT(m2a_bo_import_host(dev, ro_backing, buf_bytes,
+                                  M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, &ro_bo) == M2A_OK);
+    M2A_ASSERT((ro_bo->flags & M2A_BO_IMMUTABLE_RO) != 0u);
+
+    m2a_bo_sync_cache(ro_bo, 0ULL, buf_bytes, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(ro_bo, 0ULL, buf_bytes, M2A_CACHE_CLEAN);
+    struct m2a_ios_transport_stats st;
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.nocopy_ro_skip_count, 2u);
+    M2A_ASSERT_EQ_U64(st.nocopy_ro_skip_kib, 64u);
+    M2A_ASSERT_EQ_U64(st.nocopy_clean_run_count, 0u);
+
+    m2a_bo_sync_cache(ro_bo, 0ULL, 4096ULL, M2A_CACHE_CLEAN);
+    m2a_bo_sync_cache(ro_bo, 0ULL, buf_bytes, M2A_CACHE_CLEAN | M2A_CACHE_INVALIDATE);
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.nocopy_ro_skip_count, 2u);
+    M2A_ASSERT_EQ_U64(st.nocopy_clean_run_count, 2u);
+    M2A_ASSERT_EQ_U64(st.nocopy_sro_clean_count, 0u);
+
+    /* 2. Bare Shared READONLY noCopy BO (no MAX_READONLY/FILE_BACKED/COW_OR_PRIV): still cleans. */
+    m2a_ios_mock_set_host_vm_flags(ctx, M2A_IOS_VM_FLAG_READONLY | M2A_IOS_VM_FLAG_SHARED);
+    struct m2a_bo *sro_bo = NULL;
+    M2A_ASSERT(m2a_bo_import_host(dev, sro_backing, buf_bytes,
+                                  M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, &sro_bo) == M2A_OK);
+    M2A_ASSERT((sro_bo->flags & M2A_BO_IMMUTABLE_RO) == 0u);
+    m2a_bo_sync_cache(sro_bo, 0ULL, buf_bytes, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.nocopy_ro_skip_count, 2u);
+    M2A_ASSERT_EQ_U64(st.nocopy_sro_clean_count, 1u);
+    M2A_ASSERT_EQ_U64(st.nocopy_sro_clean_kib, 32u);
+    M2A_ASSERT_EQ_U64(st.nocopy_clean_run_count, 3u);
+
+    /* 2b. Shared READONLY with MAX_READONLY, FILE_BACKED, or COW_OR_PRIV: skips repeat clean. */
+    const uint32_t imm_masks[3] = {
+        M2A_IOS_VM_FLAG_READONLY | M2A_IOS_VM_FLAG_SHARED | M2A_IOS_VM_FLAG_MAX_READONLY,
+        M2A_IOS_VM_FLAG_READONLY | M2A_IOS_VM_FLAG_SHARED | M2A_IOS_VM_FLAG_FILE_BACKED,
+        M2A_IOS_VM_FLAG_READONLY | M2A_IOS_VM_FLAG_SHARED | M2A_IOS_VM_FLAG_COW_OR_PRIV,
+    };
+    struct m2a_bo *imm_bos[3] = { NULL, NULL, NULL };
+    for (uint32_t i = 0u; i < 3u; i++) {
+        m2a_ios_mock_set_host_vm_flags(ctx, imm_masks[i]);
+        M2A_ASSERT(m2a_bo_import_host(dev, sro_backing, buf_bytes,
+                                      M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                                      &imm_bos[i]) == M2A_OK);
+        M2A_ASSERT((imm_bos[i]->flags & M2A_BO_IMMUTABLE_RO) != 0u);
+        m2a_bo_sync_cache(imm_bos[i], 0ULL, buf_bytes, M2A_CACHE_CLEAN);
+    }
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.nocopy_ro_skip_count, 5u);
+    M2A_ASSERT_EQ_U64(st.nocopy_ro_skip_kib, 160u);
+    M2A_ASSERT_EQ_U64(st.nocopy_sro_clean_count, 1u);
+    M2A_ASSERT_EQ_U64(st.nocopy_clean_run_count, 3u);
+    for (uint32_t i = 0u; i < 3u; i++) {
+        m2a_bo_release(imm_bos[i]);
+    }
+
+    /* 3. Writable noCopy BO (flags == 0): must clean normally without ro/sro counts. */
+    m2a_ios_mock_set_host_vm_flags(ctx, 0u);
+    struct m2a_bo *rw_bo = NULL;
+    M2A_ASSERT(m2a_bo_import_host(dev, rw_backing, buf_bytes,
+                                  M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, &rw_bo) == M2A_OK);
+    M2A_ASSERT((rw_bo->flags & M2A_BO_IMMUTABLE_RO) == 0u);
+    m2a_bo_sync_cache(rw_bo, 0ULL, buf_bytes, M2A_CACHE_CLEAN);
+    M2A_ASSERT(m2a_ios_adreno_get_stats(ctx, &st) == M2A_OK);
+    M2A_ASSERT_EQ_U64(st.nocopy_ro_skip_count, 5u);
+    M2A_ASSERT_EQ_U64(st.nocopy_sro_clean_count, 1u);
+    M2A_ASSERT_EQ_U64(st.nocopy_clean_run_count, 4u);
+
+    m2a_bo_release(rw_bo);
+    m2a_bo_release(sro_bo);
+    m2a_bo_release(ro_bo);
+    free(rw_backing);
+    free(sro_backing);
+    free(ro_backing);
+    m2a_device_destroy(dev);
+    m2a_ios_adreno_destroy(ctx);
+}
+
 void run_ios_adreno_tests(void) {
     printf("Suite: ios_adreno Transport & ABI\n");
     M2A_RUN_TEST(test_ios_service_and_env_config);
@@ -1301,6 +1484,8 @@ void run_ios_adreno_tests(void) {
     M2A_RUN_TEST(test_ios_v2_iosurface_ro_vs_rw_permissions);
     M2A_RUN_TEST(test_ios_v2_post_submit_note_mask_and_import_no_mem_retry);
     M2A_RUN_TEST(test_ios_v2_vma_cache_hit_and_invalidation);
+    M2A_RUN_TEST(test_ios_v2_iosurface_seed_cache_sync_gate);
+    M2A_RUN_TEST(test_ios_v2_nocopy_readonly_cache_sync_gate);
     M2A_RUN_TEST(test_ios_bo_hash_over_2048);
     M2A_RUN_TEST(test_ios_multithread_submit_stress);
 }

@@ -18,6 +18,11 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
         a7xx_emit_thread_control_ex(cs, M2A_CP_SET_THREAD_BR, true, true);
     }
 
+    const uint32_t clean_bits = mask & (M2A_FLUSH_CCU_COLOR | M2A_INVAL_CCU_COLOR |
+                                        M2A_FLUSH_CCU_DEPTH | M2A_INVAL_CCU_DEPTH |
+                                        M2A_FLUSH_LRZ | M2A_FLUSH_BLIT_CACHE | M2A_FLUSH_UCHE);
+    const uint32_t top_inval_bits = mask & (M2A_INVAL_TPL1_DESC | M2A_INVAL_UCHE | M2A_INVAL_CCHE);
+
     /* Clean CCU before invalidating so dirty cachelines are written back to DRAM. */
     if (mask & (M2A_FLUSH_CCU_COLOR | M2A_INVAL_CCU_COLOR)) {
         a7xx_emit_event_write7(cs, M2A_VGT_CCU_CLEAN_COLOR, 0u, 0u, 0u);
@@ -34,13 +39,26 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
     if (mask & M2A_FLUSH_UCHE) {
         a7xx_emit_event_write7(cs, M2A_VGT_CACHE_FLUSH7, 0u, 0u, 0u);
     }
-
     if (mask & M2A_INVAL_CCU_COLOR) {
         a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_COLOR, 0u, 0u, 0u);
     }
     if (mask & M2A_INVAL_CCU_DEPTH) {
         a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_DEPTH, 0u, 0u, 0u);
     }
+
+    /* Mesa 25.0.7 Turnip parity (tu6_emit_flushes): CP_EVENT_WRITE7 cleans and CACHE_INVALIDATE7
+     * are ordered in the VGT/RB event pipeline and drained by a single trailing CP_WAIT_FOR_IDLE.
+     * Only insert a pre-inval WFI + WAIT_MEM_WRITES when M2A_WAIT_MEM_WRITES was explicitly
+     * requested (e.g. async SYSMEM->GMEM clean, blit/2D->3D, VB/compute, CB-end) or when
+     * invalidating bindless descriptors via Type4 HLSQ_INVALIDATE_CMD. */
+    const bool did_pre_inval_mem_wait =
+        (((mask & M2A_WAIT_MEM_WRITES) != 0u && top_inval_bits != 0u) ||
+         (clean_bits != 0u && (mask & M2A_INVAL_TPL1_DESC) != 0u));
+    if (did_pre_inval_mem_wait) {
+        a7xx_emit_wait_for_idle(cs);
+        a7xx_emit_wait_mem_writes(cs);
+    }
+
     if (mask & M2A_INVAL_TPL1_DESC) {
         if (m2a_cs_reserve(cs, 2u)) {
             uint32_t inv_bindless = (0xffu << 9) | (0xffu << 17);
@@ -53,17 +71,53 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
         a7xx_emit_cche_invalidate(cs);
     }
 
-    if (mask & M2A_WAIT_MEM_WRITES) {
+    if ((mask & M2A_WAIT_MEM_WRITES) && !did_pre_inval_mem_wait) {
         a7xx_emit_wait_mem_writes(cs);
     }
-    if (mask & M2A_WAIT_FOR_IDLE) {
+    const bool did_post_wfi = ((mask & M2A_WAIT_FOR_IDLE) != 0u || top_inval_bits != 0u);
+    if (did_post_wfi) {
         a7xx_emit_wait_for_idle(cs);
     } else if (mask & M2A_WAIT_FOR_ME) {
         a7xx_emit_wait_for_me(cs);
     }
 
     if (st) {
-        st->pending_flush_bits &= ~mask;
+        const uint32_t async_mem_clean_bits =
+            clean_bits & (M2A_FLUSH_UCHE | M2A_FLUSH_BLIT_CACHE);
+        const bool async_clean =
+            (async_mem_clean_bits != 0u && !did_pre_inval_mem_wait && !did_post_wfi &&
+             (mask & M2A_WAIT_MEM_WRITES) == 0u);
+        if (async_clean && st->hazard_write_union != 0u) {
+            for (struct m2a_hazard_entry *e = st->hazards; e; e = e->next) {
+                if ((e->pending_write_bits & async_mem_clean_bits) != 0u) {
+                    e->pending_write_bits |= M2A_WAIT_MEM_WRITES;
+                }
+            }
+            st->hazard_write_union |= M2A_WAIT_MEM_WRITES;
+        }
+        if (did_pre_inval_mem_wait || did_post_wfi) {
+            st->gpu_busy_no_wfi = false;
+        }
+        uint32_t cleared_mask = mask;
+        if (mask & M2A_INVAL_CCU_COLOR) {
+            cleared_mask |= M2A_FLUSH_CCU_COLOR;
+        }
+        if (mask & M2A_INVAL_CCU_DEPTH) {
+            cleared_mask |= M2A_FLUSH_CCU_DEPTH;
+        }
+        if (mask & M2A_INVAL_TPL1_DESC) {
+            cleared_mask |= M2A_INVAL_UCHE;
+        }
+        if (mask & M2A_INVAL_UCHE) {
+            cleared_mask |= M2A_INVAL_CCHE;
+        }
+        if (did_pre_inval_mem_wait || did_post_wfi) {
+            cleared_mask |= M2A_WAIT_FOR_IDLE;
+        }
+        if (did_pre_inval_mem_wait) {
+            cleared_mask |= M2A_WAIT_MEM_WRITES;
+        }
+        m2a_flush_mark_emitted(st, cleared_mask);
         st->emitted_flush_count++;
     }
 }
@@ -97,7 +151,9 @@ static m2a_status_t a7xx_cb_end_flush_hook(struct m2a_cmdbuf *cb, void *user_ctx
         return rc;
     }
 
-    a7xx_emit_thread_control_ex(&cs, M2A_CP_SET_THREAD_BR, false, true);
+    if (!st->rp_static_emitted) {
+        a7xx_emit_thread_control_ex(&cs, M2A_CP_SET_THREAD_BR, false, true);
+    }
     a7xx_hw_emit_flush(&cs, st, end_mask);
     uint32_t dw = m2a_cs_dwords(&cs);
     if (dw == 0u) {

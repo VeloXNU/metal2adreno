@@ -97,8 +97,9 @@ lower_buffer_or_image_intr(nir_builder *b,
                             ? 0u
                             : (is_ubo ? (is_fs ? M2A_STAGE_BUF_UBO_BASE_FS : M2A_STAGE_BUF_UBO_BASE_VS)
                                       : (is_fs ? M2A_STAGE_BUF_IBO_BASE_FS : M2A_STAGE_BUF_IBO_BASE_VS));
+        uint32_t buf_set = is_fs ? M2A_BINDLESS_SET_STAGE_BUF_FS : M2A_BINDLESS_SET_STAGE_BUF;
         nir_def *handle = build_slot_handle(
-            b, orig, M2A_BINDLESS_SET_STAGE_BUF,
+            b, orig, buf_set,
             is_heap ? opts->heap_buf_cap_mask : 0u, bias);
         nir_src_rewrite(&intr->src[buf_src], handle);
         return true;
@@ -144,7 +145,14 @@ lower_buffer_or_image_intr(nir_builder *b,
         nir_def *orig = intr->src[0].ssa;
         bool is_heap_img = (orig->bit_size == 64);
         uint32_t img_bias = is_heap_img ? 0u : (is_fs ? M2A_STAGE_BUF_IMG_BASE_FS : M2A_STAGE_BUF_IMG_BASE_VS);
-        nir_def *handle = build_slot_handle(b, orig, M2A_BINDLESS_SET_STAGE_BUF, 0u, img_bias);
+        uint32_t img_set = is_heap_img
+                               ? M2A_BINDLESS_SET_HEAP_TEX
+                               : (is_fs ? M2A_BINDLESS_SET_STAGE_BUF_FS : M2A_BINDLESS_SET_STAGE_BUF);
+        nir_def *handle = build_slot_handle(
+            b, orig,
+            img_set,
+            is_heap_img ? opts->heap_tex_cap_mask : 0u,
+            img_bias);
         intr->intrinsic = bindless_op;
         nir_src_rewrite(&intr->src[0], handle);
         nir_intrinsic_set_image_dim(intr, img_dim);
@@ -288,8 +296,12 @@ lower_fb_fetch_load_output(nir_builder *b,
     nir_def_rewrite_uses(&intr->def, &tex->def);
     nir_instr_remove(&intr->instr);
 
+    b->shader->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt_idx);
     b->shader->info.fs.uses_fbfetch_output = true;
     b->shader->info.fs.fbfetch_coherent = true;
+    if (opts->out_fbfetch_mrt_mask && rt_idx < 8u) {
+        *opts->out_fbfetch_mrt_mask |= (uint8_t)(1u << rt_idx);
+    }
     return true;
 }
 
@@ -345,6 +357,7 @@ m2a_nir_lower_a7xx(struct nir_shader *nir,
             opts.fb_read_samples = in_opts->fb_read_samples;
         }
         opts.preserve_fp16 = true; /* PERFORMANCE.md: never auto-demote float to half */
+        opts.out_fbfetch_mrt_mask = in_opts->out_fbfetch_mrt_mask;
     }
 
     return nir_shader_instructions_pass(nir, lower_a7xx_instr,

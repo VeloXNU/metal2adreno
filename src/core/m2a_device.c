@@ -75,6 +75,8 @@ m2a_status_t m2a_device_create(const struct m2a_transport_ops *tr_ops, void *tr_
     }
     atomic_init(&dev->commit_seq_gen, 0u);
     atomic_init(&dev->total_in_flight, 0u);
+    atomic_init(&dev->border_color_bo, NULL);
+    atomic_init(&dev->clear3d, NULL);
 
     dev->arena_fl = m2a_arena_freelist_create(16u * 1024u, 32u);
     if (!dev->arena_fl) {
@@ -83,7 +85,7 @@ m2a_status_t m2a_device_create(const struct m2a_transport_ops *tr_ops, void *tr_
     }
 
     uint64_t default_pool = (dev->caps.cap_flags & M2A_CAP_CLIENT_IOVA)
-                                ? (256ULL * 1024ULL * 1024ULL)
+                                ? (512ULL * 1024ULL * 1024ULL)
                                 : (64ULL * 1024ULL * 1024ULL);
     uint64_t pool_max = (cfg && cfg->bo_pool_max_bytes > 0u)
                             ? cfg->bo_pool_max_bytes
@@ -103,7 +105,6 @@ m2a_status_t m2a_device_create(const struct m2a_transport_ops *tr_ops, void *tr_
     st = m2a_retire_worker_start(dev);
     if (st != M2A_OK) {
         pthread_mutex_destroy(&dev->queue_lock);
-    pthread_mutex_destroy(&dev->cpu_map_lock);
         pthread_mutex_destroy(&dev->cpu_map_lock);
         goto cleanup_pool;
     }
@@ -311,4 +312,48 @@ void m2a_device_send_log_note(struct m2a_device *dev, const char *line) {
     memcpy(words, line, len);
     uint32_t word_cnt = (uint32_t)((len + 1u + 3u) / 4u);
     dev->tr_ops->send_note(dev->tr_ctx, M2A_NOTE_TRACE_LOG_LINE, words, word_cnt);
+}
+
+void m2a_device_send_bb_seq_note(struct m2a_device *dev, uint32_t gen,
+                                 uint32_t comm, uint32_t done) {
+    if (!dev || !dev->tr_ops || !dev->tr_ops->send_note) {
+        return;
+    }
+    uint32_t words[4] = { 0x4e544342u, gen, comm, done };
+    dev->tr_ops->send_note(dev->tr_ctx, M2A_NOTE_POST_SUBMIT_ENCODE_DONE, words, 4u);
+}
+
+void m2a_device_set_border_color_bo(struct m2a_device *dev, struct m2a_bo *bo) {
+    if (!dev) {
+        return;
+    }
+    atomic_store_explicit(&dev->border_color_bo, bo, memory_order_release);
+}
+
+struct m2a_bo *m2a_device_border_color_bo(const struct m2a_device *dev) {
+    if (!dev) {
+        return NULL;
+    }
+    return atomic_load_explicit(&dev->border_color_bo, memory_order_acquire);
+}
+
+void m2a_device_set_clear3d(struct m2a_device *dev, const struct a7xx_sysmem_clear3d *c3) {
+    if (!dev) {
+        return;
+    }
+    atomic_store_explicit(&dev->clear3d, c3, memory_order_release);
+}
+
+const struct a7xx_sysmem_clear3d *m2a_device_clear3d(const struct m2a_device *dev) {
+    if (!dev) {
+        return NULL;
+    }
+    return atomic_load_explicit(&dev->clear3d, memory_order_acquire);
+}
+
+bool m2a_device_bo_is_retired(const struct m2a_device *dev, const struct m2a_bo *bo) {
+    if (!dev || !bo) {
+        return true;
+    }
+    return m2a_bo_is_retired(dev, bo);
 }

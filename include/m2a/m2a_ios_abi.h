@@ -428,7 +428,15 @@ struct m2a_ios_iokit_vtable {
                                 void **out_base_addr, uint32_t *out_surface_id,
                                 void **out_retained_ref);
     void    (*iosurface_release)(void *uctx, void *retained_ref);
+    uint32_t (*iosurface_get_seed)(void *uctx, void *retained_ref);
+    uint32_t (*host_range_vm_flags)(void *uctx, const void *addr, uint64_t bytes);
 };
+
+#define M2A_IOS_VM_FLAG_READONLY     (1u << 0)
+#define M2A_IOS_VM_FLAG_MAX_READONLY (1u << 1)
+#define M2A_IOS_VM_FLAG_SHARED       (1u << 2)
+#define M2A_IOS_VM_FLAG_FILE_BACKED  (1u << 3)
+#define M2A_IOS_VM_FLAG_COW_OR_PRIV  (1u << 4)
 
 struct m2a_ios_transport_cfg {
     const char                        *service_name;          /* NULL => M2A_IOS_SERVICE env or default */
@@ -452,6 +460,15 @@ struct m2a_ios_transport_stats {
     uint64_t vma_map_count;
     uint64_t cache_clean_count;
     uint64_t cache_inval_count;
+    uint64_t iosurf_clean_skip_count;
+    uint64_t iosurf_clean_run_count;
+    uint64_t iosurf_clean_kib;
+    uint64_t nocopy_clean_run_count;
+    uint64_t nocopy_clean_kib;
+    uint64_t nocopy_ro_skip_count;
+    uint64_t nocopy_ro_skip_kib;
+    uint64_t nocopy_sro_clean_count;
+    uint64_t nocopy_sro_clean_kib;
     uint64_t submit_count;
     uint64_t wait_fence_count;
     uint64_t note_count;
@@ -486,6 +503,8 @@ m2a_status_t m2a_ios_mock_register_surface(void *ctx, uint32_t surface_id,
                                            void *backing, uint64_t bytes,
                                            void **out_ref);
 void         m2a_ios_mock_unregister_surface(void *ctx, uint32_t surface_id);
+void         m2a_ios_mock_bump_surface_seed(void *ctx, uint32_t surface_id);
+void         m2a_ios_mock_set_host_vm_flags(void *ctx, uint32_t flags);
 m2a_status_t m2a_ios_mock_verify_vma_mapped(void *ctx, uint64_t iova, uint64_t bytes, bool *out_mapped);
 
 /* Pure-C ABI submit payload packing/unpacking helpers */

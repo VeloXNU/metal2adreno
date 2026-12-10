@@ -1244,30 +1244,31 @@ int main(int argc, char **argv) {
             a7xx_render_bind_viewport_scissor(enc, &vps[oi]);
             a7xx_render_bind_vertex_input(enc, &vis[oi]);
 
-            /* Bind stage-isolated Set 0 (UBOs / Stage Buffers) + VFD vertex buffers */
-            uint32_t max_ubo_slot = 0u;
-            bool need_set0 = (vs_tr->num_ubos > 0u || fs_tr->num_ubos > 0u ||
-                              (vs_tr->flags & M2A_TSF_BINDLESS_UBO) != 0u ||
-                              (fs_tr->flags & M2A_TSF_BINDLESS_UBO) != 0u);
+            /* Bind stage-isolated Set 0 (VS UBOs) + Set 6 (FS UBOs) + VFD vertex buffers */
+            uint32_t max_vs_slot = 0u;
+            uint32_t max_fs_slot = 0u;
+            bool need_vs_set = (vs_tr->num_ubos > 0u ||
+                                (vs_tr->flags & M2A_TSF_BINDLESS_UBO) != 0u);
+            bool need_fs_set = (fs_tr->num_ubos > 0u ||
+                                (fs_tr->flags & M2A_TSF_BINDLESS_UBO) != 0u);
             if (vs_tr->num_ubos > 0u) {
                 uint32_t end_vs = M2A_STAGE_BUF_UBO_BASE_VS + vs_tr->num_ubos;
-                if (end_vs > max_ubo_slot) max_ubo_slot = end_vs;
+                if (end_vs > max_vs_slot) max_vs_slot = end_vs;
             }
             if (fs_tr->num_ubos > 0u) {
                 uint32_t end_fs = M2A_STAGE_BUF_UBO_BASE_FS + fs_tr->num_ubos;
-                if (end_fs > max_ubo_slot) max_ubo_slot = end_fs;
+                if (end_fs > max_fs_slot) max_fs_slot = end_fs;
             }
             for (uint32_t b = 0u; b < op->buf_bind_count; b++) {
                 const struct m2a_trace_buf_bind *bb = &tr.buf_binds[op->buf_bind_start + b];
-                if ((bb->stage == M2A_TRACE_STAGE_VS || bb->stage == M2A_TRACE_STAGE_FS) &&
-                    bb->slot < 31u) {
-                    need_set0 = true;
-                    uint32_t base = (bb->stage == M2A_TRACE_STAGE_FS)
-                                        ? M2A_STAGE_BUF_UBO_BASE_FS
-                                        : M2A_STAGE_BUF_UBO_BASE_VS;
-                    if (base + bb->slot + 1u > max_ubo_slot) {
-                        max_ubo_slot = base + bb->slot + 1u;
-                    }
+                if (bb->stage == M2A_TRACE_STAGE_VS && bb->slot < 31u) {
+                    need_vs_set = true;
+                    uint32_t end = M2A_STAGE_BUF_UBO_BASE_VS + bb->slot + 1u;
+                    if (end > max_vs_slot) max_vs_slot = end;
+                } else if (bb->stage == M2A_TRACE_STAGE_FS && bb->slot < 31u) {
+                    need_fs_set = true;
+                    uint32_t end = M2A_STAGE_BUF_UBO_BASE_FS + bb->slot + 1u;
+                    if (end > max_fs_slot) max_fs_slot = end;
                 }
                 if ((bb->stage == M2A_TRACE_STAGE_VB ||
                      (bb->stage == M2A_TRACE_STAGE_VS && bb->stride > 0u)) &&
@@ -1279,16 +1280,27 @@ int main(int argc, char **argv) {
                     a7xx_render_bind_vb(enc, bb->slot, vbo, 0ULL, vsz, bb->stride);
                 }
             }
-            if (max_ubo_slot > M2A_STAGE_BUF_SLOT_COUNT) {
-                max_ubo_slot = M2A_STAGE_BUF_SLOT_COUNT;
-            }
-            if (need_set0 && max_ubo_slot > 0u) {
+            if (max_vs_slot > M2A_STAGE_BUF_SLOT_COUNT) max_vs_slot = M2A_STAGE_BUF_SLOT_COUNT;
+            if (max_fs_slot > M2A_STAGE_BUF_SLOT_COUNT) max_fs_slot = M2A_STAGE_BUF_SLOT_COUNT;
+            const struct {
+                uint32_t trace_stage;
+                uint32_t set_id;
+                uint32_t base;
+                uint32_t max_slot;
+                bool     needed;
+            } stage_sets[2] = {
+                { M2A_TRACE_STAGE_VS, M2A_BINDLESS_SET_STAGE_BUF,    M2A_STAGE_BUF_UBO_BASE_VS, max_vs_slot, need_vs_set },
+                { M2A_TRACE_STAGE_FS, M2A_BINDLESS_SET_STAGE_BUF_FS, M2A_STAGE_BUF_UBO_BASE_FS, max_fs_slot, need_fs_set },
+            };
+            for (uint32_t si = 0u; si < 2u; si++) {
+                if (!stage_sets[si].needed || stage_sets[si].max_slot == 0u) continue;
+                uint32_t max_ubo_slot = stage_sets[si].max_slot;
                 uint64_t tbl_bytes = (uint64_t)max_ubo_slot * M2A_BINDLESS_BUF_DESC_SIZE;
-                struct m2a_bo *set0_bo = NULL;
+                struct m2a_bo *set_bo = NULL;
                 if (alloc_clean_bo(dev, tbl_bytes,
                                    M2A_BO_DESC_HEAP | M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
-                                   NULL, 0u, &set0_bo) == M2A_OK) {
-                    uint8_t *map = (uint8_t *)m2a_bo_cpu_map(set0_bo);
+                                   NULL, 0u, &set_bo) == M2A_OK) {
+                    uint8_t *map = (uint8_t *)m2a_bo_cpu_map(set_bo);
                     for (uint32_t s = 0u; s < max_ubo_slot; s++) {
                         uint32_t d[16];
                         a7xx_pack_ubo_desc64(d, dummy_ubo->iova, dummy_ubo->logical_size);
@@ -1296,12 +1308,8 @@ int main(int argc, char **argv) {
                     }
                     for (uint32_t b = 0u; b < op->buf_bind_count; b++) {
                         const struct m2a_trace_buf_bind *bb = &tr.buf_binds[op->buf_bind_start + b];
-                        if ((bb->stage == M2A_TRACE_STAGE_VS || bb->stage == M2A_TRACE_STAGE_FS) &&
-                            bb->slot < 31u) {
-                            uint32_t slot = ((bb->stage == M2A_TRACE_STAGE_FS)
-                                                 ? M2A_STAGE_BUF_UBO_BASE_FS
-                                                 : M2A_STAGE_BUF_UBO_BASE_VS) +
-                                            bb->slot;
+                        if (bb->stage == stage_sets[si].trace_stage && bb->slot < 31u) {
+                            uint32_t slot = stage_sets[si].base + bb->slot;
                             if (slot < max_ubo_slot) {
                                 struct m2a_bo *bbo = (bb->inline_data_idx < tr.hdr->buffer_count)
                                                          ? bufs[bb->inline_data_idx].bo
@@ -1313,10 +1321,10 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    m2a_bo_sync_cache(set0_bo, 0ULL, tbl_bytes, M2A_CACHE_CLEAN);
-                    a7xx_render_bind_bindless(enc, M2A_BINDLESS_SET_STAGE_BUF,
-                                              set0_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
-                    m2a_bo_release(set0_bo);
+                    m2a_bo_sync_cache(set_bo, 0ULL, tbl_bytes, M2A_CACHE_CLEAN);
+                    a7xx_render_bind_bindless(enc, stage_sets[si].set_id,
+                                              set_bo, 0ULL, M2A_BINDLESS_DESCRIPTOR_64B);
+                    m2a_bo_release(set_bo);
                 }
             }
 

@@ -89,6 +89,7 @@ void dispatch_release(void *object);
 void dispatch_retain(void *object);
 
 uint32_t IOSurfaceGetID(IOSurfaceRef buffer);
+uint32_t IOSurfaceGetSeed(IOSurfaceRef buffer);
 size_t IOSurfaceGetAllocSize(IOSurfaceRef buffer);
 size_t IOSurfaceGetWidth(IOSurfaceRef buffer);
 size_t IOSurfaceGetHeight(IOSurfaceRef buffer);
@@ -379,6 +380,7 @@ enum {
     MTLTextureType2DArray    = 3,
     MTLTextureType2DMultisample = 4,
     MTLTextureTypeCube       = 5,
+    MTLTextureTypeCubeArray  = 6,
     MTLTextureType3D         = 7,
     MTLTextureType2DMultisampleArray = 8,
     MTLPixelFormatInvalid    = 0,
@@ -433,6 +435,7 @@ enum {
     MTLTextureUsageShaderRead = 1,
     MTLTextureUsageShaderWrite = 2,
     MTLTextureUsageRenderTarget = 4,
+    MTLTextureUsagePixelFormatView = 16,
     MTLTextureCompressionTypeLossless = 0,
     MTLFunctionTypeVertex    = 1,
     MTLFunctionTypeFragment  = 2,
@@ -583,6 +586,9 @@ enum {
     MTLDataTypeBool2   = 54,
     MTLDataTypeBool3   = 55,
     MTLDataTypeBool4   = 56,
+    MTLDataTypeTexture = 58,
+    MTLDataTypeSampler = 59,
+    MTLDataTypePointer = 60,
 };
 
 enum {
@@ -1078,6 +1084,50 @@ enum {
 @interface MTLStitchedLibraryDescriptor : NSObject
 @property (nonatomic, copy) NSArray *functionGraphs;
 @property (nonatomic, copy) NSArray *functions;
+@end
+
+@interface MTLArgumentDescriptor : NSObject
++ (MTLArgumentDescriptor *)argumentDescriptor;
+@property (nonatomic) MTLDataType dataType;
+@property (nonatomic) NSUInteger index;
+@property (nonatomic) NSUInteger arrayLength;
+@property (nonatomic) NSUInteger access;
+@property (nonatomic) MTLTextureType textureType;
+@property (nonatomic) NSUInteger constantBlockAlignment;
+@end
+
+@protocol MTLArgumentEncoder <NSObject>
+@property (readonly) id<MTLDevice> device;
+@property (copy) NSString *label;
+@property (readonly) NSUInteger encodedLength;
+@property (readonly) NSUInteger alignment;
+- (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer offset:(NSUInteger)offset;
+- (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer
+              startOffset:(NSUInteger)startOffset
+             arrayElement:(NSUInteger)arrayElement;
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setBuffers:(const id<MTLBuffer> *)buffers
+           offsets:(const NSUInteger *)offsets
+         withRange:(NSRange)range;
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
+- (void)setTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range;
+- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index;
+- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range;
+- (void *)constantDataAtIndex:(NSUInteger)index;
+- (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index;
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index;
+- (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> *)pipelines withRange:(NSRange)range;
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index;
+- (void)setComputePipelineStates:(const id<MTLComputePipelineState> *)pipelines withRange:(NSRange)range;
+- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index;
+- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> *)buffers withRange:(NSRange)range;
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atIndex:(NSUInteger)index;
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index;
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> *)visibleFunctionTables withRange:(NSRange)range;
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atIndex:(NSUInteger)index;
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> *)intersectionFunctionTables withRange:(NSRange)range;
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState atIndex:(NSUInteger)index;
+- (void)setDepthStencilStates:(const id<MTLDepthStencilState> *)depthStencilStates withRange:(NSRange)range;
 @end
 
 #endif /* __APPLE__ */

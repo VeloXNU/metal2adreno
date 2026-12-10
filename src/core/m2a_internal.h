@@ -20,6 +20,7 @@ struct m2a_bo_pool {
     uint64_t        hit_count;
     uint64_t        miss_count;
     uint64_t        evict_count;
+    uint64_t        lru_clock;
 };
 
 struct m2a_device {
@@ -53,6 +54,8 @@ struct m2a_device {
     struct m2a_cmdbuf              *retire_head;
     struct m2a_cmdbuf              *retire_tail;
     atomic_uint_fast64_t            commit_seq_gen;
+    _Atomic(struct m2a_bo *)        border_color_bo;
+    _Atomic(const struct a7xx_sysmem_clear3d *) clear3d;
 };
 
 struct m2a_queue {
@@ -61,6 +64,8 @@ struct m2a_queue {
     uint64_t             qid;
     uint32_t             priority;
     pthread_mutex_t      submit_lock;
+    pthread_mutex_t      vsc_lock;
+    struct m2a_bo       *vsc_bo;
     atomic_uint_fast64_t last_submitted_epoch;
     atomic_uint_fast32_t in_flight_count;
 };

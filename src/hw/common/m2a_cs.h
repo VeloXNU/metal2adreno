@@ -20,6 +20,8 @@ struct m2a_cs {
 };
 
 m2a_status_t m2a_cs_init(struct m2a_cs *cs, struct m2a_bo *bo);
+m2a_status_t m2a_cs_init_slice(struct m2a_cs *cs, struct m2a_bo *bo,
+                               uint64_t byte_offset, uint64_t cap_bytes);
 m2a_status_t m2a_cs_init_external(struct m2a_cs *cs, uint32_t *buf, uint32_t cap_dwords);
 void         m2a_cs_reset(struct m2a_cs *cs);
 

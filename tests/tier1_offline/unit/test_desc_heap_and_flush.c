@@ -250,8 +250,241 @@ static void test_w52_inline_cb_end_flush_single_ib(void) {
     m2a_fake_a750_destroy(fake_ctx);
 }
 
+static void test_p6i_transient_min_off_and_rollover(void) {
+    const struct m2a_transport_ops *fake_ops = NULL;
+    void *fake_ctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(NULL, &fake_ops, &fake_ctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(fake_ops, fake_ctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+
+    /* 1. Fresh slab pads initial offset to >= min_offset (2048), 64B-aligned. */
+    struct m2a_bo *bo1 = NULL, *bo2 = NULL, *bo3 = NULL;
+    uint64_t off1 = 0ULL, off2 = 0ULL, off3 = 0ULL;
+    void *ptr1 = NULL, *ptr2 = NULL, *ptr3 = NULL;
+    M2A_ASSERT(m2a_cmdbuf_alloc_transient_min_off(
+                   cb, 64ULL, 64ULL, 2048ULL,
+                   M2A_BO_DESC_HEAP | M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                   &bo1, &off1, &ptr1) == M2A_OK);
+    M2A_ASSERT(bo1 != NULL && ptr1 != NULL);
+    M2A_ASSERT(off1 >= 2048ULL && (off1 & 63ULL) == 0ULL);
+    M2A_ASSERT_EQ_U64(off1, 2048ULL);
+    memset(ptr1, 0xA5, 64u);
+
+    /* 2. Subsequent allocation on same slab packs densely without re-padding min_offset. */
+    M2A_ASSERT(m2a_cmdbuf_alloc_transient_min_off(
+                   cb, 64ULL, 64ULL, 2048ULL,
+                   M2A_BO_DESC_HEAP | M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                   &bo2, &off2, &ptr2) == M2A_OK);
+    M2A_ASSERT(bo2 == bo1);
+    M2A_ASSERT_EQ_U64(off2, off1 + 64ULL);
+    memset(ptr2, 0x5A, 64u);
+
+    /* 3. Rollover onto a new slab (> 512 KiB) pads the new slab to >= min_offset again. */
+    M2A_ASSERT(m2a_cmdbuf_alloc_transient_min_off(
+                   cb, 524288ULL, 64ULL, 2048ULL,
+                   M2A_BO_DESC_HEAP | M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                   &bo3, &off3, &ptr3) == M2A_OK);
+    M2A_ASSERT(bo3 != NULL && bo3 != bo1);
+    M2A_ASSERT(off3 >= 2048ULL && (off3 & 63ULL) == 0ULL);
+    M2A_ASSERT(off3 + 524288ULL <= bo3->logical_size);
+    memset(ptr3, 0x3C, 64u);
+
+    m2a_cmdbuf_release(cb);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fake_ctx);
+}
+
+static void test_async_ccu_clean_retains_wait_mem_writes(void) {
+    const struct m2a_transport_ops *fake_ops = NULL;
+    void *fake_ctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(NULL, &fake_ops, &fake_ctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(fake_ops, fake_ctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+    struct m2a_bo *bo_a = NULL, *bo_b = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_WRITE, false, &bo_a) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_WRITE, false, &bo_b) == M2A_OK);
+
+    struct m2a_flush_state *fst = m2a_cmdbuf_flush_state(cb);
+    M2A_ASSERT(fst != NULL && fst->arena != NULL);
+
+    /* Case 1: Pure SYSMEM CCU clean/inval (e.g. SYSMEM -> GMEM) does NOT inject M2A_WAIT_MEM_WRITES
+     * into unrelated live hazard bo_a (Turnip r74 single-WFI CCU->UCHE parity). */
+    m2a_flush_record_write(fst, bo_a, M2A_FLUSH_CCU_COLOR | M2A_INVAL_UCHE);
+    uint32_t dw1[64];
+    struct m2a_cs cs1;
+    M2A_ASSERT(m2a_cs_init_external(&cs1, dw1, 64u) == M2A_OK);
+    a7xx_hw_emit_flush(&cs1, fst, M2A_FLUSH_CCU_COLOR | M2A_INVAL_CCU_COLOR);
+    M2A_ASSERT_EQ_U64(fst->pending_flush_bits, 0ULL);
+    M2A_ASSERT((fst->hazard_write_union & M2A_WAIT_MEM_WRITES) == 0u);
+
+    uint32_t haz_ccu = m2a_flush_consume_read(fst, bo_a, M2A_INVAL_UCHE);
+    M2A_ASSERT_EQ_U64(haz_ccu, (uint64_t)M2A_INVAL_UCHE);
+
+    uint32_t dw1b[64];
+    struct m2a_cs cs1b;
+    M2A_ASSERT(m2a_cs_init_external(&cs1b, dw1b, 64u) == M2A_OK);
+    a7xx_hw_emit_flush(&cs1b, fst, haz_ccu);
+    uint32_t n1b = m2a_cs_dwords(&cs1b);
+    uint32_t inv1b_cnt = 0u, wmw1b_cnt = 0u, wfi1b_cnt = 0u;
+    for (uint32_t i = 0u; i < n1b; i++) {
+        uint32_t w = dw1b[i];
+        if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            i += (w & 0x7fu);
+        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            uint32_t cnt = w & 0x3fffu;
+            uint32_t op = (w >> 16) & 0x7fu;
+            if (op == M2A_CP_WAIT_FOR_IDLE) {
+                wfi1b_cnt++;
+            } else if (op == M2A_CP_WAIT_MEM_WRITES) {
+                wmw1b_cnt++;
+            } else if (op == M2A_CP_EVENT_WRITE7 && cnt >= 1u && (i + 1u) < n1b &&
+                       (dw1b[i + 1u] & 0xffu) == M2A_VGT_CCU_INVALIDATE_COLOR) {
+                inv1b_cnt++;
+            }
+            i += cnt;
+        }
+    }
+    M2A_ASSERT_EQ_U64(wmw1b_cnt, 0ULL);
+    M2A_ASSERT_EQ_U64(inv1b_cnt, 0ULL);
+    M2A_ASSERT_EQ_U64(wfi1b_cnt, 1ULL);
+
+    /* Case 2: Async UCHE clean without WAIT_FOR_IDLE / WAIT_MEM_WRITES still retains WAIT_MEM_WRITES. */
+    m2a_flush_record_write(fst, bo_b, M2A_FLUSH_UCHE | M2A_INVAL_UCHE);
+    uint32_t dw2[64];
+    struct m2a_cs cs2;
+    M2A_ASSERT(m2a_cs_init_external(&cs2, dw2, 64u) == M2A_OK);
+    a7xx_hw_emit_flush(&cs2, fst, M2A_FLUSH_UCHE);
+    M2A_ASSERT_EQ_U64(fst->pending_flush_bits, 0ULL);
+    M2A_ASSERT((fst->hazard_write_union & M2A_WAIT_MEM_WRITES) != 0u);
+
+    uint32_t haz = m2a_flush_consume_read(fst, bo_b, M2A_INVAL_UCHE);
+    M2A_ASSERT_EQ_U64(haz, (uint64_t)(M2A_WAIT_MEM_WRITES | M2A_INVAL_UCHE));
+
+    uint32_t dw3[64];
+    struct m2a_cs cs3;
+    M2A_ASSERT(m2a_cs_init_external(&cs3, dw3, 64u) == M2A_OK);
+    a7xx_hw_emit_flush(&cs3, fst, haz);
+    M2A_ASSERT_EQ_U64(fst->pending_flush_bits, 0ULL);
+
+    uint32_t n3 = m2a_cs_dwords(&cs3);
+    uint32_t wfi_idx = UINT32_MAX, wmw_idx = UINT32_MAX, inv_idx = UINT32_MAX;
+    for (uint32_t i = 0u; i < n3; i++) {
+        uint32_t w = dw3[i];
+        if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            i += (w & 0x7fu);
+        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            uint32_t cnt = w & 0x3fffu;
+            uint32_t op = (w >> 16) & 0x7fu;
+            if (op == M2A_CP_WAIT_FOR_IDLE && wfi_idx == UINT32_MAX) {
+                wfi_idx = i;
+            } else if (op == M2A_CP_WAIT_MEM_WRITES && wmw_idx == UINT32_MAX) {
+                wmw_idx = i;
+            } else if (op == M2A_CP_EVENT_WRITE7 && cnt >= 1u && (i + 1u) < n3 &&
+                       (dw3[i + 1u] & 0xffu) == M2A_VGT_CACHE_INVALIDATE7 &&
+                       inv_idx == UINT32_MAX) {
+                inv_idx = i;
+            }
+            i += cnt;
+        }
+    }
+    M2A_ASSERT(wfi_idx != UINT32_MAX);
+    M2A_ASSERT(wmw_idx != UINT32_MAX);
+    M2A_ASSERT(inv_idx != UINT32_MAX);
+    M2A_ASSERT(wfi_idx < inv_idx);
+    M2A_ASSERT(wmw_idx < inv_idx);
+
+    m2a_bo_release(bo_b);
+    m2a_bo_release(bo_a);
+    m2a_cmdbuf_release(cb);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fake_ctx);
+}
+
+static void test_t6_flush_union_recompute_and_ccu_clean_inval_clearing(void) {
+    const struct m2a_transport_ops *fake_ops = NULL;
+    void *fake_ctx = NULL;
+    M2A_ASSERT(m2a_fake_a750_create(NULL, &fake_ops, &fake_ctx) == M2A_OK);
+    struct m2a_device *dev = NULL;
+    M2A_ASSERT(m2a_device_create(fake_ops, fake_ctx, NULL, &dev) == M2A_OK);
+    struct m2a_queue *q = NULL;
+    M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
+    struct m2a_cmdbuf *cb = NULL;
+    M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
+
+    struct m2a_bo *bo_a = NULL, *bo_b = NULL, *bo_c = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_WRITE, false, &bo_a) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_WRITE, false, &bo_b) == M2A_OK);
+    M2A_ASSERT(m2a_bo_alloc(dev, 4096ULL, M2A_BO_GPU_READ_WRITE, false, &bo_c) == M2A_OK);
+
+    struct m2a_flush_state *fst = m2a_cmdbuf_flush_state(cb);
+    M2A_ASSERT(fst != NULL && fst->arena != NULL);
+
+    /* 1. Consuming bo_a recomputes hazard_write_union accurately while bo_b remains. */
+    m2a_flush_record_write(fst, bo_a, M2A_FLUSH_CCU_DEPTH | M2A_INVAL_UCHE);
+    m2a_flush_record_write(fst, bo_b, M2A_INVAL_UCHE);
+    M2A_ASSERT_EQ_U64(fst->hazard_write_union, (uint64_t)(M2A_FLUSH_CCU_DEPTH | M2A_INVAL_UCHE));
+
+    uint32_t haz_a = m2a_flush_consume_read(fst, bo_a, M2A_INVAL_UCHE);
+    M2A_ASSERT_EQ_U64(haz_a, (uint64_t)(M2A_FLUSH_CCU_DEPTH | M2A_INVAL_UCHE));
+    M2A_ASSERT_EQ_U64(fst->hazard_write_union, (uint64_t)M2A_INVAL_UCHE);
+
+    /* 2. consume_ccu_color_target unlinking non-coherent entry also recomputes union. */
+    m2a_flush_record_write(fst, bo_c, M2A_FLUSH_UCHE | M2A_INVAL_UCHE);
+    M2A_ASSERT_EQ_U64(fst->hazard_write_union, (uint64_t)(M2A_FLUSH_UCHE | M2A_INVAL_UCHE));
+    uint32_t haz_ccu_c = m2a_flush_consume_ccu_color_target(fst, bo_c);
+    M2A_ASSERT((haz_ccu_c & M2A_FLUSH_UCHE) != 0u);
+    M2A_ASSERT_EQ_U64(fst->hazard_write_union, (uint64_t)M2A_INVAL_UCHE);
+
+    /* Flush pending bits cleanly. */
+    uint32_t dw1[64];
+    struct m2a_cs cs1;
+    M2A_ASSERT(m2a_cs_init_external(&cs1, dw1, 64u) == M2A_OK);
+    a7xx_hw_emit_flush(&cs1, fst, 0u);
+    M2A_ASSERT_EQ_U64(fst->pending_flush_bits, 0ULL);
+    M2A_ASSERT(fst->hazards == NULL && fst->hazard_write_union == 0u);
+
+    /* 3. M2A_INVAL_CCU_COLOR | M2A_INVAL_UCHE clears M2A_FLUSH_CCU_COLOR on unrelated bo_c,
+     * so a subsequent read-only pass reading bo_c returns 0 (no redundant CCU_CLEAN + UCHE_INVAL). */
+    m2a_flush_record_write(fst, bo_c, M2A_FLUSH_CCU_COLOR | M2A_INVAL_UCHE);
+    uint32_t dw2[64];
+    struct m2a_cs cs2;
+    M2A_ASSERT(m2a_cs_init_external(&cs2, dw2, 64u) == M2A_OK);
+    a7xx_hw_emit_flush(&cs2, fst, M2A_INVAL_CCU_COLOR | M2A_INVAL_UCHE);
+    M2A_ASSERT(fst->hazards == NULL && fst->hazard_write_union == 0u);
+    M2A_ASSERT_EQ_U64(m2a_flush_consume_read(fst, bo_c, M2A_INVAL_UCHE), 0ULL);
+
+    /* 4. !arena fallback records to pending_flush_bits without stale hazard_write_union. */
+    struct m2a_flush_state no_arena_st;
+    m2a_flush_state_init(&no_arena_st, NULL);
+    m2a_flush_record_write(&no_arena_st, bo_a, M2A_FLUSH_CCU_COLOR | M2A_INVAL_UCHE);
+    M2A_ASSERT_EQ_U64(no_arena_st.hazard_write_union, 0ULL);
+    M2A_ASSERT_EQ_U64(no_arena_st.pending_flush_bits, (uint64_t)(M2A_FLUSH_CCU_COLOR | M2A_INVAL_UCHE));
+
+    m2a_bo_release(bo_c);
+    m2a_bo_release(bo_b);
+    m2a_bo_release(bo_a);
+    m2a_cmdbuf_release(cb);
+    m2a_queue_destroy(q);
+    m2a_device_destroy(dev);
+    m2a_fake_a750_destroy(fake_ctx);
+}
+
 void run_desc_heap_and_flush_tests(void) {
     M2A_RUN_TEST(test_desc_heap_never_moving_base_and_epoch_reclaim);
     M2A_RUN_TEST(test_per_cb_hazard_coalescing_and_thread_isolation);
     M2A_RUN_TEST(test_w52_inline_cb_end_flush_single_ib);
+    M2A_RUN_TEST(test_p6i_transient_min_off_and_rollover);
+    M2A_RUN_TEST(test_async_ccu_clean_retains_wait_mem_writes);
+    M2A_RUN_TEST(test_t6_flush_union_recompute_and_ccu_clean_inval_clearing);
 }

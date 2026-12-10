@@ -289,6 +289,43 @@ static inline void a7xx_emit_skip_ib2_enable_local(struct m2a_cs *cs, uint32_t v
     m2a_cs_emit(cs, val);
 }
 
+static inline void a7xx_emit_reg_test(struct m2a_cs *cs,
+                                      uint32_t reg_offset,
+                                      uint32_t bit,
+                                      bool skip_wfm) {
+    if (!m2a_cs_reserve(cs, 2u)) {
+        return;
+    }
+    uint32_t word0 = (reg_offset & 0x3ffffu) |
+                     ((bit & 0x1fu) << 20) |
+                     (skip_wfm ? (1u << 25) : 0u);
+    m2a_cs_pkt7(cs, M2A_CP_REG_TEST, 1u);
+    m2a_cs_emit(cs, word0);
+}
+
+static inline uint32_t *a7xx_emit_cond_reg_exec_pred_begin(struct m2a_cs *cs) {
+    if (!m2a_cs_reserve(cs, 3u)) {
+        return NULL;
+    }
+    m2a_cs_pkt7(cs, M2A_CP_COND_REG_EXEC, 2u);
+    m2a_cs_emit(cs, (1u << 28)); /* MODE = PRED_TEST (1), PRED_BIT = 0 */
+    uint32_t *dw_patch = cs->cur;
+    m2a_cs_emit(cs, 0u);
+    return dw_patch;
+}
+
+static inline void a7xx_emit_cond_reg_exec_end(struct m2a_cs *cs, uint32_t *dw_patch) {
+    if (!dw_patch || !cs || !cs->cur || cs->cur <= dw_patch) {
+        return;
+    }
+    uint32_t skipped = (uint32_t)(cs->cur - dw_patch - 1);
+    if (skipped > 0u) {
+        *dw_patch = (skipped & 0xffffffu);
+    } else {
+        cs->cur -= 3;
+    }
+}
+
 void a7xx_emit_sysmem_ccu_cntl(struct m2a_cs *cs, const struct m2a_chip_info *chip);
 void a7xx_hw_emit_init_hw(struct m2a_cs *cs, const struct m2a_chip_info *chip);
 void a7xx_hw_emit_border_color_base(struct m2a_cs *cs, uint64_t border_color_iova);

@@ -18,12 +18,13 @@ enum {
 enum m2a_a7xx_bindless_desc_size a7xx_bindless_set_desc_size(uint32_t set_idx) {
     /*
      * Bindless ABI layout:
-     *   Set 0: Stage UBO/SSBO/IBO (64 B)
-     *   Set 1: Bindless Buffers (64 B)
-     *   Set 2: 16 B inline/argument constants (16 B)
+     *   Set 0: VS/CS Stage UBO/SSBO/IBO (64 B)
+     *   Set 1: Direct Stage Textures (64 B)
+     *   Set 2: Direct Stage Samplers (16 B)
      *   Set 3: Global Texture Heap (64 B)
      *   Set 4: Global Sampler Heap (16 B)
      *   Set 5: Per-pass / extended descriptors (64 B)
+     *   Set 6: FS Stage UBO/SSBO/IBO (64 B)
      */
     switch (set_idx) {
         case 2u:
@@ -161,10 +162,18 @@ m2a_status_t a7xx_bindless_prepare_compute(struct m2a_cmdbuf *cb,
                 return st;
             }
             if (b->kind == M2A_BINDLESS_BUF_IBO_RW || b->kind == M2A_BINDLESS_BUF_RAW_64B) {
-                m2a_flush_record_write(m2a_cmdbuf_flush_state(cb), b->bo, M2A_FLUSH_UCHE);
+                m2a_flush_record_write(m2a_cmdbuf_flush_state(cb), b->bo,
+                                       M2A_FLUSH_UCHE | M2A_INVAL_UCHE);
             } else {
                 (void)m2a_flush_consume_read(m2a_cmdbuf_flush_state(cb), b->bo, M2A_INVAL_UCHE);
             }
+        }
+    }
+
+    if (disp->min_stage_buf_slots > 0u && out_set_iova[0] == 0ULL) {
+        has_bindings[0] = true;
+        if (max_slot[0] + 1u < disp->min_stage_buf_slots) {
+            max_slot[0] = disp->min_stage_buf_slots - 1u;
         }
     }
 

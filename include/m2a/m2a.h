@@ -170,15 +170,30 @@ struct m2a_hazard_entry {
 
 struct m2a_flush_state {
     uint32_t                 pending_flush_bits;
+    uint32_t                 hazard_write_union;
     uint32_t                 emitted_flush_count;
     struct m2a_hazard_entry *hazards;
     struct m2a_arena        *arena; /* Points to owning CB's exclusive arena */
+    uint8_t                  ccu_mode; /* 0=unknown, 1=sysmem, 2=gmem */
+    bool                     rp_static_emitted;
+    bool                     gpu_busy_no_wfi;
+    bool                     sysmem_regs_valid;
+    bool                     mrt_state_valid;
+    uint8_t                  last_mrt_mask;
+    bool                     last_has_ds;
+    bool                     lrz_clean;
+    uint8_t                  last_msaa_samples;
+    uint32_t                 last_gmem_ccu_offset;
+    uint32_t                 last_gmem_vpc_base;
+    uint32_t                 last_gmem_vpc_size;
 };
 
 void m2a_flush_state_init(struct m2a_flush_state *st, struct m2a_arena *arena);
 void m2a_flush_record_write(struct m2a_flush_state *st, const struct m2a_bo *bo, uint32_t write_bits);
 uint32_t m2a_flush_consume_read(struct m2a_flush_state *st, const struct m2a_bo *bo, uint32_t inval_bits);
+uint32_t m2a_flush_consume_ccu_color_target(struct m2a_flush_state *st, const struct m2a_bo *bo);
 uint32_t m2a_flush_collect_cb_end(struct m2a_flush_state *st);
+void m2a_flush_mark_emitted(struct m2a_flush_state *st, uint32_t mask);
 
 enum m2a_bindless_buf_kind {
     M2A_BINDLESS_BUF_UBO     = 0, /* 64-byte UBO slot (size in vec4s) */
@@ -231,6 +246,7 @@ struct m2a_compute_dispatch {
     bool                        uses_bindless_samp;
     uint32_t                    num_samp;
     uint32_t                    num_ibo;
+    uint32_t                    min_stage_buf_slots;
 
     /* Workgroup dimensions and dispatch grid */
     uint32_t                    local_size[3];
@@ -256,14 +272,14 @@ struct m2a_compute_dispatch {
     uint32_t                    pvtmem_per_fiber;
     uint32_t                    pvtmem_per_sp;
 
-    /* Buffer descriptors bound to Set 0..5 */
+    /* Buffer descriptors bound to Set 0..6 */
     const struct m2a_compute_buf_binding *bindings;
     uint32_t                    binding_count;
 
     /* Optional external global heaps (Set 3 / Set 4) or explicit set table IOVAs */
     struct m2a_desc_heap       *texture_heap;
     struct m2a_desc_heap       *sampler_heap;
-    uint64_t                    set_iova_override[6];
+    uint64_t                    set_iova_override[7];
 
     /* Optional GPU hardware ALWAYSON counter capture: uint64_t start (+0), end (+8) */
     struct m2a_bo              *timestamp_bo;
@@ -312,6 +328,15 @@ uint64_t     m2a_device_next_epoch(const struct m2a_device *dev);
 uint64_t     m2a_device_retired_epoch(const struct m2a_device *dev, uint32_t qslot);
 m2a_status_t m2a_device_wait_idle(struct m2a_device *dev);
 void         m2a_device_send_log_note(struct m2a_device *dev, const char *line);
+void         m2a_device_send_bb_seq_note(struct m2a_device *dev, uint32_t gen,
+                                         uint32_t comm, uint32_t done);
+struct a7xx_sysmem_clear3d;
+
+void         m2a_device_set_border_color_bo(struct m2a_device *dev, struct m2a_bo *bo);
+struct m2a_bo *m2a_device_border_color_bo(const struct m2a_device *dev);
+void         m2a_device_set_clear3d(struct m2a_device *dev, const struct a7xx_sysmem_clear3d *c3);
+const struct a7xx_sysmem_clear3d *m2a_device_clear3d(const struct m2a_device *dev);
+bool         m2a_device_bo_is_retired(const struct m2a_device *dev, const struct m2a_bo *bo);
 
 /* BO allocation, import, pool recycling, mapping & cache sync */
 m2a_status_t m2a_bo_alloc(struct m2a_device *dev, uint64_t logical_bytes, uint32_t flags,
@@ -324,6 +349,7 @@ void          *m2a_bo_cpu_map(struct m2a_bo *bo);
 void           m2a_bo_cpu_unmap(struct m2a_bo *bo);
 void           m2a_bo_sync_cache(struct m2a_bo *bo, uint64_t offset, uint64_t bytes, uint32_t dir);
 uint32_t       m2a_bo_pool_evict(struct m2a_device *dev, uint64_t target_free_bytes);
+uint32_t       m2a_bo_pool_evict_ex(struct m2a_device *dev, uint64_t target_free_bytes, bool stop_if_busy);
 uint32_t       m2a_bo_pool_drain_deferred(struct m2a_device *dev, bool force);
 void           m2a_bo_pool_get_stats(struct m2a_device *dev, struct m2a_bo_pool_stats *out);
 
@@ -387,12 +413,149 @@ void         m2a_desc_heap_sync_for_gpu(struct m2a_desc_heap *heap);
  * Queue, Command Buffer & Single Multiplexed m2a_retire_worker
  * -------------------------------------------------------------------------- */
 
+#define M2A_PROF_MAX_RPS          96u
+#define M2A_PROF_G24_OFFSET       (16ULL + (uint64_t)M2A_PROF_MAX_RPS * 16ULL)
+#define M2A_PROF_G24_TOTAL_BYTES  96ULL
+#define M2A_PROF_G8_OFFSET        (M2A_PROF_G24_OFFSET + M2A_PROF_G24_TOTAL_BYTES)
+#define M2A_PROF_G8_TOTAL_BYTES   96ULL
+#define M2A_PROF_TS_MAX_SAMPLES 1024u
+#define M2A_PROF_TS_LINE_MAX    115u
+
+/* 19.2 MHz CP_ALWAYS_ON_COUNTER (52.083 ns/tick = 5/96 us/tick) helpers. */
+static inline uint64_t m2a_aon_ticks_to_us(uint64_t ticks) {
+    return (ticks / 96ULL) * 5ULL + ((ticks % 96ULL) * 5ULL + 48ULL) / 96ULL;
+}
+
+static inline uint64_t m2a_aon_delta_us(uint64_t start_tick, uint64_t end_tick) {
+    if (start_tick == 0ULL || end_tick <= start_tick) {
+        return 0ULL;
+    }
+    return m2a_aon_ticks_to_us(end_tick - start_tick);
+}
+
+struct m2a_prof_rp_meta {
+    uint16_t fb_draws;
+    uint8_t  rt_flags;     /* bit0=ios, bit1=tiled(tm!=0), bit2=ubwc, bit3=load_op==LOAD, bit4=load_op==CLEAR */
+    uint8_t  top_draws;
+    uint16_t top_code_kb;
+    uint16_t top_kpx_d10;  /* tenths of Mpx = kpx / 100 */
+    char     top_fn[16];   /* NUL-terminated shader name */
+};
+
+struct m2a_prof_rp_record {
+    uint32_t width;
+    uint32_t height;
+    uint32_t nbins;
+    uint32_t draw_count;
+    uint32_t flush_count;
+    uint8_t  use_gmem;
+    uint8_t  pad[3];
+    uint64_t start_tick;
+    uint64_t end_tick;
+    struct m2a_prof_rp_meta meta;
+};
+
+struct m2a_prof_cb_result {
+    uint64_t                  cb_start_tick;
+    uint64_t                  cb_end_tick;
+    uint64_t                  gpu_hw_us;
+    uint32_t                  rp_count;
+    bool                      has_cb_ts;
+    bool                      sampled_rps;
+    bool                      g24_valid;
+    bool                      g24_is_last_rp;
+    uint32_t                  g24_draws;
+    uint32_t                  g24_sbins;
+    uint32_t                  g24_edge_wfis;
+    uint64_t                  g24_ticks[9];
+    bool                      g8_valid;
+    bool                      g8_is_last_rp;
+    uint32_t                  g8_draws;
+    uint32_t                  g8_sbins;
+    uint32_t                  g8_edge_wfis;
+    uint64_t                  g8_ticks[9];
+    struct m2a_prof_rp_record rps[M2A_PROF_MAX_RPS];
+};
+
+struct m2a_prof_rp_sig {
+    uint32_t width;
+    uint32_t height;
+    uint32_t nbins;
+    uint32_t draw_count;
+    uint32_t flush_count;
+    uint8_t  use_gmem;
+    uint64_t max_us;
+};
+
+struct m2a_prof_ts_agg {
+    uint32_t               count;
+    uint32_t               sample_count;
+    uint64_t               sum_us;
+    uint32_t               max_us;
+    uint32_t               samples[M2A_PROF_TS_MAX_SAMPLES];
+    struct m2a_prof_rp_sig top_rps[3];
+    uint64_t               gmem_sum_us;
+    uint32_t               gmem_cnt;
+    struct m2a_prof_rp_sig top_g_rp;
+    uint64_t               sys_sum_us;
+    uint32_t               sys_cnt;
+    struct m2a_prof_rp_sig top_sys_rp;
+    uint32_t               g24_cnt;
+    uint32_t               g24_max_tot_us;
+    uint32_t               g24_pre_us;
+    uint32_t               g24_vsc_us;
+    uint32_t               g24_bin_us;
+    uint32_t               g24_drn_us;
+    uint32_t               g24_draws;
+    uint32_t               g24_sbins;
+    uint32_t               g24_ew;
+    uint32_t               g24_tload_us;
+    uint32_t               g24_tdraw_us;
+    uint32_t               g24_tstore_us;
+    uint32_t               g8_cnt;
+    uint32_t               g8_max_tot_us;
+    uint32_t               g8_pre_us;
+    uint32_t               g8_vsc_us;
+    uint32_t               g8_bin_us;
+    uint32_t               g8_drn_us;
+    uint32_t               g8_draws;
+    uint32_t               g8_sbins;
+    uint32_t               g8_ew;
+    uint32_t               g8_tload_us;
+    uint32_t               g8_tdraw_us;
+    uint32_t               g8_tstore_us;
+    uint32_t               max_cb_us;
+    uint32_t               max_cb_g24_cnt;
+    uint32_t               max_cb_g24_us;
+    uint32_t               max_cb_g_cnt;
+    uint32_t               max_cb_g_us;
+    uint32_t               max_cb_s_cnt;
+    uint32_t               max_cb_s_us;
+    uint32_t               max_cb_g24_list_cnt;
+    uint32_t               max_cb_g24_draws[4];
+    uint32_t               max_cb_g24_rp_us[4];
+    struct m2a_prof_rp_meta max_cb_g24_meta[4];
+    uint32_t               max_cb_g8_list_cnt;
+    uint32_t               max_cb_g8_draws[6];
+    uint32_t               max_cb_g8_rp_us[6];
+    struct m2a_prof_rp_meta max_cb_g8_meta[6];
+    uint32_t               max_cb_sm_draws[2];
+    uint32_t               max_cb_sm_rp_us[2];
+    uint32_t               g24_max_rp_us;
+    uint32_t               g24_max_rp_draws;
+    struct m2a_prof_rp_meta g24_max_rp_meta;
+    uint32_t               g8_max_rp_us;
+    uint32_t               g8_max_rp_draws;
+    struct m2a_prof_rp_meta g8_max_rp_meta;
+};
+
 struct m2a_completion_event {
-    uint64_t     commit_seq;
-    uint64_t     epoch;
-    uint32_t     qslot;
-    m2a_status_t status;
-    void        *user_ctx;
+    uint64_t                          commit_seq;
+    uint64_t                          epoch;
+    uint32_t                          qslot;
+    m2a_status_t                      status;
+    void                             *user_ctx;
+    const struct m2a_prof_cb_result  *prof_ts;
 };
 
 typedef void (*m2a_completion_fn)(const struct m2a_completion_event *ev);
@@ -403,14 +566,41 @@ void         m2a_queue_destroy(struct m2a_queue *q);
 uint32_t     m2a_queue_slot(const struct m2a_queue *q);
 uint64_t     m2a_queue_id(const struct m2a_queue *q);
 m2a_status_t m2a_queue_wait_idle(struct m2a_queue *q);
+m2a_status_t m2a_queue_acquire_vsc_bo(struct m2a_queue *q, uint64_t min_bytes,
+                                      struct m2a_bo **out_bo);
+
+#define M2A_MAX_NATIVE_IBS 128u
+
+enum m2a_cs_slot {
+    M2A_CS_SLOT_PRIMARY = 0u,
+    M2A_CS_SLOT_STATE   = 1u,
+    M2A_CS_SLOT_DRAW    = 2u,
+    M2A_CS_SLOT_COUNT   = 3u,
+};
 
 m2a_status_t m2a_cmdbuf_begin(struct m2a_queue *q, struct m2a_cmdbuf **out_cb);
 struct m2a_device      *m2a_cmdbuf_device(struct m2a_cmdbuf *cb);
+struct m2a_queue       *m2a_cmdbuf_queue(const struct m2a_cmdbuf *cb);
 struct m2a_arena       *m2a_cmdbuf_arena(struct m2a_cmdbuf *cb);
 struct m2a_flush_state *m2a_cmdbuf_flush_state(struct m2a_cmdbuf *cb);
 uint32_t                m2a_cmdbuf_ib_count(const struct m2a_cmdbuf *cb);
 uint32_t                m2a_cmdbuf_total_dwords(const struct m2a_cmdbuf *cb);
 m2a_status_t m2a_cmdbuf_add_ib(struct m2a_cmdbuf *cb, struct m2a_bo *cs_bo, uint32_t dwords);
+m2a_status_t m2a_cmdbuf_add_ib_range(struct m2a_cmdbuf *cb,
+                                     struct m2a_bo *cs_bo,
+                                     uint64_t byte_offset,
+                                     uint32_t dwords);
+m2a_status_t m2a_cmdbuf_cs_acquire(struct m2a_cmdbuf *cb,
+                                   uint32_t slot,
+                                   uint64_t min_bytes,
+                                   struct m2a_bo **out_bo,
+                                   uint64_t *out_offset,
+                                   uint64_t *out_cap_bytes);
+void         m2a_cmdbuf_cs_advance(struct m2a_cmdbuf *cb,
+                                   uint32_t slot,
+                                   struct m2a_bo *bo,
+                                   uint64_t start_offset,
+                                   uint64_t used_bytes);
 bool         m2a_cmdbuf_try_append_last_ib(struct m2a_cmdbuf *cb,
                                            const uint32_t *dwords,
                                            uint32_t dw_count);
@@ -437,6 +627,14 @@ m2a_status_t m2a_cmdbuf_alloc_transient(struct m2a_cmdbuf *cb,
                                         struct m2a_bo **out_bo,
                                         uint64_t *out_offset,
                                         void **out_cpu_ptr);
+m2a_status_t m2a_cmdbuf_alloc_transient_min_off(struct m2a_cmdbuf *cb,
+                                                uint64_t bytes,
+                                                uint64_t align,
+                                                uint64_t min_offset,
+                                                uint32_t bo_flags,
+                                                struct m2a_bo **out_bo,
+                                                uint64_t *out_offset,
+                                                void **out_cpu_ptr);
 
 m2a_status_t m2a_cmdbuf_use_residency(struct m2a_cmdbuf *cb, struct m2a_residency_set *rs);
 m2a_status_t m2a_cmdbuf_use_desc_heap(struct m2a_cmdbuf *cb, struct m2a_desc_heap *heap);
@@ -450,7 +648,55 @@ m2a_status_t m2a_cmdbuf_set_pre_commit(struct m2a_cmdbuf *cb, m2a_cb_pre_commit_
 /* Submits CB to GPU; ownership transfers to retire worker on success (caller may wait/release handle). */
 m2a_status_t m2a_cmdbuf_commit(struct m2a_cmdbuf *cb, uint64_t *out_epoch);
 m2a_status_t m2a_cmdbuf_wait_completed(struct m2a_cmdbuf *cb, uint64_t timeout_ns);
+bool         m2a_cmdbuf_did_coalesce(const struct m2a_cmdbuf *cb);
+uint64_t     m2a_cmdbuf_last_submit_ioctl_ns(const struct m2a_cmdbuf *cb);
 void         m2a_cmdbuf_release(struct m2a_cmdbuf *cb);
+
+/* Non-WFI hardware profiling timestamps (CB start/end + sampled RP ticks). */
+m2a_status_t m2a_cmdbuf_prof_enable(struct m2a_cmdbuf *cb, bool sample_rps);
+bool         m2a_cmdbuf_prof_is_enabled(const struct m2a_cmdbuf *cb);
+bool         m2a_cmdbuf_prof_is_started(const struct m2a_cmdbuf *cb);
+uint64_t     m2a_cmdbuf_prof_ensure_started(struct m2a_cmdbuf *cb);
+void         m2a_cmdbuf_prof_set_end_dwords(struct m2a_cmdbuf *cb, const uint32_t dw[4]);
+uint64_t     m2a_cmdbuf_prof_rp_begin(struct m2a_cmdbuf *cb, uint32_t width, uint32_t height,
+                                      uint32_t start_flushes);
+void         m2a_cmdbuf_prof_rp_set_meta(struct m2a_cmdbuf *cb, const struct m2a_prof_rp_meta *meta);
+uint64_t     m2a_cmdbuf_prof_active_rp_iova(const struct m2a_cmdbuf *cb);
+uint64_t     m2a_cmdbuf_prof_rp_end(struct m2a_cmdbuf *cb, bool use_gmem, uint32_t nbins,
+                                    uint32_t draw_count, uint32_t end_flushes);
+void         m2a_cmdbuf_prof_rp_cancel(struct m2a_cmdbuf *cb);
+uint64_t     m2a_cmdbuf_prof_g24_begin(struct m2a_cmdbuf *cb, uint32_t draws, uint32_t sbins);
+void         m2a_cmdbuf_prof_g24_set_ew(struct m2a_cmdbuf *cb, uint32_t edge_wfis);
+uint64_t     m2a_cmdbuf_prof_g8_begin(struct m2a_cmdbuf *cb, uint32_t draws, uint32_t sbins);
+void         m2a_cmdbuf_prof_g8_set_ew(struct m2a_cmdbuf *cb, uint32_t edge_wfis);
+bool         m2a_cmdbuf_prof_get_result(const struct m2a_cmdbuf *cb, struct m2a_prof_cb_result *out);
+
+void         m2a_prof_ts_agg_record(struct m2a_prof_ts_agg *agg,
+                                    const struct m2a_prof_cb_result *res);
+bool         m2a_prof_ts_agg_snapshot_and_format(struct m2a_prof_ts_agg *agg,
+                                                 char *out, size_t out_cap);
+void         m2a_prof_ts_global_record(const struct m2a_prof_cb_result *res);
+bool         m2a_prof_ts_global_snapshot_and_format(char *out, size_t out_cap);
+bool         m2a_prof_ts_global_snapshot_and_format_ex(char *rp_out, size_t rp_cap,
+                                                        char *g24_out, size_t g24_cap,
+                                                        char *split_out, size_t split_cap);
+bool         m2a_prof_ts_global_snapshot_and_format_v2(char *rp_out, size_t rp_cap,
+                                                        char *g24_out, size_t g24_cap,
+                                                        char *g8_out, size_t g8_cap,
+                                                        char *split_out, size_t split_cap,
+                                                        char *cb_g24_out, size_t cb_g24_cap,
+                                                        char *cb_g8_out, size_t cb_g8_cap);
+bool         m2a_prof_ts_global_snapshot_and_format_v3(char *rp_out, size_t rp_cap,
+                                                        char *g24_out, size_t g24_cap,
+                                                        char *g8_out, size_t g8_cap,
+                                                        char *split_out, size_t split_cap,
+                                                        char *cb_g24_out, size_t cb_g24_cap,
+                                                        char *cb_g8_out, size_t cb_g8_cap,
+                                                        char *g24_meta_out, size_t g24_meta_cap,
+                                                        char *g8_meta_out, size_t g8_meta_cap);
+
+void         a7xx_emit_prof_timestamp_no_wfi(struct m2a_cs *cs, uint64_t dst_iova);
+void         a7xx_prof_emit_cb_start(struct m2a_cmdbuf *cb);
 
 /* Unwrap a universal 0xCAFEBABE fat archive or 0xfeedfacf Mach-O wrapper to its "MTLB" slice. */
 bool         m2a_unwrap_fat_metallib_slice(const void *data,

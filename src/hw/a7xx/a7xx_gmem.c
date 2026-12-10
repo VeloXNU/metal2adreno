@@ -278,7 +278,7 @@ m2a_status_t a7xx_gmem_partition(const struct m2a_chip_info *chip,
         return M2A_ERR_NO_MEM;
     }
 
-    if (force_multi_bin) {
+    if (force_multi_bin && best_bins <= 2u) {
         if (best_nx == 1u && best_w > tile_align_w) {
             best_w = gmem_align_up(gmem_div_ceil(best_w, 2u), tile_align_w);
             best_nx = gmem_div_ceil(fb_width, best_w);

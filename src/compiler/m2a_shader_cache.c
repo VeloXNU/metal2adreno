@@ -12,7 +12,7 @@
 #include "util/blake3/blake3.h"
 
 #define M2A_CACHE_MAGIC           0x3241434Du /* "M2AC" */
-#define M2A_CACHE_FORMAT_VER      6u
+#define M2A_CACHE_FORMAT_VER      7u
 #define M2A_CACHE_MAX_ENTRY_BYTES (16u * 1024u * 1024u)
 
 struct m2a_cache_hdr {
@@ -34,6 +34,7 @@ struct m2a_cache_hdr {
     uint32_t full_regs;
     uint32_t half_regs;
     uint32_t flags;
+    uint32_t fbfetch_mrt_mask;
     uint32_t local_size[3];
 
     uint32_t num_ubos;
@@ -317,6 +318,7 @@ m2a_shader_cache_serialize(const struct m2a_shader_bin *bin,
     hdr.full_regs          = bin->full_regs;
     hdr.half_regs          = bin->half_regs;
     hdr.flags              = pack_flags(bin);
+    hdr.fbfetch_mrt_mask   = bin->fbfetch_mrt_mask;
     hdr.local_size[0]      = bin->local_size[0];
     hdr.local_size[1]      = bin->local_size[1];
     hdr.local_size[2]      = bin->local_size[2];
@@ -491,6 +493,10 @@ m2a_shader_cache_deserialize(const void *buf,
     bin->num_samplers       = hdr.num_samplers;
     bin->early_preamble       = (hdr.flags & M2A_CACHE_FLAG_EARLY_PREAMBLE) != 0u;
     bin->uses_fbfetch         = (hdr.flags & M2A_CACHE_FLAG_USES_FBFETCH) != 0u;
+    bin->fbfetch_mrt_mask     = (uint8_t)(hdr.fbfetch_mrt_mask & 0xffu);
+    if (bin->uses_fbfetch && bin->fbfetch_mrt_mask == 0u) {
+        bin->fbfetch_mrt_mask = 0xffu;
+    }
     bin->dual_src_blend       = (hdr.flags & M2A_CACHE_FLAG_DUAL_SRC_BLEND) != 0u;
     bin->writes_pos           = (hdr.flags & M2A_CACHE_FLAG_WRITES_POS) != 0u;
     bin->writes_smask         = (hdr.flags & M2A_CACHE_FLAG_WRITES_SMASK) != 0u;
@@ -571,30 +577,25 @@ m2a_shader_cache_deserialize(const void *buf,
     return M2A_OK;
 }
 
-m2a_status_t
-m2a_shader_cache_lookup(const char *cache_dir,
-                        const uint8_t key_digest[32],
-                        uint32_t expected_gpu_id,
-                        uint32_t expected_chip_id,
-                        uint32_t expected_abi_version,
-                        const struct m2a_hw_limits *hw_limits,
-                        struct m2a_shader_bin **out_bin)
+static m2a_status_t
+read_secure_cache_file(const char *cache_dir,
+                       const char *filename,
+                       size_t min_bytes,
+                       size_t max_bytes,
+                       uint8_t **out_buf,
+                       size_t *out_len)
 {
-    if (!cache_dir || !key_digest || !hw_limits || !out_bin) {
+    if (!cache_dir || !filename || !out_buf || !out_len || min_bytes > max_bytes) {
         return M2A_ERR_INVALID_ARG;
     }
-    *out_bin = NULL;
+    *out_buf = NULL;
+    *out_len = 0u;
 
     int dir_fd = -1;
     m2a_status_t st = open_secure_cache_dir(cache_dir, &dir_fd);
     if (st != M2A_OK) {
         return st;
     }
-
-    char hex[65];
-    char filename[80];
-    format_digest_hex(key_digest, hex);
-    (void)snprintf(filename, sizeof(filename), "%s.m2ac", hex);
 
     int fd = openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     close(dir_fd);
@@ -614,8 +615,9 @@ m2a_shader_cache_lookup(const char *cache_dir,
         return M2A_ERR_BAD_HANDLE;
     }
 
-    if (fst.st_size < (off_t)sizeof(struct m2a_cache_hdr) ||
-        (uint64_t)fst.st_size > M2A_CACHE_MAX_ENTRY_BYTES) {
+    if (fst.st_size < 0 ||
+        (uint64_t)fst.st_size < (uint64_t)min_bytes ||
+        (uint64_t)fst.st_size > (uint64_t)max_bytes) {
         close(fd);
         return M2A_ERR_BOUNDS;
     }
@@ -635,6 +637,91 @@ m2a_shader_cache_lookup(const char *cache_dir,
     }
     memcpy(priv, mapped, file_len);
     (void)munmap(mapped, file_len);
+
+    *out_buf = priv;
+    *out_len = file_len;
+    return M2A_OK;
+}
+
+static m2a_status_t
+atomic_write_cache_file(const char *cache_dir,
+                       const char *final_name,
+                       const char *tmp_name,
+                       const void *blob,
+                       size_t blob_len)
+{
+    if (!cache_dir || !final_name || !tmp_name || !blob || blob_len == 0u) {
+        return M2A_ERR_INVALID_ARG;
+    }
+
+    int dir_fd = -1;
+    m2a_status_t st = open_secure_cache_dir(cache_dir, &dir_fd);
+    if (st != M2A_OK) {
+        return (st == M2A_ERR_UNSUPPORTED) ? M2A_OK : st;
+    }
+
+    (void)unlinkat(dir_fd, tmp_name, 0);
+    int fd = openat(dir_fd, tmp_name,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    0600);
+    if (fd < 0) {
+        int err = errno;
+        close(dir_fd);
+        return is_sandbox_deny_errno(err) ? M2A_OK : M2A_ERR_IO;
+    }
+
+    st = write_all_fd(fd, blob, blob_len);
+    if (st == M2A_OK && fsync(fd) != 0) {
+        st = M2A_ERR_IO;
+    }
+    if (close(fd) != 0 && st == M2A_OK) {
+        st = M2A_ERR_IO;
+    }
+    if (st != M2A_OK) {
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        close(dir_fd);
+        return st;
+    }
+
+    if (renameat(dir_fd, tmp_name, dir_fd, final_name) != 0) {
+        int err = errno;
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        close(dir_fd);
+        return is_sandbox_deny_errno(err) ? M2A_OK : M2A_ERR_IO;
+    }
+    (void)fsync(dir_fd);
+    close(dir_fd);
+    return M2A_OK;
+}
+
+m2a_status_t
+m2a_shader_cache_lookup(const char *cache_dir,
+                        const uint8_t key_digest[32],
+                        uint32_t expected_gpu_id,
+                        uint32_t expected_chip_id,
+                        uint32_t expected_abi_version,
+                        const struct m2a_hw_limits *hw_limits,
+                        struct m2a_shader_bin **out_bin)
+{
+    if (!cache_dir || !key_digest || !hw_limits || !out_bin) {
+        return M2A_ERR_INVALID_ARG;
+    }
+    *out_bin = NULL;
+
+    char hex[65];
+    char filename[80];
+    format_digest_hex(key_digest, hex);
+    (void)snprintf(filename, sizeof(filename), "%s.m2ac", hex);
+
+    uint8_t *priv = NULL;
+    size_t file_len = 0u;
+    m2a_status_t st = read_secure_cache_file(cache_dir, filename,
+                                             sizeof(struct m2a_cache_hdr),
+                                             M2A_CACHE_MAX_ENTRY_BYTES,
+                                             &priv, &file_len);
+    if (st != M2A_OK) {
+        return st;
+    }
 
     st = m2a_shader_cache_deserialize(priv, file_len, expected_gpu_id,
                                       expected_chip_id, expected_abi_version,
@@ -660,13 +747,6 @@ m2a_shader_cache_store(const char *cache_dir,
         return st;
     }
 
-    int dir_fd = -1;
-    st = open_secure_cache_dir(cache_dir, &dir_fd);
-    if (st != M2A_OK) {
-        free(blob);
-        return (st == M2A_ERR_UNSUPPORTED) ? M2A_OK : st;
-    }
-
     char hex[65];
     char final_name[80];
     char tmp_name[112];
@@ -674,38 +754,538 @@ m2a_shader_cache_store(const char *cache_dir,
     (void)snprintf(final_name, sizeof(final_name), "%s.m2ac", hex);
     (void)snprintf(tmp_name, sizeof(tmp_name), ".tmp.%s.%ld.m2ac", hex, (long)getpid());
 
-    (void)unlinkat(dir_fd, tmp_name, 0);
-    int fd = openat(dir_fd, tmp_name,
-                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                    0600);
-    if (fd < 0) {
-        int err = errno;
-        free(blob);
-        close(dir_fd);
-        return is_sandbox_deny_errno(err) ? M2A_OK : M2A_ERR_IO;
+    st = atomic_write_cache_file(cache_dir, final_name, tmp_name, blob, blob_len);
+    free(blob);
+    return st;
+}
+
+/* --------------------------------------------------------------------------
+ * Persistent Negative Shader Compile Cache (<hex_hash>.fail)
+ * -------------------------------------------------------------------------- */
+
+#define M2A_NEG_CACHE_FORMAT_VER 1u
+
+struct m2a_neg_cache_entry {
+    uint32_t magic;
+    uint32_t format_ver;
+    uint32_t abi_version;
+    uint32_t gpu_id;
+    uint32_t chip_id;
+    int32_t  fail_status;
+    char     fn_name[64];
+    char     err_msg[128];
+    uint8_t  blake3_256[32];
+};
+
+_Static_assert(sizeof(struct m2a_neg_cache_entry) == 248u,
+               "m2a_neg_cache_entry must be 248 bytes");
+
+static void
+copy_bounded_str(char *dst, size_t dst_cap, const char *src)
+{
+    if (!dst || dst_cap == 0u) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t max_copy = dst_cap - 1u;
+    size_t len = strnlen(src, max_copy);
+    if (len > 0u) {
+        memcpy(dst, src, len);
+    }
+    dst[len] = '\0';
+}
+
+static bool
+is_cacheable_fail_status(int32_t fail_status)
+{
+    return fail_status != M2A_OK &&
+           fail_status != M2A_ERR_NO_MEM &&
+           fail_status != M2A_ERR_IO;
+}
+
+static void
+compute_neg_entry_blake3(const struct m2a_neg_cache_entry *entry,
+                         uint8_t out_digest[32])
+{
+    struct m2a_neg_cache_entry zeroed = *entry;
+    memset(zeroed.blake3_256, 0, sizeof(zeroed.blake3_256));
+
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    blake3_hasher_update(&hasher, &zeroed, sizeof(zeroed));
+    blake3_hasher_finalize(&hasher, out_digest, 32u);
+}
+
+m2a_status_t
+m2a_shader_cache_store_fail(const char *cache_dir,
+                            const uint8_t hash[32],
+                            uint32_t gpu_id,
+                            uint32_t chip_id,
+                            uint32_t abi_version,
+                            int32_t fail_status,
+                            const char *fn_name,
+                            const char *err_msg)
+{
+    if (!cache_dir || !hash || !is_cacheable_fail_status(fail_status)) {
+        return M2A_ERR_INVALID_ARG;
     }
 
-    st = write_all_fd(fd, blob, blob_len);
-    free(blob);
-    if (st == M2A_OK && fsync(fd) != 0) {
-        st = M2A_ERR_IO;
+    struct m2a_neg_cache_entry entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.magic       = M2A_NEG_CACHE_MAGIC;
+    entry.format_ver  = M2A_NEG_CACHE_FORMAT_VER;
+    entry.abi_version = abi_version;
+    entry.gpu_id      = gpu_id;
+    entry.chip_id     = chip_id;
+    entry.fail_status = fail_status;
+    copy_bounded_str(entry.fn_name, sizeof(entry.fn_name), fn_name);
+    copy_bounded_str(entry.err_msg, sizeof(entry.err_msg), err_msg);
+    compute_neg_entry_blake3(&entry, entry.blake3_256);
+
+    char hex[65];
+    char final_name[80];
+    char tmp_name[112];
+    format_digest_hex(hash, hex);
+    (void)snprintf(final_name, sizeof(final_name), "%s.fail", hex);
+    (void)snprintf(tmp_name, sizeof(tmp_name), ".tmp.%s.%ld.fail", hex, (long)getpid());
+
+    return atomic_write_cache_file(cache_dir, final_name, tmp_name, &entry, sizeof(entry));
+}
+
+m2a_status_t
+m2a_shader_cache_lookup_fail(const char *cache_dir,
+                             const uint8_t hash[32],
+                             uint32_t gpu_id,
+                             uint32_t chip_id,
+                             uint32_t abi_version,
+                             int32_t *out_fail_status,
+                             char *out_fn_name,
+                             size_t fn_cap,
+                             char *out_err_msg,
+                             size_t err_cap)
+{
+    if (!cache_dir || !hash || !out_fail_status ||
+        (!out_fn_name && fn_cap > 0u) ||
+        (!out_err_msg && err_cap > 0u)) {
+        return M2A_ERR_INVALID_ARG;
     }
-    if (close(fd) != 0 && st == M2A_OK) {
-        st = M2A_ERR_IO;
+    *out_fail_status = 0;
+    if (out_fn_name && fn_cap > 0u) {
+        out_fn_name[0] = '\0';
     }
+    if (out_err_msg && err_cap > 0u) {
+        out_err_msg[0] = '\0';
+    }
+
+    char hex[65];
+    char filename[80];
+    format_digest_hex(hash, hex);
+    (void)snprintf(filename, sizeof(filename), "%s.fail", hex);
+
+    uint8_t *priv = NULL;
+    size_t file_len = 0u;
+    m2a_status_t st = read_secure_cache_file(cache_dir, filename,
+                                             sizeof(struct m2a_neg_cache_entry),
+                                             sizeof(struct m2a_neg_cache_entry),
+                                             &priv, &file_len);
     if (st != M2A_OK) {
-        (void)unlinkat(dir_fd, tmp_name, 0);
-        close(dir_fd);
         return st;
     }
 
-    if (renameat(dir_fd, tmp_name, dir_fd, final_name) != 0) {
-        int err = errno;
-        (void)unlinkat(dir_fd, tmp_name, 0);
-        close(dir_fd);
-        return is_sandbox_deny_errno(err) ? M2A_OK : M2A_ERR_IO;
+    struct m2a_neg_cache_entry entry;
+    memcpy(&entry, priv, sizeof(entry));
+    free(priv);
+
+    if (entry.magic != M2A_NEG_CACHE_MAGIC ||
+        entry.format_ver != M2A_NEG_CACHE_FORMAT_VER ||
+        entry.abi_version != abi_version ||
+        entry.gpu_id != gpu_id ||
+        entry.chip_id != chip_id ||
+        !is_cacheable_fail_status(entry.fail_status)) {
+        return M2A_ERR_BAD_HANDLE;
     }
-    (void)fsync(dir_fd);
-    close(dir_fd);
+
+    uint8_t digest[32];
+    compute_neg_entry_blake3(&entry, digest);
+    if (!ct_digest_eq(digest, entry.blake3_256)) {
+        return M2A_ERR_BAD_HANDLE;
+    }
+
+    if (entry.fn_name[sizeof(entry.fn_name) - 1u] != '\0' ||
+        entry.err_msg[sizeof(entry.err_msg) - 1u] != '\0') {
+        return M2A_ERR_BAD_HANDLE;
+    }
+
+    *out_fail_status = entry.fail_status;
+    copy_bounded_str(out_fn_name, fn_cap, entry.fn_name);
+    copy_bounded_str(out_err_msg, err_cap, entry.err_msg);
     return M2A_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * Read-Only mmap'd Shader Prewarm Pack (M2APACK1)
+ * -------------------------------------------------------------------------- */
+
+#define M2A_PACK_FILE_MAGIC  "M2APACK1"
+#define M2A_PACK_FORMAT_VER  1u
+#define M2A_PACK_MAX_BYTES   (256ULL * 1024ULL * 1024ULL)
+#define M2A_PACK_MAX_ENTRIES 65536u
+
+struct m2a_pack_file_hdr {
+    char     magic[8];
+    uint32_t format_ver;
+    uint32_t abi_version;
+    uint32_t gpu_id;
+    uint32_t chip_id;
+    uint32_t entry_count;
+    uint32_t reserved;
+    uint64_t index_offset;
+    uint64_t total_bytes;
+    uint8_t  reserved2[16];
+};
+
+struct m2a_pack_index_entry {
+    uint8_t  digest[32];
+    uint64_t offset;
+    uint32_t size;
+    uint32_t reserved;
+};
+
+_Static_assert(sizeof(struct m2a_pack_file_hdr) == 64u, "m2a_pack_file_hdr must be 64 bytes");
+_Static_assert(sizeof(struct m2a_pack_index_entry) == 48u, "m2a_pack_index_entry must be 48 bytes");
+
+struct m2a_shader_pack {
+    uint8_t *mapped;
+    size_t   mapped_len;
+    uint32_t entry_count;
+    uint32_t gpu_id;
+    uint32_t chip_id;
+    uint32_t abi_version;
+    const struct m2a_pack_index_entry *index;
+};
+
+struct m2a_pack_sort_item {
+    uint32_t orig_idx;
+    uint8_t  digest[32];
+};
+
+static int
+cmp_pack_sort_item(const void *a, const void *b)
+{
+    const struct m2a_pack_sort_item *ia = (const struct m2a_pack_sort_item *)a;
+    const struct m2a_pack_sort_item *ib = (const struct m2a_pack_sort_item *)b;
+    int r = memcmp(ia->digest, ib->digest, 32u);
+    if (r != 0) {
+        return r;
+    }
+    return (ia->orig_idx < ib->orig_idx) ? -1 : (ia->orig_idx > ib->orig_idx ? 1 : 0);
+}
+
+static uint64_t
+pack_align8(uint64_t v)
+{
+    return (v + 7ULL) & ~7ULL;
+}
+
+m2a_status_t
+m2a_shader_pack_build_mem(uint32_t gpu_id,
+                          uint32_t chip_id,
+                          uint32_t abi_version,
+                          const struct m2a_shader_pack_input *entries,
+                          uint32_t entry_count,
+                          uint8_t **out_buf,
+                          size_t *out_len)
+{
+    if (!out_buf || !out_len || entry_count > M2A_PACK_MAX_ENTRIES ||
+        (entry_count > 0u && !entries)) {
+        return M2A_ERR_INVALID_ARG;
+    }
+    *out_buf = NULL;
+    *out_len = 0u;
+
+    for (uint32_t i = 0u; i < entry_count; i++) {
+        if (!entries[i].blob || entries[i].blob_len < sizeof(struct m2a_cache_hdr) ||
+            entries[i].blob_len > M2A_CACHE_MAX_ENTRY_BYTES) {
+            return M2A_ERR_INVALID_ARG;
+        }
+    }
+
+    struct m2a_pack_sort_item *sorted = NULL;
+    uint32_t unique_count = 0u;
+    if (entry_count > 0u) {
+        sorted = (struct m2a_pack_sort_item *)calloc(entry_count, sizeof(*sorted));
+        if (!sorted) {
+            return M2A_ERR_NO_MEM;
+        }
+        for (uint32_t i = 0u; i < entry_count; i++) {
+            sorted[i].orig_idx = i;
+            memcpy(sorted[i].digest, entries[i].digest, 32u);
+        }
+        qsort(sorted, entry_count, sizeof(*sorted), cmp_pack_sort_item);
+
+        for (uint32_t i = 0u; i < entry_count; i++) {
+            if (unique_count == 0u ||
+                memcmp(sorted[unique_count - 1u].digest, sorted[i].digest, 32u) != 0) {
+                sorted[unique_count++] = sorted[i];
+            }
+        }
+    }
+
+    uint64_t index_offset = sizeof(struct m2a_pack_file_hdr);
+    uint64_t data_offset = index_offset +
+                           (uint64_t)unique_count * (uint64_t)sizeof(struct m2a_pack_index_entry);
+    uint64_t cursor = pack_align8(data_offset);
+
+    for (uint32_t i = 0u; i < unique_count; i++) {
+        uint64_t sz = (uint64_t)entries[sorted[i].orig_idx].blob_len;
+        if (sz > M2A_PACK_MAX_BYTES || cursor > M2A_PACK_MAX_BYTES - sz) {
+            free(sorted);
+            return M2A_ERR_BOUNDS;
+        }
+        uint64_t end_off = cursor + sz;
+        uint64_t next_off = pack_align8(end_off);
+        if (next_off < end_off || next_off > M2A_PACK_MAX_BYTES) {
+            free(sorted);
+            return M2A_ERR_BOUNDS;
+        }
+        cursor = next_off;
+    }
+
+    if (cursor > SIZE_MAX) {
+        free(sorted);
+        return M2A_ERR_BOUNDS;
+    }
+
+    uint8_t *buf = (uint8_t *)calloc(1u, (size_t)cursor);
+    if (!buf) {
+        free(sorted);
+        return M2A_ERR_NO_MEM;
+    }
+
+    struct m2a_pack_file_hdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, M2A_PACK_FILE_MAGIC, 8u);
+    hdr.format_ver   = M2A_PACK_FORMAT_VER;
+    hdr.abi_version  = abi_version;
+    hdr.gpu_id       = gpu_id;
+    hdr.chip_id      = chip_id;
+    hdr.entry_count  = unique_count;
+    hdr.index_offset = index_offset;
+    hdr.total_bytes  = cursor;
+    memcpy(buf, &hdr, sizeof(hdr));
+
+    struct m2a_pack_index_entry *idx = (struct m2a_pack_index_entry *)(buf + index_offset);
+    uint64_t cur_off = pack_align8(data_offset);
+    for (uint32_t i = 0u; i < unique_count; i++) {
+        const struct m2a_shader_pack_input *in = &entries[sorted[i].orig_idx];
+        memcpy(idx[i].digest, in->digest, 32u);
+        idx[i].offset   = cur_off;
+        idx[i].size     = (uint32_t)in->blob_len;
+        idx[i].reserved = 0u;
+        memcpy(buf + cur_off, in->blob, in->blob_len);
+        cur_off = pack_align8(cur_off + (uint64_t)in->blob_len);
+    }
+
+    free(sorted);
+    *out_buf = buf;
+    *out_len = (size_t)cursor;
+    return M2A_OK;
+}
+
+m2a_status_t
+m2a_shader_pack_write_file(const char *path,
+                           uint32_t gpu_id,
+                           uint32_t chip_id,
+                           uint32_t abi_version,
+                           const struct m2a_shader_pack_input *entries,
+                           uint32_t entry_count)
+{
+    if (!path || path[0] == '\0') {
+        return M2A_ERR_INVALID_ARG;
+    }
+
+    uint8_t *buf = NULL;
+    size_t buf_len = 0u;
+    m2a_status_t st = m2a_shader_pack_build_mem(gpu_id, chip_id, abi_version,
+                                                entries, entry_count, &buf, &buf_len);
+    if (st != M2A_OK) {
+        return st;
+    }
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        free(buf);
+        return M2A_ERR_IO;
+    }
+
+    st = write_all_fd(fd, buf, buf_len);
+    free(buf);
+    if (close(fd) != 0 && st == M2A_OK) {
+        st = M2A_ERR_IO;
+    }
+    return st;
+}
+
+m2a_status_t
+m2a_shader_pack_open(const char *path,
+                     uint32_t expected_gpu_id,
+                     uint32_t expected_chip_id,
+                     uint32_t expected_abi_version,
+                     struct m2a_shader_pack **out_pack)
+{
+    if (!path || path[0] == '\0' || !out_pack) {
+        return M2A_ERR_INVALID_ARG;
+    }
+    *out_pack = NULL;
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return is_sandbox_deny_errno(errno) ? M2A_ERR_UNSUPPORTED : M2A_ERR_IO;
+    }
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
+        return M2A_ERR_BAD_HANDLE;
+    }
+    if (fst.st_size < (off_t)sizeof(struct m2a_pack_file_hdr) ||
+        (uint64_t)fst.st_size > M2A_PACK_MAX_BYTES) {
+        close(fd);
+        return M2A_ERR_BOUNDS;
+    }
+
+    size_t file_len = (size_t)fst.st_size;
+    void *mapped = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        return M2A_ERR_IO;
+    }
+
+    const uint8_t *base = (const uint8_t *)mapped;
+    struct m2a_pack_file_hdr hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+
+    if (memcmp(hdr.magic, M2A_PACK_FILE_MAGIC, 8u) != 0 ||
+        hdr.format_ver != M2A_PACK_FORMAT_VER ||
+        hdr.abi_version != expected_abi_version ||
+        hdr.gpu_id != expected_gpu_id ||
+        hdr.chip_id != expected_chip_id) {
+        (void)munmap(mapped, file_len);
+        return M2A_ERR_BAD_HANDLE;
+    }
+
+    if (hdr.entry_count > M2A_PACK_MAX_ENTRIES ||
+        hdr.total_bytes != (uint64_t)file_len ||
+        hdr.index_offset < sizeof(struct m2a_pack_file_hdr) ||
+        (hdr.index_offset & 7ULL) != 0ULL) {
+        (void)munmap(mapped, file_len);
+        return M2A_ERR_BOUNDS;
+    }
+
+    uint64_t index_bytes = (uint64_t)hdr.entry_count * (uint64_t)sizeof(struct m2a_pack_index_entry);
+    if (hdr.index_offset > (uint64_t)file_len - index_bytes) {
+        (void)munmap(mapped, file_len);
+        return M2A_ERR_BOUNDS;
+    }
+    uint64_t index_end = hdr.index_offset + index_bytes;
+
+    const struct m2a_pack_index_entry *idx =
+        (const struct m2a_pack_index_entry *)(base + hdr.index_offset);
+    for (uint32_t i = 0u; i < hdr.entry_count; i++) {
+        if (i > 0u && memcmp(idx[i - 1u].digest, idx[i].digest, 32u) >= 0) {
+            (void)munmap(mapped, file_len);
+            return M2A_ERR_BAD_HANDLE;
+        }
+        if (idx[i].size < sizeof(struct m2a_cache_hdr) ||
+            idx[i].size > M2A_CACHE_MAX_ENTRY_BYTES ||
+            idx[i].offset < index_end ||
+            idx[i].offset > (uint64_t)file_len - (uint64_t)idx[i].size) {
+            (void)munmap(mapped, file_len);
+            return M2A_ERR_BOUNDS;
+        }
+    }
+
+    struct m2a_shader_pack *pack = (struct m2a_shader_pack *)calloc(1u, sizeof(*pack));
+    if (!pack) {
+        (void)munmap(mapped, file_len);
+        return M2A_ERR_NO_MEM;
+    }
+    pack->mapped      = (uint8_t *)mapped;
+    pack->mapped_len  = file_len;
+    pack->entry_count = hdr.entry_count;
+    pack->gpu_id      = hdr.gpu_id;
+    pack->chip_id     = hdr.chip_id;
+    pack->abi_version = hdr.abi_version;
+    pack->index       = idx;
+    *out_pack = pack;
+    return M2A_OK;
+}
+
+void
+m2a_shader_pack_close(struct m2a_shader_pack *pack)
+{
+    if (!pack) {
+        return;
+    }
+    if (pack->mapped && pack->mapped_len > 0u) {
+        (void)munmap(pack->mapped, pack->mapped_len);
+    }
+    free(pack);
+}
+
+uint32_t
+m2a_shader_pack_count(const struct m2a_shader_pack *pack)
+{
+    return pack ? pack->entry_count : 0u;
+}
+
+m2a_status_t
+m2a_shader_pack_lookup(const struct m2a_shader_pack *pack,
+                       const uint8_t key_digest[32],
+                       uint32_t expected_gpu_id,
+                       uint32_t expected_chip_id,
+                       uint32_t expected_abi_version,
+                       const struct m2a_hw_limits *hw_limits,
+                       struct m2a_shader_bin **out_bin)
+{
+    if (!pack || !key_digest || !hw_limits || !out_bin) {
+        return M2A_ERR_INVALID_ARG;
+    }
+    *out_bin = NULL;
+    if (pack->gpu_id != expected_gpu_id ||
+        pack->chip_id != expected_chip_id ||
+        pack->abi_version != expected_abi_version) {
+        return M2A_ERR_BAD_HANDLE;
+    }
+    if (pack->entry_count == 0u || !pack->index || !pack->mapped) {
+        return M2A_ERR_IO;
+    }
+
+    uint32_t lo = 0u;
+    uint32_t hi = pack->entry_count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        int cmp = memcmp(key_digest, pack->index[mid].digest, 32u);
+        if (cmp == 0) {
+            uint64_t off = pack->index[mid].offset;
+            uint32_t sz = pack->index[mid].size;
+            if (off > (uint64_t)pack->mapped_len ||
+                (uint64_t)sz > (uint64_t)pack->mapped_len - off) {
+                return M2A_ERR_BOUNDS;
+            }
+            return m2a_shader_cache_deserialize(pack->mapped + off, sz,
+                                                expected_gpu_id, expected_chip_id,
+                                                expected_abi_version, hw_limits,
+                                                out_bin);
+        }
+        if (cmp < 0) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    return M2A_ERR_IO;
 }

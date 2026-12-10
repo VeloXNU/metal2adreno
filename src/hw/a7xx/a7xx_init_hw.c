@@ -4,15 +4,14 @@ void a7xx_emit_sysmem_ccu_cntl(struct m2a_cs *cs, const struct m2a_chip_info *ch
     if (!cs || !m2a_cs_reserve(cs, 16u)) {
         return;
     }
-    /* Configure Sysmem CCU partition inside GMEM (depth@0, color@half_gmem). */
+    /* Configure pipelined Sysmem CCU partition inside GMEM (depth@0, color@half_gmem).
+     * On A7XX, RB_CCU_CNTL2 is pipelined and needs only CCU clean/inval events (no WFI). */
     uint32_t gmem_sz = (chip && chip->gmem_bytes) ? chip->gmem_bytes : 0x300000u;
     uint32_t color_off = (gmem_sz >= 0x300000u) ? 0x180000u : (gmem_sz / 2u);
     uint32_t color_off_12 = (color_off >> 12) & 0x1ffu;
     uint32_t color_off_hi = (color_off >> 21) & 0x1u;
     uint32_t ccu_cntl2 = (color_off_hi << 2) | (color_off_12 << 23);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_CCU_CNTL2, ccu_cntl2);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_CCU_CNTL, (2u << 2) | (3u << 5));
-    a7xx_emit_wait_for_idle(cs);
 
     if (gmem_sz >= 0x300000u) {
         m2a_cs_write_reg32(cs, M2A_REG_A7XX_VPC_ATTR_BUF_SIZE_GMEM, 0x20000u);
@@ -25,7 +24,7 @@ void a7xx_hw_emit_init_hw(struct m2a_cs *cs, const struct m2a_chip_info *chip) {
     if (!cs || !chip) {
         return;
     }
-    if (!m2a_cs_reserve(cs, 192u)) {
+    if (!m2a_cs_reserve(cs, 256u)) {
         return;
     }
 
@@ -42,11 +41,15 @@ void a7xx_hw_emit_init_hw(struct m2a_cs *cs, const struct m2a_chip_info *chip) {
     a7xx_emit_wait_for_idle(cs);
 
     /* A750 magic/static registers (Turnip tu6_init_static_regs + a750 table) */
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_UCHE_CACHE_WAYS, 0u);
+    if (!chip->kernel_protected_regs) {
+        m2a_cs_write_reg32(cs, M2A_REG_A7XX_UCHE_CACHE_WAYS, 0u);
+    }
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_UCHE_UNKNOWN_0E10, 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_UCHE_UNKNOWN_0E11, 0x80u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_UCHE_UNKNOWN_0E12, 0x40000000u);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_UCHE_CLIENT_PF, 0u);
+    if (!chip->kernel_protected_regs) {
+        m2a_cs_write_reg32(cs, M2A_REG_A7XX_UCHE_CLIENT_PF, 0u);
+    }
 
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_DBG_ECO_CNTL, 0x00000001u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8E01, 0u);
@@ -138,6 +141,13 @@ void a7xx_hw_emit_init_hw(struct m2a_cs *cs, const struct m2a_chip_info *chip) {
     m2a_cs_emit(cs, 0x3fa0ebeeu);
     m2a_cs_emit(cs, 0x3f5193edu);
     m2a_cs_emit(cs, 0x3f0243f0u);
+
+    /* A7XX static RB_CCU_CNTL (set once with WFI; per-RP switches only write pipelined RB_CCU_CNTL2):
+     *   GMEM_FAST_CLEAR_DISABLE (bit 0) = 0
+     *   CONCURRENT_RESOLVE_MODE (bits 2..3) = 2 (CONCURRENT_RESOLVE_MODE_2)
+     *   CONCURRENT_UNRESOLVE_MODE (bits 5..6) = 3 (CONCURRENT_UNRESOLVE_MODE_FULL) */
+    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_CCU_CNTL, (2u << 2) | (3u << 5));
+    a7xx_emit_wait_for_idle(cs);
 
     a7xx_emit_sysmem_ccu_cntl(cs, chip);
     a7xx_emit_disable_draw_states(cs);

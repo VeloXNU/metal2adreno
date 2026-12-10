@@ -14,6 +14,49 @@
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach.h>
+
+static void ios_flush_cpu_dcache_range(void *base, uint64_t total_bytes,
+                                       uint64_t offset, uint64_t bytes,
+                                       bool invalidate) {
+    if (!base || total_bytes == 0u || bytes == 0u || offset >= total_bytes) {
+        return;
+    }
+    uint64_t avail = total_bytes - offset;
+    uint64_t span = (bytes < avail) ? bytes : avail;
+#if defined(__aarch64__)
+    /* Note: Apple's libsystem_platform sys_dcache_flush() is a no-op (dsb ish; ret).
+     * Use dc cvac for clean-only (safe on PROT_READ noCopy mappings such as Assets.car)
+     * and dc civac when invalidating writable IOSurfaces / GPU-written buffers. */
+    uintptr_t cur = ((uintptr_t)base + (uintptr_t)offset) & ~(uintptr_t)63ULL;
+    uintptr_t end = (uintptr_t)base + (uintptr_t)(offset + span);
+    if (end > cur) {
+        __asm__ volatile("dsb ish" ::: "memory");
+        if (invalidate) {
+            for (; cur < end; cur += 64u) {
+                __asm__ volatile("dc civac, %0" :: "r"(cur) : "memory");
+            }
+        } else {
+            for (; cur < end; cur += 64u) {
+                __asm__ volatile("dc cvac, %0" :: "r"(cur) : "memory");
+            }
+        }
+        __asm__ volatile("dsb ish" ::: "memory");
+    }
+#else
+    (void)span;
+    (void)invalidate;
+#endif
+}
+#else
+static inline void ios_flush_cpu_dcache_range(void *base, uint64_t total_bytes,
+                                              uint64_t offset, uint64_t bytes,
+                                              bool invalidate) {
+    (void)base;
+    (void)total_bytes;
+    (void)offset;
+    (void)bytes;
+    (void)invalidate;
+}
 #endif
 
 #define IOS_MOCK_MAX_BOS       4096u
@@ -38,10 +81,14 @@ struct ios_tracked_bo {
     bool     in_use;
     bool     cpu_mapped;
     bool     host_imported;
+    bool     seed_valid;
     uint32_t cpu_token;
     uint32_t surface_id;
+    uint32_t last_cleaned_seed;
+    uint32_t nocopy_vm_flags;
     uint32_t flags;
     uint64_t handle;
+    uint64_t logical_size;
     uint64_t alloc_size;
     void    *retained_surface;
     void    *surface_cpu_addr;
@@ -94,6 +141,7 @@ struct ios_mock_surface {
     void    *backing;
     uint64_t bytes;
     uint32_t refcnt;
+    uint32_t seed;
 };
 
 struct ios_mock_state {
@@ -125,6 +173,7 @@ struct ios_mock_state {
     uint64_t                      tunnel_call_count;
     uint32_t                      last_selector;
     uint32_t                      host_page_size;
+    uint32_t                      host_vm_flags;
 };
 
 struct m2a_ios_ctx {
@@ -157,6 +206,15 @@ struct m2a_ios_ctx {
     struct m2a_ios_transport_stats stats;
     atomic_uint_fast64_t          atomic_cache_clean_count;
     atomic_uint_fast64_t          atomic_cache_inval_count;
+    atomic_uint_fast64_t          atomic_iosurf_clean_skip_count;
+    atomic_uint_fast64_t          atomic_iosurf_clean_run_count;
+    atomic_uint_fast64_t          atomic_iosurf_clean_kib;
+    atomic_uint_fast64_t          atomic_nocopy_clean_run_count;
+    atomic_uint_fast64_t          atomic_nocopy_clean_kib;
+    atomic_uint_fast64_t          atomic_nocopy_ro_skip_count;
+    atomic_uint_fast64_t          atomic_nocopy_ro_skip_kib;
+    atomic_uint_fast64_t          atomic_nocopy_sro_clean_count;
+    atomic_uint_fast64_t          atomic_nocopy_sro_clean_kib;
 };
 
 static uint32_t detect_host_page_size(void) {
@@ -1211,6 +1269,31 @@ static void mock_iosurface_release(void *uctx, void *retained_ref) {
     pthread_mutex_unlock(&st->lock);
 }
 
+static uint32_t mock_iosurface_get_seed(void *uctx, void *retained_ref) {
+    struct ios_mock_state *st = (struct ios_mock_state *)uctx;
+    if (!st || !retained_ref) {
+        return 0u;
+    }
+    pthread_mutex_lock(&st->lock);
+    struct ios_mock_surface *s = (struct ios_mock_surface *)retained_ref;
+    uint32_t seed = s->in_use ? s->seed : 0u;
+    pthread_mutex_unlock(&st->lock);
+    return seed;
+}
+
+static uint32_t mock_host_range_vm_flags(void *uctx, const void *addr, uint64_t bytes) {
+    (void)addr;
+    (void)bytes;
+    struct ios_mock_state *st = (struct ios_mock_state *)uctx;
+    if (!st) {
+        return 0u;
+    }
+    pthread_mutex_lock(&st->lock);
+    uint32_t flags = st->host_vm_flags;
+    pthread_mutex_unlock(&st->lock);
+    return flags;
+}
+
 static const struct m2a_ios_iokit_vtable g_mock_iokit_vtable = {
     .service_matching_open = mock_service_matching_open,
     .service_close         = mock_service_close,
@@ -1219,6 +1302,8 @@ static const struct m2a_ios_iokit_vtable g_mock_iokit_vtable = {
     .unmap_memory64        = mock_unmap_memory64,
     .iosurface_lookup      = mock_iosurface_lookup,
     .iosurface_release     = mock_iosurface_release,
+    .iosurface_get_seed    = mock_iosurface_get_seed,
+    .host_range_vm_flags   = mock_host_range_vm_flags,
 };
 
 /* --------------------------------------------------------------------------
@@ -1356,6 +1441,116 @@ static void apple_iosurface_release(void *uctx, void *retained_ref) {
     }
 }
 
+static uint32_t apple_iosurface_get_seed(void *uctx, void *retained_ref) {
+    (void)uctx;
+    if (!retained_ref) {
+        return 0u;
+    }
+    return (uint32_t)IOSurfaceGetSeed((IOSurfaceRef)retained_ref);
+}
+
+static uint32_t apple_host_range_vm_flags(void *uctx, const void *addr, uint64_t bytes) {
+    (void)uctx;
+    if (!addr || bytes == 0u) {
+        return 0u;
+    }
+    uintptr_t start_u = (uintptr_t)addr;
+    if (bytes > (uint64_t)(UINTPTR_MAX - start_u)) {
+        return 0u;
+    }
+    vm_address_t cursor = (vm_address_t)start_u;
+    vm_address_t end = (vm_address_t)(start_u + (uintptr_t)bytes);
+    bool all_ro = true;
+    bool all_max_ro = true;
+    bool any_shared = false;
+
+    while (cursor < end) {
+        vm_address_t raddr = cursor;
+        vm_size_t rsize = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj_name = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &cnt, &obj_name);
+        if (obj_name != MACH_PORT_NULL) {
+            (void)mach_port_deallocate(mach_task_self(), obj_name);
+        }
+        if (kr != KERN_SUCCESS || rsize == 0 || raddr > cursor) {
+            return 0u;
+        }
+        if ((info.protection & VM_PROT_WRITE) != 0) {
+            all_ro = false;
+        }
+        if ((info.max_protection & VM_PROT_WRITE) != 0) {
+            all_max_ro = false;
+        }
+        if (info.shared) {
+            any_shared = true;
+        }
+        if (rsize > (vm_size_t)(UINTPTR_MAX - (uintptr_t)raddr)) {
+            break;
+        }
+        cursor = raddr + rsize;
+    }
+
+    bool all_file_backed = false;
+    bool all_cow_or_priv = false;
+    if (all_ro && any_shared) {
+        all_file_backed = true;
+        all_cow_or_priv = true;
+        vm_address_t ecursor = (vm_address_t)start_u;
+        while (ecursor < end) {
+            vm_address_t eraddr = ecursor;
+            vm_size_t ersize = 0;
+            vm_region_extended_info_data_t ext;
+            mach_msg_type_number_t ecnt = VM_REGION_EXTENDED_INFO_COUNT;
+            mach_port_t eobj = MACH_PORT_NULL;
+            kern_return_t ekr = vm_region_64(mach_task_self(), &eraddr, &ersize,
+                                             VM_REGION_EXTENDED_INFO,
+                                             (vm_region_info_t)&ext, &ecnt, &eobj);
+            if (eobj != MACH_PORT_NULL) {
+                (void)mach_port_deallocate(mach_task_self(), eobj);
+            }
+            if (ekr != KERN_SUCCESS || ersize == 0 || eraddr > ecursor) {
+                all_file_backed = false;
+                all_cow_or_priv = false;
+                break;
+            }
+            if (ext.external_pager == 0) {
+                all_file_backed = false;
+            }
+            if (ext.share_mode != SM_COW &&
+                ext.share_mode != SM_PRIVATE &&
+                ext.share_mode != SM_EMPTY) {
+                all_cow_or_priv = false;
+            }
+            if (ersize > (vm_size_t)(UINTPTR_MAX - (uintptr_t)eraddr)) {
+                break;
+            }
+            ecursor = eraddr + ersize;
+        }
+    }
+
+    uint32_t flags = 0u;
+    if (all_ro) {
+        flags |= M2A_IOS_VM_FLAG_READONLY;
+    }
+    if (all_max_ro) {
+        flags |= M2A_IOS_VM_FLAG_MAX_READONLY;
+    }
+    if (any_shared) {
+        flags |= M2A_IOS_VM_FLAG_SHARED;
+    }
+    if (all_file_backed) {
+        flags |= M2A_IOS_VM_FLAG_FILE_BACKED;
+    }
+    if (all_cow_or_priv) {
+        flags |= M2A_IOS_VM_FLAG_COW_OR_PRIV;
+    }
+    return flags;
+}
+
 static const struct m2a_ios_iokit_vtable g_apple_iokit_vtable = {
     .service_matching_open = apple_service_matching_open,
     .service_close         = apple_service_close,
@@ -1364,6 +1559,8 @@ static const struct m2a_ios_iokit_vtable g_apple_iokit_vtable = {
     .unmap_memory64        = apple_unmap_memory64,
     .iosurface_lookup      = apple_iosurface_lookup,
     .iosurface_release     = apple_iosurface_release,
+    .iosurface_get_seed    = apple_iosurface_get_seed,
+    .host_range_vm_flags   = apple_host_range_vm_flags,
 };
 #endif
 
@@ -1604,6 +1801,7 @@ static m2a_status_t ios_track_bo(struct m2a_ios_ctx *ctx, uint64_t handle, uint6
     dst->slot_state = IOS_BO_SLOT_USED;
     dst->in_use = true;
     dst->handle = handle;
+    dst->logical_size = alloc_size;
     dst->alloc_size = alloc_size;
     dst->flags = flags;
     dst->cpu_token = cpu_token;
@@ -1616,6 +1814,30 @@ static m2a_status_t ios_track_bo(struct m2a_ios_ctx *ctx, uint64_t handle, uint6
     }
     pthread_mutex_unlock(&ctx->lock);
     return M2A_OK;
+}
+
+static void ios_set_tracked_bo_surface_state(struct m2a_ios_ctx *ctx, uint64_t handle,
+                                             uint64_t logical_size, bool seed_valid,
+                                             uint32_t seed) {
+    pthread_mutex_lock(&ctx->lock);
+    struct ios_tracked_bo *slot = ios_hash_find_locked(ctx, handle);
+    if (slot) {
+        slot->logical_size = logical_size;
+        slot->seed_valid = seed_valid;
+        slot->last_cleaned_seed = seed;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+static void ios_set_tracked_bo_nocopy_state(struct m2a_ios_ctx *ctx, uint64_t handle,
+                                            uint64_t logical_size, uint32_t vm_flags) {
+    pthread_mutex_lock(&ctx->lock);
+    struct ios_tracked_bo *slot = ios_hash_find_locked(ctx, handle);
+    if (slot) {
+        slot->logical_size = logical_size;
+        slot->nocopy_vm_flags = vm_flags;
+    }
+    pthread_mutex_unlock(&ctx->lock);
 }
 
 static bool ios_find_tracked_bo(struct m2a_ios_ctx *ctx, uint64_t handle,
@@ -1992,8 +2214,14 @@ m2a_status_t m2a_ios_bo_import_iosurface(void *vctx, uint32_t surface_id,
     uint64_t handle = 0u;
     uint64_t actual_sz = aligned;
     uint32_t cpu_token = 0u;
+    bool did_init_flush = false;
 
     if (ctx->abi_v2) {
+        if ((flags & M2A_BO_GPU_READ_WRITE) != 0u && base_addr != NULL &&
+            req_bytes <= (16ULL * 1024ULL * 1024ULL)) {
+            ios_flush_cpu_dcache_range(base_addr, aligned, 0ULL, req_bytes, true);
+            did_init_flush = true;
+        }
         m2a_status_t imp_st = ios_v2_bo_import_addr(ctx, base_addr, aligned, &handle);
         if (imp_st != M2A_OK) {
             if (ctx->vt->iosurface_release && retained) {
@@ -2036,6 +2264,13 @@ m2a_status_t m2a_ios_bo_import_iosurface(void *vctx, uint32_t surface_id,
         }
         return M2A_ERR_NO_MEM;
     }
+    uint32_t init_seed = 0u;
+    bool init_seed_valid = false;
+    if (did_init_flush && ctx->vt->iosurface_get_seed && retained) {
+        init_seed = ctx->vt->iosurface_get_seed(ctx->vt_ctx, retained);
+        init_seed_valid = true;
+    }
+    ios_set_tracked_bo_surface_state(ctx, handle, req_bytes, init_seed_valid, init_seed);
 
     pthread_mutex_lock(&ctx->lock);
     ctx->stats.iosurface_import_count++;
@@ -2048,6 +2283,13 @@ m2a_status_t m2a_ios_bo_import_iosurface(void *vctx, uint32_t surface_id,
     out->cpu_token = cpu_token;
     out->flags = full_flags;
     return M2A_OK;
+}
+
+static inline bool ios_vm_flags_are_immutable_ro(uint32_t vm_flags) {
+    return ((vm_flags & M2A_IOS_VM_FLAG_READONLY) != 0u) &&
+           (((vm_flags & M2A_IOS_VM_FLAG_SHARED) == 0u) ||
+            ((vm_flags & (M2A_IOS_VM_FLAG_MAX_READONLY | M2A_IOS_VM_FLAG_FILE_BACKED |
+                          M2A_IOS_VM_FLAG_COW_OR_PRIV)) != 0u));
 }
 
 static m2a_status_t ios_bo_import_host(void *vctx, void *host_addr, uint64_t bytes,
@@ -2075,6 +2317,7 @@ static m2a_status_t ios_bo_import_host(void *vctx, void *host_addr, uint64_t byt
     uint32_t cpu_token = 0u;
 
     if (ctx->abi_v2) {
+        ios_flush_cpu_dcache_range(host_addr, aligned, 0ULL, bytes, false);
         m2a_status_t imp_st = ios_v2_bo_import_addr(ctx, host_addr, aligned, &handle);
         if (imp_st != M2A_OK) {
             return imp_st;
@@ -2107,6 +2350,13 @@ static m2a_status_t ios_bo_import_host(void *vctx, void *host_addr, uint64_t byt
                      0u, NULL, host_addr, true) != M2A_OK) {
         ios_release_bo_handle(ctx, handle);
         return M2A_ERR_NO_MEM;
+    }
+    uint32_t vm_flags = (ctx->vt->host_range_vm_flags != NULL)
+                            ? ctx->vt->host_range_vm_flags(ctx->vt_ctx, host_addr, bytes)
+                            : 0u;
+    ios_set_tracked_bo_nocopy_state(ctx, handle, bytes, vm_flags);
+    if (ctx->abi_v2 && ios_vm_flags_are_immutable_ro(vm_flags)) {
+        full_flags |= M2A_BO_IMMUTABLE_RO;
     }
 
     memset(out, 0, sizeof(*out));
@@ -2223,11 +2473,117 @@ static void ios_bo_sync_cache(void *vctx, struct m2a_bo *bo,
     }
 
     if (ctx->abi_v2) {
+        bool did_clean = false;
+        bool did_inval_stat = false;
+        if ((bo->flags & M2A_BO_HOST_IMPORTED) != 0u) {
+            struct ios_tracked_bo tracked;
+            if (ios_find_tracked_bo(ctx, bo->handle, &tracked) &&
+                tracked.host_imported && tracked.surface_cpu_addr != NULL) {
+                uint64_t kib = (bytes + 1023ULL) >> 10;
+                if ((bo->flags & M2A_BO_IOSURFACE) != 0u) {
+                    uint64_t clean_threshold =
+                        (tracked.logical_size > 0ULL && tracked.logical_size <= tracked.alloc_size)
+                            ? tracked.logical_size
+                            : tracked.alloc_size;
+                    bool whole_pre_clean = ((dir & M2A_CACHE_CLEAN) != 0u) &&
+                                           ((dir & M2A_CACHE_INVALIDATE) == 0u) &&
+                                           offset == 0ULL && bytes >= clean_threshold;
+                    if (whole_pre_clean) {
+                        if (tracked.alloc_size > (16ULL * 1024ULL * 1024ULL)) {
+                            atomic_fetch_add_explicit(&ctx->atomic_iosurf_clean_skip_count, 1u,
+                                                      memory_order_relaxed);
+                        } else if (ctx->vt->iosurface_get_seed && tracked.retained_surface) {
+                            uint32_t cur_seed =
+                                ctx->vt->iosurface_get_seed(ctx->vt_ctx, tracked.retained_surface);
+                            if (tracked.seed_valid && cur_seed == tracked.last_cleaned_seed) {
+                                atomic_fetch_add_explicit(&ctx->atomic_iosurf_clean_skip_count, 1u,
+                                                          memory_order_relaxed);
+                            } else {
+                                ios_flush_cpu_dcache_range(tracked.surface_cpu_addr, tracked.alloc_size,
+                                                           offset, bytes, true);
+                                ios_set_tracked_bo_surface_state(ctx, bo->handle, tracked.logical_size,
+                                                                 true, cur_seed);
+                                atomic_fetch_add_explicit(&ctx->atomic_iosurf_clean_run_count, 1u,
+                                                          memory_order_relaxed);
+                                atomic_fetch_add_explicit(&ctx->atomic_iosurf_clean_kib, kib,
+                                                          memory_order_relaxed);
+                                did_clean = true;
+                            }
+                        } else {
+                            ios_flush_cpu_dcache_range(tracked.surface_cpu_addr, tracked.alloc_size,
+                                                       offset, bytes, true);
+                            atomic_fetch_add_explicit(&ctx->atomic_iosurf_clean_run_count, 1u,
+                                                      memory_order_relaxed);
+                            atomic_fetch_add_explicit(&ctx->atomic_iosurf_clean_kib, kib,
+                                                      memory_order_relaxed);
+                            did_clean = true;
+                        }
+                    } else {
+                        ios_flush_cpu_dcache_range(tracked.surface_cpu_addr, tracked.alloc_size,
+                                                   offset, bytes, true);
+                        if (dir & M2A_CACHE_CLEAN) {
+                            atomic_fetch_add_explicit(&ctx->atomic_iosurf_clean_run_count, 1u,
+                                                      memory_order_relaxed);
+                            atomic_fetch_add_explicit(&ctx->atomic_iosurf_clean_kib, kib,
+                                                      memory_order_relaxed);
+                            did_clean = true;
+                        }
+                        if (dir & M2A_CACHE_INVALIDATE) {
+                            did_inval_stat = true;
+                        }
+                    }
+                } else {
+                    uint64_t clean_threshold =
+                        (tracked.logical_size > 0ULL && tracked.logical_size <= tracked.alloc_size)
+                            ? tracked.logical_size
+                            : tracked.alloc_size;
+                    bool whole_pre_clean = ((dir & M2A_CACHE_CLEAN) != 0u) &&
+                                           ((dir & M2A_CACHE_INVALIDATE) == 0u) &&
+                                           offset == 0ULL && bytes >= clean_threshold;
+                    bool immutable_ro = ios_vm_flags_are_immutable_ro(tracked.nocopy_vm_flags);
+                    if (whole_pre_clean && immutable_ro) {
+                        atomic_fetch_add_explicit(&ctx->atomic_nocopy_ro_skip_count, 1u,
+                                                  memory_order_relaxed);
+                        atomic_fetch_add_explicit(&ctx->atomic_nocopy_ro_skip_kib, kib,
+                                                  memory_order_relaxed);
+                    } else {
+                        bool do_inval = ((dir & M2A_CACHE_INVALIDATE) != 0u);
+                        ios_flush_cpu_dcache_range(tracked.surface_cpu_addr, tracked.alloc_size,
+                                                   offset, bytes, do_inval);
+                        if (dir & M2A_CACHE_CLEAN) {
+                            atomic_fetch_add_explicit(&ctx->atomic_nocopy_clean_run_count, 1u,
+                                                      memory_order_relaxed);
+                            atomic_fetch_add_explicit(&ctx->atomic_nocopy_clean_kib, kib,
+                                                      memory_order_relaxed);
+                            if ((tracked.nocopy_vm_flags &
+                                 (M2A_IOS_VM_FLAG_READONLY | M2A_IOS_VM_FLAG_SHARED)) ==
+                                (M2A_IOS_VM_FLAG_READONLY | M2A_IOS_VM_FLAG_SHARED)) {
+                                atomic_fetch_add_explicit(&ctx->atomic_nocopy_sro_clean_count, 1u,
+                                                          memory_order_relaxed);
+                                atomic_fetch_add_explicit(&ctx->atomic_nocopy_sro_clean_kib, kib,
+                                                          memory_order_relaxed);
+                            }
+                            did_clean = true;
+                        }
+                        if (dir & M2A_CACHE_INVALIDATE) {
+                            did_inval_stat = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            if (dir & M2A_CACHE_CLEAN) {
+                did_clean = true;
+            }
+            if (dir & M2A_CACHE_INVALIDATE) {
+                did_inval_stat = true;
+            }
+        }
         atomic_thread_fence(memory_order_acq_rel);
-        if (dir & M2A_CACHE_CLEAN) {
+        if (did_clean) {
             atomic_fetch_add_explicit(&ctx->atomic_cache_clean_count, 1u, memory_order_relaxed);
         }
-        if (dir & M2A_CACHE_INVALIDATE) {
+        if (did_inval_stat) {
             atomic_fetch_add_explicit(&ctx->atomic_cache_inval_count, 1u, memory_order_relaxed);
         }
         return;
@@ -2564,11 +2920,24 @@ static void ios_send_note(void *vctx, uint32_t kind, const uint32_t *words, uint
     if (ctx->abi_v2) {
         struct m2a_ios_v2_abi_note_in req;
         memset(&req, 0, sizeof(req));
-        req.kind = (kind == 2u) ? 2u : 1u;
-        uint32_t n = (count > M2A_IOS_V2_MAX_NOTE_WORDS) ? M2A_IOS_V2_MAX_NOTE_WORDS : count;
-        req.count = n;
-        if (n > 0u) {
-            memcpy(req.words, words, (size_t)n * sizeof(uint32_t));
+#if defined(M2A_IOS_LOG_NOTE_MAGIC) && (M2A_IOS_LOG_NOTE_MAGIC != 0u)
+        if (kind == M2A_NOTE_TRACE_LOG_LINE && count > 0u) {
+            req.kind = 1u;
+            req.words[0] = (uint32_t)M2A_IOS_LOG_NOTE_MAGIC;
+            uint32_t max_payload = M2A_IOS_V2_MAX_NOTE_WORDS - 1u;
+            uint32_t n = (count > max_payload) ? max_payload : count;
+            req.count = 1u + n;
+            memcpy(&req.words[1], words, (size_t)n * sizeof(uint32_t));
+            ((char *)&req.words[1])[115] = '\0';
+        } else
+#endif
+        {
+            req.kind = (kind == 2u) ? 2u : 1u;
+            uint32_t n = (count > M2A_IOS_V2_MAX_NOTE_WORDS) ? M2A_IOS_V2_MAX_NOTE_WORDS : count;
+            req.count = n;
+            if (n > 0u) {
+                memcpy(req.words, words, (size_t)n * sizeof(uint32_t));
+            }
         }
         if (v2_call(ctx, M2A_IOS_V2_SEL_NOTE, &req, sizeof(req), NULL, 0u) == 0) {
             pthread_mutex_lock(&ctx->lock);
@@ -2871,6 +3240,24 @@ m2a_status_t m2a_ios_adreno_get_stats(void *vctx, struct m2a_ios_transport_stats
         (uint64_t)atomic_load_explicit(&ctx->atomic_cache_clean_count, memory_order_relaxed);
     out_stats->cache_inval_count +=
         (uint64_t)atomic_load_explicit(&ctx->atomic_cache_inval_count, memory_order_relaxed);
+    out_stats->iosurf_clean_skip_count =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_iosurf_clean_skip_count, memory_order_relaxed);
+    out_stats->iosurf_clean_run_count =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_iosurf_clean_run_count, memory_order_relaxed);
+    out_stats->iosurf_clean_kib =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_iosurf_clean_kib, memory_order_relaxed);
+    out_stats->nocopy_clean_run_count =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_nocopy_clean_run_count, memory_order_relaxed);
+    out_stats->nocopy_clean_kib =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_nocopy_clean_kib, memory_order_relaxed);
+    out_stats->nocopy_ro_skip_count =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_nocopy_ro_skip_count, memory_order_relaxed);
+    out_stats->nocopy_ro_skip_kib =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_nocopy_ro_skip_kib, memory_order_relaxed);
+    out_stats->nocopy_sro_clean_count =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_nocopy_sro_clean_count, memory_order_relaxed);
+    out_stats->nocopy_sro_clean_kib =
+        (uint64_t)atomic_load_explicit(&ctx->atomic_nocopy_sro_clean_kib, memory_order_relaxed);
     return M2A_OK;
 }
 
@@ -2925,6 +3312,7 @@ m2a_status_t m2a_ios_mock_register_surface(void *vctx, uint32_t surface_id,
             st->surfaces[i].backing = backing;
             st->surfaces[i].bytes = bytes;
             st->surfaces[i].refcnt = 0u;
+            st->surfaces[i].seed = 1u;
             if (out_ref) {
                 *out_ref = (void *)&st->surfaces[i];
             }
@@ -2949,6 +3337,33 @@ void m2a_ios_mock_unregister_surface(void *vctx, uint32_t surface_id) {
             break;
         }
     }
+    pthread_mutex_unlock(&st->lock);
+}
+
+void m2a_ios_mock_bump_surface_seed(void *vctx, uint32_t surface_id) {
+    struct m2a_ios_ctx *ctx = (struct m2a_ios_ctx *)vctx;
+    if (!ctx || !ctx->mock || surface_id == 0u) {
+        return;
+    }
+    struct ios_mock_state *st = ctx->mock;
+    pthread_mutex_lock(&st->lock);
+    for (uint32_t i = 0u; i < IOS_MAX_MOCK_SURF; i++) {
+        if (st->surfaces[i].in_use && st->surfaces[i].surface_id == surface_id) {
+            st->surfaces[i].seed++;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&st->lock);
+}
+
+void m2a_ios_mock_set_host_vm_flags(void *vctx, uint32_t flags) {
+    struct m2a_ios_ctx *ctx = (struct m2a_ios_ctx *)vctx;
+    if (!ctx || !ctx->mock) {
+        return;
+    }
+    struct ios_mock_state *st = ctx->mock;
+    pthread_mutex_lock(&st->lock);
+    st->host_vm_flags = flags;
     pthread_mutex_unlock(&st->lock);
 }
 

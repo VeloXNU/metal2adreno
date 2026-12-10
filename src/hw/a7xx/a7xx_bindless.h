@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define M2A_A7XX_MAX_BINDLESS_SETS 6u
+#define M2A_A7XX_MAX_BINDLESS_SETS 7u
 
 enum m2a_a7xx_bindless_desc_size a7xx_bindless_set_desc_size(uint32_t set_idx);
 uint32_t a7xx_bindless_set_stride_bytes(uint32_t set_idx);
