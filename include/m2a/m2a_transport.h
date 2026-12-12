@@ -101,6 +101,21 @@ struct m2a_bo {
     struct m2a_device   *owner_dev;
 };
 
+struct m2a_xproc_ubwc_info {
+    uint32_t accepted;
+    uint32_t gen;
+    uint32_t ios_seed;
+    uint32_t base_fmt;
+    uint64_t handle;
+    uint64_t bytes;
+    uint32_t data_offset;
+    uint32_t data_pitch;
+    uint32_t meta_offset;
+    uint32_t meta_pitch;
+    uint32_t width;
+    uint32_t height;
+};
+
 struct m2a_transport_ops {
     m2a_status_t (*query_caps)(void *ctx, struct m2a_gpu_caps *out);
 
@@ -129,6 +144,23 @@ struct m2a_transport_ops {
     uint64_t     (*read_timestamp)(void *ctx);
     void         (*set_priority)(void *ctx, uint32_t fg, uint32_t bg);
     void         (*send_note)(void *ctx, uint32_t kind, const uint32_t *words, uint32_t count);
+    m2a_status_t (*register_ubwc_shadow)(void *ctx,
+                                         uint64_t linear_va,
+                                         uint64_t shadow_handle,
+                                         uint32_t data_offset, uint32_t data_pitch,
+                                         uint32_t meta_offset, uint32_t meta_pitch,
+                                         uint32_t width, uint32_t height,
+                                         uint32_t flags);
+    m2a_status_t (*xproc_ubwc)(void *ctx,
+                               uint32_t op,
+                               uint64_t linear_va,
+                               uint64_t shadow_handle,
+                               uint32_t base_fmt,
+                               uint32_t data_offset, uint32_t data_pitch,
+                               uint32_t meta_offset, uint32_t meta_pitch,
+                               uint32_t width, uint32_t height,
+                               uint32_t ios_seed,
+                               struct m2a_xproc_ubwc_info *out);
 };
 
 /* Fake A750 Transport (Tier 1 offline simulation & mutation testing) */

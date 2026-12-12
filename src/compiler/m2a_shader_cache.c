@@ -671,9 +671,6 @@ atomic_write_cache_file(const char *cache_dir,
     }
 
     st = write_all_fd(fd, blob, blob_len);
-    if (st == M2A_OK && fsync(fd) != 0) {
-        st = M2A_ERR_IO;
-    }
     if (close(fd) != 0 && st == M2A_OK) {
         st = M2A_ERR_IO;
     }
@@ -689,7 +686,6 @@ atomic_write_cache_file(const char *cache_dir,
         close(dir_fd);
         return is_sandbox_deny_errno(err) ? M2A_OK : M2A_ERR_IO;
     }
-    (void)fsync(dir_fd);
     close(dir_fd);
     return M2A_OK;
 }
@@ -763,7 +759,7 @@ m2a_shader_cache_store(const char *cache_dir,
  * Persistent Negative Shader Compile Cache (<hex_hash>.fail)
  * -------------------------------------------------------------------------- */
 
-#define M2A_NEG_CACHE_FORMAT_VER 1u
+#define M2A_NEG_CACHE_FORMAT_VER 3u
 
 struct m2a_neg_cache_entry {
     uint32_t magic;

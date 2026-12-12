@@ -49,6 +49,61 @@ static bool cs_contains_pkt4_reg(const struct m2a_cs *cs, uint32_t reg) {
     return false;
 }
 
+static bool cs_read_pkt4_reg(const struct m2a_cs *cs, uint32_t reg, uint32_t *out_val) {
+    uint32_t count = m2a_cs_dwords(cs);
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t w = cs->start[i];
+        if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            uint32_t base = (w >> 8) & 0x3ffffu;
+            uint32_t cnt = w & 0x7fu;
+            if (reg >= base && reg < base + cnt && (i + 1u + (reg - base)) < count) {
+                if (out_val) {
+                    *out_val = cs->start[i + 1u + (reg - base)];
+                }
+                return true;
+            }
+            i += cnt;
+        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            uint32_t payload = w & 0x3fffu;
+            i += payload;
+        }
+    }
+    return false;
+}
+
+static bool cs_find_load_state6(const struct m2a_cs *cs,
+                                uint32_t dst_off,
+                                uint32_t state_type,
+                                uint32_t num_units,
+                                uint32_t first_dw0,
+                                uint32_t first_dw1) {
+    uint32_t count = m2a_cs_dwords(cs);
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t w = cs->start[i];
+        if ((w & 0xf0000000u) == M2A_PM4_TYPE7_HDR_TAG) {
+            uint32_t op = (w >> 16) & 0x7fu;
+            uint32_t payload = w & 0x3fffu;
+            if (op == M2A_CP_LOAD_STATE6_FRAG && payload >= 5u && (i + payload) < count) {
+                uint32_t h0 = cs->start[i + 1u];
+                uint32_t cur_off = h0 & 0x3fffu;
+                uint32_t cur_type = (h0 >> 14) & 0x3u;
+                uint32_t cur_sb = (h0 >> 18) & 0xfu;
+                uint32_t cur_units = (h0 >> 22) & 0x3ffu;
+                if (cur_off == dst_off && cur_type == state_type &&
+                    cur_sb == M2A_A7XX_SB_CS_SHADER && cur_units == num_units &&
+                    cs->start[i + 4u] == first_dw0 && cs->start[i + 5u] == first_dw1) {
+                    return true;
+                }
+            }
+            i += payload;
+        } else if ((w & 0xf0000000u) == M2A_PM4_TYPE4_HDR_TAG) {
+            uint32_t cnt = w & 0x7fu;
+            i += cnt;
+        }
+    }
+    return false;
+}
+
 static void test_bindless_set_sizes_and_packing(void) {
     M2A_ASSERT_EQ_U64((uint64_t)a7xx_bindless_set_desc_size(0u), (uint64_t)M2A_BINDLESS_DESCRIPTOR_64B);
     M2A_ASSERT_EQ_U64((uint64_t)a7xx_bindless_set_desc_size(1u), (uint64_t)M2A_BINDLESS_DESCRIPTOR_64B);
@@ -276,6 +331,44 @@ static void test_compute_dispatch_pm4_packets(void) {
     M2A_ASSERT(cs_contains_pkt4_reg(&cs, M2A_REG_A7XX_SP_CS_BINDLESS_BASE(0u)));
     M2A_ASSERT(cs_contains_pkt4_reg(&cs, M2A_REG_A7XX_HLSQ_CS_NDRANGE_0));
     M2A_ASSERT(cs_contains_pkt4_reg(&cs, M2A_REG_A7XX_HLSQ_CS_LAST_LOCAL_SIZE));
+    uint32_t sp_cntl0 = 0u;
+    M2A_ASSERT(cs_read_pkt4_reg(&cs, M2A_REG_A7XX_SP_CS_CNTL_0, &sp_cntl0));
+    M2A_ASSERT_EQ_U64(sp_cntl0 & 0xffu, 0xc0ULL);
+    M2A_ASSERT_EQ_U64((sp_cntl0 >> 24) & 0xffu, 0x00ULL);
+
+    /* Verify driver_params UBO with non-zero offset & non-preamble ST_CONSTANTS path. */
+    struct m2a_bo *dp_bo = NULL;
+    M2A_ASSERT(m2a_bo_alloc(dev, 512u, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED, false, &dp_bo) == M2A_OK);
+    m2a_cs_reset(&cs);
+    disp.has_driver_params_ubo = true;
+    disp.driver_params_ubo_slot = 2u;
+    disp.driver_params_ubo_size = 12u;
+    disp.driver_params_bo = dp_bo;
+    disp.driver_params_offset = 0x80ULL;
+    m2a_a7xx_hw_ops()->emit_compute(cb, &disp);
+    uint64_t expected_iova = dp_bo->iova + 0x80ULL;
+    uint32_t exp_ubo[16];
+    a7xx_pack_ubo_desc64(exp_ubo, expected_iova, 64ULL);
+    M2A_ASSERT(cs_find_load_state6(&cs, 2u, M2A_A7XX_ST_UBO, 1u, exp_ubo[0], exp_ubo[1]));
+
+    m2a_cs_reset(&cs);
+    const uint32_t dp_dwords[12] = { 2u, 14u, 1u, 3u, 0u, 0u, 0u, 64u, 64u, 4u, 1u, 6u };
+    disp.has_driver_params_ubo = false;
+    disp.driver_params_bo = NULL;
+    disp.driver_params_offset = 0ULL;
+    disp.driver_params_dwords = dp_dwords;
+    disp.driver_params_dword_count = 12u;
+    disp.driver_params_dst_vec4 = 6u;
+    m2a_a7xx_hw_ops()->emit_compute(cb, &disp);
+    M2A_ASSERT(cs_find_load_state6(&cs, 6u, M2A_A7XX_ST_CONSTANTS, 3u, 2u, 14u));
+
+    m2a_bo_release(dp_bo);
+
+    m2a_cs_reset(&cs);
+    disp.driver_params_dwords = NULL;
+    disp.driver_params_dword_count = 0u;
+    disp.driver_params_dst_vec4 = 0u;
+    m2a_a7xx_hw_ops()->emit_compute(cb, &disp);
 
     m2a_bo_sync_cache(cs_bo, 0u, (uint64_t)m2a_cs_dwords(&cs) * 4u, M2A_CACHE_CLEAN);
     M2A_ASSERT(m2a_cmdbuf_add_ib(cb, cs_bo, m2a_cs_dwords(&cs)) == M2A_OK);

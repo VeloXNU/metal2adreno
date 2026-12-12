@@ -197,6 +197,7 @@ struct m2a_ios_ctx {
     uint64_t                      max_bo_bytes;
 
     uint64_t                      conn;
+    uint64_t                      snap_conn;
     struct m2a_gpu_caps           caps;
     struct ios_tracked_bo         bos[IOS_BO_HASH_CAP];
     uint32_t                      bo_count;
@@ -1584,9 +1585,10 @@ static int32_t ios_call(struct m2a_ios_ctx *ctx, uint32_t selector,
                                 out_struct, io_out_struct_sz);
 }
 
-static int32_t v2_call_tunnel(struct m2a_ios_ctx *ctx, uint32_t carrier_sel,
-                              uint32_t method, const void *in_buf, size_t in_sz,
-                              void *out_buf, size_t *io_out_sz) {
+static int32_t v2_call_tunnel_magic(struct m2a_ios_ctx *ctx, uint32_t carrier_sel,
+                                    uint32_t magic, uint32_t method,
+                                    const void *in_buf, size_t in_sz,
+                                    void *out_buf, size_t *io_out_sz) {
     uint8_t stack_buf[3200];
     uint8_t *heap_buf = NULL;
     size_t total_in = sizeof(struct m2a_ios_v2_tunnel_hdr) + in_sz;
@@ -1599,7 +1601,7 @@ static int32_t v2_call_tunnel(struct m2a_ios_ctx *ctx, uint32_t carrier_sel,
         wire = heap_buf;
     }
     struct m2a_ios_v2_tunnel_hdr hdr = {
-        .magic = ctx->tunnel_magic,
+        .magic = magic,
         .method = method,
     };
     memcpy(wire, &hdr, sizeof(hdr));
@@ -1610,6 +1612,13 @@ static int32_t v2_call_tunnel(struct m2a_ios_ctx *ctx, uint32_t carrier_sel,
                           NULL, NULL, out_buf, io_out_sz);
     free(heap_buf);
     return kr;
+}
+
+static int32_t v2_call_tunnel(struct m2a_ios_ctx *ctx, uint32_t carrier_sel,
+                              uint32_t method, const void *in_buf, size_t in_sz,
+                              void *out_buf, size_t *io_out_sz) {
+    return v2_call_tunnel_magic(ctx, carrier_sel, ctx->tunnel_magic, method,
+                                in_buf, in_sz, out_buf, io_out_sz);
 }
 
 static int32_t v2_call(struct m2a_ios_ctx *ctx, uint32_t method,
@@ -2219,7 +2228,8 @@ m2a_status_t m2a_ios_bo_import_iosurface(void *vctx, uint32_t surface_id,
     if (ctx->abi_v2) {
         if ((flags & M2A_BO_GPU_READ_WRITE) != 0u && base_addr != NULL &&
             req_bytes <= (16ULL * 1024ULL * 1024ULL)) {
-            ios_flush_cpu_dcache_range(base_addr, aligned, 0ULL, req_bytes, true);
+            /* abi_v2 maps this BO immediately via NativeAdrenoVm::map(), which calls
+             * publishForDevice() (dc civac) for non-coherent mappings; avoid double flush. */
             did_init_flush = true;
         }
         m2a_status_t imp_st = ios_v2_bo_import_addr(ctx, base_addr, aligned, &handle);
@@ -2962,6 +2972,238 @@ static void ios_send_note(void *vctx, uint32_t kind, const uint32_t *words, uint
     }
 }
 
+struct ios_ubwc_reg_in {
+    uint64_t linear_va;
+    uint64_t shadow_handle;
+    uint32_t data_offset;
+    uint32_t data_pitch;
+    uint32_t meta_offset;
+    uint32_t meta_pitch;
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct ios_ubwc_reg_in) == 48u, "ios_ubwc_reg_in ABI size");
+
+struct ios_ubwc_reg_out {
+    uint32_t accepted;
+    uint32_t gen;
+};
+_Static_assert(sizeof(struct ios_ubwc_reg_out) == 8u, "ios_ubwc_reg_out ABI size");
+
+struct ios_xproc_ubwc_in {
+    uint32_t op;
+    uint32_t base_fmt;
+    uint64_t linear_va;
+    uint64_t shadow_handle;
+    uint32_t data_offset;
+    uint32_t data_pitch;
+    uint32_t meta_offset;
+    uint32_t meta_pitch;
+    uint32_t width;
+    uint32_t height;
+    uint32_t ios_seed;
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct ios_xproc_ubwc_in) == 56u, "ios_xproc_ubwc_in ABI size");
+
+struct ios_xproc_ubwc_out {
+    uint32_t accepted;
+    uint32_t gen;
+    uint32_t ios_seed;
+    uint32_t base_fmt;
+    uint64_t handle;
+    uint64_t bytes;
+    uint32_t data_offset;
+    uint32_t data_pitch;
+    uint32_t meta_offset;
+    uint32_t meta_pitch;
+    uint32_t width;
+    uint32_t height;
+};
+_Static_assert(sizeof(struct ios_xproc_ubwc_out) == 56u, "ios_xproc_ubwc_out ABI size");
+
+static int32_t ios_call_v2_on_conn(struct m2a_ios_ctx *ctx, uint64_t conn,
+                                   uint32_t method, const void *in_buf, size_t in_sz,
+                                   void *out_buf, size_t expected_out_sz) {
+    if (!ctx || conn == 0u || !ctx->vt || !ctx->vt->call_method) {
+        return -1;
+    }
+    size_t out_sz = expected_out_sz;
+    if (!ctx->use_tunnel) {
+        int32_t kr = ctx->vt->call_method(ctx->vt_ctx, conn, method, NULL, 0u,
+                                          in_buf, in_sz, NULL, NULL,
+                                          out_buf, expected_out_sz ? &out_sz : NULL);
+        if (kr == 0 && (expected_out_sz == 0u || out_sz == expected_out_sz)) {
+            return 0;
+        }
+    }
+    uint8_t stack_buf[256];
+    uint8_t *heap_buf = NULL;
+    size_t total_in = sizeof(struct m2a_ios_v2_tunnel_hdr) + in_sz;
+    uint8_t *wire = stack_buf;
+    if (total_in > sizeof(stack_buf)) {
+        heap_buf = (uint8_t *)malloc(total_in);
+        if (!heap_buf) {
+            return -1;
+        }
+        wire = heap_buf;
+    }
+    struct m2a_ios_v2_tunnel_hdr hdr = {
+        .magic = ctx->use_tunnel ? ctx->tunnel_magic : 0x4e544e4cu,
+        .method = method,
+    };
+    memcpy(wire, &hdr, sizeof(hdr));
+    if (in_sz > 0u && in_buf) {
+        memcpy(wire + sizeof(hdr), in_buf, in_sz);
+    }
+    uint32_t carrier = ctx->use_tunnel ? ctx->tunnel_carrier_sel : M2A_IOS_V2_SEL_GET_DEV_INFO;
+    out_sz = expected_out_sz;
+    int32_t kr = ctx->vt->call_method(ctx->vt_ctx, conn, carrier, NULL, 0u,
+                                      wire, total_in, NULL, NULL,
+                                      out_buf, expected_out_sz ? &out_sz : NULL);
+    free(heap_buf);
+    if (kr != 0 || (expected_out_sz != 0u && out_sz != expected_out_sz)) {
+        return (kr != 0) ? kr : -1;
+    }
+    return 0;
+}
+
+static m2a_status_t ios_register_ubwc_shadow(void *vctx,
+                                             uint64_t linear_va,
+                                             uint64_t shadow_handle,
+                                             uint32_t data_offset, uint32_t data_pitch,
+                                             uint32_t meta_offset, uint32_t meta_pitch,
+                                             uint32_t width, uint32_t height,
+                                             uint32_t flags) {
+    struct m2a_ios_ctx *ctx = (struct m2a_ios_ctx *)vctx;
+    if (!ctx || !ctx->abi_v2) {
+        return M2A_ERR_UNSUPPORTED;
+    }
+    struct ios_ubwc_reg_in req;
+    memset(&req, 0, sizeof(req));
+    req.linear_va = linear_va;
+    req.shadow_handle = shadow_handle;
+    req.data_offset = data_offset;
+    req.data_pitch = data_pitch;
+    req.meta_offset = meta_offset;
+    req.meta_pitch = meta_pitch;
+    req.width = width;
+    req.height = height;
+    req.flags = flags;
+    struct ios_ubwc_reg_out resp;
+    memset(&resp, 0, sizeof(resp));
+    if (flags == 1u || flags == 2u) {
+        uint64_t snap_conn = 0u;
+        char svc_name[IOS_SERVICE_NAME_LEN];
+        memset(svc_name, 0, sizeof(svc_name));
+        pthread_mutex_lock(&ctx->lock);
+        snap_conn = ctx->snap_conn;
+        snprintf(svc_name, sizeof(svc_name), "%s", ctx->service_name);
+        pthread_mutex_unlock(&ctx->lock);
+        if (snap_conn == 0u && svc_name[0] != '\0' && ctx->vt && ctx->vt->service_matching_open) {
+            uint64_t opened = 0u;
+            if (ctx->vt->service_matching_open(ctx->vt_ctx, svc_name, 0x4148u, &opened) == 0 &&
+                opened != 0u) {
+                pthread_mutex_lock(&ctx->lock);
+                if (ctx->snap_conn == 0u) {
+                    ctx->snap_conn = opened;
+                    opened = 0u;
+                }
+                snap_conn = ctx->snap_conn;
+                pthread_mutex_unlock(&ctx->lock);
+                if (opened != 0u && ctx->vt->service_close) {
+                    (void)ctx->vt->service_close(ctx->vt_ctx, opened);
+                }
+            }
+        }
+        if (snap_conn == 0u) {
+            return M2A_ERR_UNSUPPORTED;
+        }
+        int32_t kr = ios_call_v2_on_conn(ctx, snap_conn, 0x7103u, &req, sizeof(req),
+                                         &resp, sizeof(resp));
+        return (kr == 0 && resp.accepted != 0u) ? M2A_OK : M2A_ERR_UNSUPPORTED;
+    }
+    int32_t kr = v2_call(ctx, 0x7103u, &req, sizeof(req), &resp, sizeof(resp));
+    if (kr != 0 && !ctx->use_tunnel) {
+        size_t out_sz = sizeof(resp);
+        kr = v2_call_tunnel_magic(ctx, M2A_IOS_V2_SEL_GET_DEV_INFO, 0x4e544e4cu,
+                                  0x7103u, &req, sizeof(req), &resp, &out_sz);
+        if (kr != 0 || out_sz != sizeof(resp)) {
+            return M2A_ERR_UNSUPPORTED;
+        }
+    } else if (kr != 0) {
+        return M2A_ERR_UNSUPPORTED;
+    }
+    return (resp.accepted != 0u) ? M2A_OK : M2A_ERR_UNSUPPORTED;
+}
+
+static m2a_status_t ios_xproc_ubwc(void *vctx,
+                                   uint32_t op,
+                                   uint64_t linear_va,
+                                   uint64_t shadow_handle,
+                                   uint32_t base_fmt,
+                                   uint32_t data_offset, uint32_t data_pitch,
+                                   uint32_t meta_offset, uint32_t meta_pitch,
+                                   uint32_t width, uint32_t height,
+                                   uint32_t ios_seed,
+                                   struct m2a_xproc_ubwc_info *out) {
+    struct m2a_ios_ctx *ctx = (struct m2a_ios_ctx *)vctx;
+    if (!ctx || !ctx->abi_v2 || !out) {
+        return M2A_ERR_UNSUPPORTED;
+    }
+    memset(out, 0, sizeof(*out));
+    struct ios_xproc_ubwc_in req;
+    memset(&req, 0, sizeof(req));
+    req.op = op;
+    req.base_fmt = base_fmt;
+    req.linear_va = linear_va;
+    req.shadow_handle = shadow_handle;
+    req.data_offset = data_offset;
+    req.data_pitch = data_pitch;
+    req.meta_offset = meta_offset;
+    req.meta_pitch = meta_pitch;
+    req.width = width;
+    req.height = height;
+    req.ios_seed = ios_seed;
+    struct ios_xproc_ubwc_out resp;
+    memset(&resp, 0, sizeof(resp));
+    int32_t kr = v2_call(ctx, 0x7104u, &req, sizeof(req), &resp, sizeof(resp));
+    if (kr != 0 && !ctx->use_tunnel) {
+        size_t out_sz = sizeof(resp);
+        kr = v2_call_tunnel_magic(ctx, M2A_IOS_V2_SEL_GET_DEV_INFO, 0x4e544e4cu,
+                                  0x7104u, &req, sizeof(req), &resp, &out_sz);
+        if (kr != 0 || out_sz != sizeof(resp)) {
+            return M2A_ERR_UNSUPPORTED;
+        }
+    } else if (kr != 0) {
+        return M2A_ERR_UNSUPPORTED;
+    }
+    if (resp.accepted != 0u && op == 4u && resp.handle != 0u) {
+        m2a_status_t trk = ios_track_bo(ctx, resp.handle, resp.bytes,
+                                        M2A_BO_GPU_READ_ONLY | M2A_BO_EXPLICIT_SYNC,
+                                        0u, 0u, NULL, NULL, true);
+        if (trk != M2A_OK) {
+            (void)ios_release_bo_handle(ctx, resp.handle);
+            return trk;
+        }
+    }
+    out->accepted = resp.accepted;
+    out->gen = resp.gen;
+    out->ios_seed = resp.ios_seed;
+    out->base_fmt = resp.base_fmt;
+    out->handle = resp.handle;
+    out->bytes = resp.bytes;
+    out->data_offset = resp.data_offset;
+    out->data_pitch = resp.data_pitch;
+    out->meta_offset = resp.meta_offset;
+    out->meta_pitch = resp.meta_pitch;
+    out->width = resp.width;
+    out->height = resp.height;
+    return (resp.accepted != 0u) ? M2A_OK : M2A_ERR_UNSUPPORTED;
+}
+
 static const struct m2a_transport_ops g_ios_transport_ops = {
     .query_caps     = ios_query_caps,
     .bo_alloc       = ios_bo_alloc,
@@ -2979,6 +3221,8 @@ static const struct m2a_transport_ops g_ios_transport_ops = {
     .read_timestamp = ios_read_timestamp,
     .set_priority   = ios_set_priority,
     .send_note      = ios_send_note,
+    .register_ubwc_shadow = ios_register_ubwc_shadow,
+    .xproc_ubwc     = ios_xproc_ubwc,
 };
 
 /* --------------------------------------------------------------------------
@@ -3197,6 +3441,10 @@ void m2a_ios_adreno_destroy(void *vctx) {
     ctx->bo_count = 0u;
     ctx->vma_count = 0u;
     memset(ctx->vma_cache, 0, sizeof(ctx->vma_cache));
+    if (ctx->snap_conn != 0u && ctx->vt && ctx->vt->service_close) {
+        (void)ctx->vt->service_close(ctx->vt_ctx, ctx->snap_conn);
+        ctx->snap_conn = 0u;
+    }
     if (ctx->conn != 0u && ctx->vt && ctx->vt->service_close) {
         (void)ctx->vt->service_close(ctx->vt_ctx, ctx->conn);
         ctx->conn = 0u;

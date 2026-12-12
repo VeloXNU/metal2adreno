@@ -14,7 +14,7 @@ struct m2a_compiler_ctx;
 
 #define M2A_DEFAULT_GPU_ID         750u
 #define M2A_DEFAULT_CHIP_ID        0x43051401u
-#define M2A_SHADER_CACHE_ABI_VER   10u
+#define M2A_SHADER_CACHE_ABI_VER   11u
 #define M2A_MAX_SHADER_IO          64u
 #define M2A_MAX_UBO_PUSH_RANGES    64u
 #define M2A_MAX_SAMPLER_PREFETCH   4u
@@ -54,6 +54,8 @@ enum m2a_nir_sysval_id {
     M2A_NIR_SV_BARY_LINEAR_PIXEL         = 60u,
     M2A_NIR_SV_BARY_LINEAR_CENTROID      = 61u,
     M2A_NIR_SV_BARY_LINEAR_SAMPLE        = 62u,
+    M2A_NIR_SV_LOCAL_INVOCATION_ID       = 40u,
+    M2A_NIR_SV_WORKGROUP_ID              = 45u,
 };
 
 enum m2a_nir_vert_attrib_id {

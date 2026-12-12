@@ -204,6 +204,10 @@ struct air_ctx {
     */
    nir_deref_instr **ret_fields;
    unsigned num_ret_fields;
+   struct air_val **ret_ptr_fields;
+   struct air_val *ret_ptr_val;
+   bool ret_is_ptr;
+   bool ret_ptr_conflict;
 
    /* What each module global resolves to, decided once (plan_globals) and
     * turned into a value in whichever function needs it (materialise_globals).

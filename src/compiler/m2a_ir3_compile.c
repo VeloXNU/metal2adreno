@@ -32,6 +32,8 @@ _Static_assert((uint32_t)M2A_NIR_SV_BARY_PERSP_CENTER_RHW == (uint32_t)SYSTEM_VA
 _Static_assert((uint32_t)M2A_NIR_SV_BARY_LINEAR_PIXEL == (uint32_t)SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL, "sv bary lin pix");
 _Static_assert((uint32_t)M2A_NIR_SV_BARY_LINEAR_CENTROID == (uint32_t)SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID, "sv bary lin cent");
 _Static_assert((uint32_t)M2A_NIR_SV_BARY_LINEAR_SAMPLE == (uint32_t)SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE, "sv bary lin samp");
+_Static_assert((uint32_t)M2A_NIR_SV_LOCAL_INVOCATION_ID == (uint32_t)SYSTEM_VALUE_LOCAL_INVOCATION_ID, "sv local_inv_id");
+_Static_assert((uint32_t)M2A_NIR_SV_WORKGROUP_ID == (uint32_t)SYSTEM_VALUE_WORKGROUP_ID, "sv workgroup_id");
 _Static_assert((uint32_t)M2A_NIR_VERT_ATTRIB_GENERIC0 == (uint32_t)VERT_ATTRIB_GENERIC0, "vert generic0");
 _Static_assert((uint32_t)M2A_NIR_VARYING_SLOT_POS == (uint32_t)VARYING_SLOT_POS, "var pos");
 _Static_assert((uint32_t)M2A_NIR_VARYING_SLOT_PSIZ == (uint32_t)VARYING_SLOT_PSIZ, "var psiz");
@@ -142,12 +144,6 @@ m2a_compiler_create(uint32_t gpu_id,
         free(ctx);
         return M2A_ERR_UNSUPPORTED;
     }
-
-    /* Mesa 25.0.7 ir3 emits prefetch_sam/tex/ubo_ir3 with barrier_class=0 while
-     * shpe only carries IR3_BARRIER_CONST_W, allowing ir3_sched to place
-     * sam.base1 r63.x AFTER shpe in early preambles (e.g. RenderBox
-     * glassBackground_v1), hanging Adreno 750 HLSQ (RBBM=0xe10007). */
-    ir3_shader_debug |= IR3_DBG_NODESCPREFETCH;
 
     *out_ctx = ctx;
     return M2A_OK;

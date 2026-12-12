@@ -58,6 +58,20 @@ enum {
     HW_FMT_32_32_32_32_SINT            = 132u,
     HW_FMT_Z24_UNORM_S8_UINT_AS_RGBA8  = 145u,
     HW_FMT_Z24_UNORM_S8_UINT           = 160u,
+    HW_FMT_ASTC_4x4                    = 193u,
+    HW_FMT_ASTC_5x4                    = 194u,
+    HW_FMT_ASTC_5x5                    = 195u,
+    HW_FMT_ASTC_6x5                    = 196u,
+    HW_FMT_ASTC_6x6                    = 197u,
+    HW_FMT_ASTC_8x5                    = 198u,
+    HW_FMT_ASTC_8x6                    = 199u,
+    HW_FMT_ASTC_8x8                    = 200u,
+    HW_FMT_ASTC_10x5                   = 201u,
+    HW_FMT_ASTC_10x6                   = 202u,
+    HW_FMT_ASTC_10x8                   = 203u,
+    HW_FMT_ASTC_10x10                  = 204u,
+    HW_FMT_ASTC_12x10                  = 205u,
+    HW_FMT_ASTC_12x12                  = 206u,
     HW_FMT_NONE                        = 255u,
 
     HW_SWAP_WZYX = 0u,
@@ -387,6 +401,174 @@ static const struct a7xx_format_hw_info g_format_table[] = {
         .rb_fmt = HW_FMT_32_FLOAT, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_32,
         .ifmt_2d = HW_2D_IFMT_FLOAT32, .is_depth = true, .is_stencil = true, .has_alpha = false,
     },
+    [M2A_FMT_ASTC_4x4_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_4x4,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 4u, .block_h = 4u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_5x4_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_5x4,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 5u, .block_h = 4u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_5x5_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_5x5,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 5u, .block_h = 5u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_6x5_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_6x5,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 6u, .block_h = 5u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_6x6_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_6x6,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 6u, .block_h = 6u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_8x5_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_8x5,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 8u, .block_h = 5u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_8x6_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_8x6,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 8u, .block_h = 6u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_8x8_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_8x8,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 8u, .block_h = 8u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_10x5_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_10x5,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 10u, .block_h = 5u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_10x6_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_10x6,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 10u, .block_h = 6u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_10x8_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_10x8,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 10u, .block_h = 8u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_10x10_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_10x10,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 10u, .block_h = 10u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_12x10_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_12x10,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 12u, .block_h = 10u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_12x12_LDR] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_12x12,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = false, .has_alpha = true,
+        .block_w = 12u, .block_h = 12u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_4x4_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_4x4,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 4u, .block_h = 4u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_5x4_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_5x4,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 5u, .block_h = 4u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_5x5_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_5x5,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 5u, .block_h = 5u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_6x5_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_6x5,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 6u, .block_h = 5u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_6x6_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_6x6,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 6u, .block_h = 6u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_8x5_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_8x5,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 8u, .block_h = 5u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_8x6_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_8x6,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 8u, .block_h = 6u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_8x8_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_8x8,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 8u, .block_h = 8u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_10x5_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_10x5,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 10u, .block_h = 5u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_10x6_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_10x6,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 10u, .block_h = 6u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_10x8_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_10x8,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 10u, .block_h = 8u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_10x10_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_10x10,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 10u, .block_h = 10u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_12x10_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_12x10,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 12u, .block_h = 10u, .is_compressed = true,
+    },
+    [M2A_FMT_ASTC_12x12_SRGB] = {
+        .cpp = 16u, .channels = 4u, .vtx_fmt = HW_FMT_NONE, .tex_fmt = HW_FMT_ASTC_12x12,
+        .rb_fmt = HW_FMT_NONE, .swap = HW_SWAP_WZYX, .depth_fmt = HW_DEPTH_NONE,
+        .ifmt_2d = HW_2D_IFMT_RAW, .is_srgb = true, .has_alpha = true,
+        .block_w = 12u, .block_h = 12u, .is_compressed = true,
+    },
 };
 
 static uint32_t align_u32(uint32_t v, uint32_t align) {
@@ -531,6 +713,10 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
     out->cpp_shift = (uint8_t)log2_floor_u32(out->cpp);
 
     bool is_ds = fi->is_depth || fi->is_stencil;
+    bool is_comp = fi->is_compressed;
+    uint32_t bw = a7xx_fmt_block_w(fi);
+    uint32_t bh = a7xx_fmt_block_h(fi);
+    uint32_t nblocksx0 = (desc->width + bw - 1u) / bw;
     bool linear_req = (desc->usage_flags & M2A_TEX_USAGE_LINEAR) != 0u;
     bool shader_write = (desc->usage_flags & M2A_TEX_USAGE_SHADER_WRITE) != 0u;
     bool ubwc_req = (desc->usage_flags & M2A_TEX_USAGE_ALLOW_UBWC) != 0u;
@@ -539,7 +725,7 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
     if (is_ds) {
         out->tile_mode = A7XX_TILE_3;
         out->tile_all = true;
-    } else if (linear_req || desc->width < 16u || desc->height < 4u ||
+    } else if (linear_req || is_comp || desc->width < 16u || desc->height < 4u ||
                desc->type == A7XX_TEX_TYPE_1D || desc->explicit_pitch != 0u) {
         out->tile_mode = A7XX_TILE_LINEAR;
     } else {
@@ -561,7 +747,7 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
     bool is_8bpp = (fi->cpp == 1u);
     uint32_t ubwc_bw = 0u, ubwc_bh = 0u;
     ubwc_block_dims(out->cpp, samples, desc->format, &ubwc_bw, &ubwc_bh);
-    out->ubwc_enabled = ubwc_req && chip_ubwc && !shader_write && !is_8bpp &&
+    out->ubwc_enabled = ubwc_req && chip_ubwc && !shader_write && !is_8bpp && !is_comp &&
                         (desc->format != M2A_FMT_D32_FLOAT_S8_UINT) &&
                         (out->tile_mode != A7XX_TILE_LINEAR) &&
                         !(depth > 1u && mips > 1u) && (ubwc_bw > 0u);
@@ -582,7 +768,7 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
                               : (out->cpp == 1u ? 64u : (out->cpp == 2u ? 128u : 256u));
     } else {
         out->base_align = 64u;
-        if (desc->explicit_pitch != 0u) {
+        if (desc->explicit_pitch != 0u || is_comp) {
             /* Hardware linear surfaces only require 64B (1 << 6) pitch granularity. */
             pitchalign_shift = 0u;
         } else {
@@ -594,12 +780,12 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
     uint32_t align_bytes = 1u << out->pitchalign;
     if (desc->explicit_pitch != 0u) {
         if ((desc->explicit_pitch & (align_bytes - 1u)) != 0u ||
-            desc->explicit_pitch < desc->width * out->cpp) {
+            desc->explicit_pitch < nblocksx0 * out->cpp) {
             return M2A_ERR_INVALID_ARG;
         }
         out->pitch0 = desc->explicit_pitch;
     } else {
-        out->pitch0 = align_u32(desc->width * out->cpp, align_bytes);
+        out->pitch0 = align_u32(nblocksx0 * out->cpp, align_bytes);
     }
 
     uint32_t ubwc_w0 = (mips > 1u) ? next_pow2_u32(desc->width) : desc->width;
@@ -616,14 +802,15 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
         uint32_t pitch = a7xx_tex_mip_pitch(out, lvl);
         uint32_t h = minify_u32(desc->height, lvl);
         uint32_t d = minify_u32(depth, lvl);
+        uint32_t nblocksy = (h + bh - 1u) / bh;
         if (tm != A7XX_TILE_LINEAR) {
-            h = align_u32(h, heightalign);
+            nblocksy = align_u32(nblocksy, heightalign);
         }
         if (lvl == mips - 1u) {
-            h = align_u32(h, 4u);
+            nblocksy = align_u32(nblocksy, 4u);
         }
 
-        uint32_t sz0 = pitch * h;
+        uint32_t sz0 = pitch * nblocksy;
         if (desc->type == A7XX_TEX_TYPE_3D) {
             sz0 = align_u32(sz0, 4096u);
         }
@@ -770,6 +957,21 @@ static m2a_status_t pack_tex_or_storage_const64(uint32_t out_dwords[16],
 
     uint32_t w = minify_u32(l->width0, view->base_mip);
     uint32_t h = minify_u32(l->height0, view->base_mip);
+    const struct a7xx_format_hw_info *lfi = a7xx_get_format_info(l->format);
+    uint32_t lbw = a7xx_fmt_block_w(lfi);
+    uint32_t lbh = a7xx_fmt_block_h(lfi);
+    uint32_t vbw = a7xx_fmt_block_w(fi);
+    uint32_t vbh = a7xx_fmt_block_h(fi);
+    if (lbw > 1u && vbw == 1u) {
+        w = (w + lbw - 1u) / lbw;
+    } else if (lbw == 1u && vbw > 1u) {
+        w *= vbw;
+    }
+    if (lbh > 1u && vbh == 1u) {
+        h = (h + lbh - 1u) / lbh;
+    } else if (lbh == 1u && vbh > 1u) {
+        h *= vbh;
+    }
     enum a7xx_tile_mode tm = a7xx_tex_mip_tile_mode(l, view->base_mip);
     uint32_t pitch = a7xx_tex_mip_pitch(l, view->base_mip);
     uint64_t base_addr = view->base_iova + a7xx_tex_surface_offset(l, view->base_mip, view->base_layer);

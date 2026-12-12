@@ -708,8 +708,9 @@ static void test_deferred_free_while_in_flight_drains_on_idle(void) {
     gops.submit = delayed_submit;
     gops.wait_fence = delayed_wait_fence;
 
+    struct m2a_device_config dcfg = { .bo_pool_max_bytes = 64u * 1024u * 1024u };
     struct m2a_device *dev = NULL;
-    M2A_ASSERT(m2a_device_create(&gops, &g, NULL, &dev) == M2A_OK);
+    M2A_ASSERT(m2a_device_create(&gops, &g, &dcfg, &dev) == M2A_OK);
     struct m2a_queue *q = NULL;
     M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
 
@@ -842,8 +843,9 @@ static void test_deferred_drain_stops_when_concurrent_submit_starts(void) {
     gops.submit = delayed_submit;
     gops.wait_fence = delayed_wait_fence;
 
+    struct m2a_device_config dcfg = { .bo_pool_max_bytes = 64u * 1024u * 1024u };
     struct m2a_device *dev = NULL;
-    M2A_ASSERT(m2a_device_create(&gops, &g, NULL, &dev) == M2A_OK);
+    M2A_ASSERT(m2a_device_create(&gops, &g, &dcfg, &dev) == M2A_OK);
     g.dev = dev;
     struct m2a_queue *q = NULL;
     M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);

@@ -210,7 +210,8 @@ m2a_status_t a7xx_blit_emit_cs(struct m2a_cs *cs,
                                         src_fmt, op->src_x + sw);
     }
     bool unaligned_src = !is_clear && !op->src_layout && op->height > 1u &&
-                         ((src_pitch & 0xfu) != 0u);
+                         ((src_fi->cpp >= 16u) ? ((src_pitch & 0x3fu) != 0u)
+                                               : ((src_pitch & 0xfu) != 0u));
     uint32_t per_row_dw = (unaligned_src && unaligned_dst) ? 40u : 24u;
     if ((unaligned_dst || unaligned_src) && op->height > (UINT32_MAX - 128u) / per_row_dw) {
         return M2A_ERR_NO_MEM;
@@ -315,6 +316,16 @@ m2a_status_t a7xx_blit_emit_cs(struct m2a_cs *cs,
         }
         if (src_h == 0u) {
             src_h = 1u;
+        }
+        if (op->src_layout) {
+            const struct a7xx_format_hw_info *slfi =
+                a7xx_get_format_info(op->src_layout->format);
+            if (slfi && slfi->is_compressed && !src_fi->is_compressed) {
+                uint32_t sbw = a7xx_fmt_block_w(slfi);
+                uint32_t sbh = a7xx_fmt_block_h(slfi);
+                src_w = (src_w + sbw - 1u) / sbw;
+                src_h = (src_h + sbh - 1u) / sbh;
+            }
         }
 
         uint32_t src_cntl = ((uint32_t)A7XX_TEX_TYPE_2D & 0x7u) << 29;

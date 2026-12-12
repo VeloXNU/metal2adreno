@@ -72,8 +72,21 @@ struct m2a_bb_ubwc_shadow {
     uint32_t               last_seed;
     uint64_t               last_used;
     BOOL                   valid;
+    BOOL                   dpu_ubwc_attempted;
+    BOOL                   dpu_ubwc_registered;
+    BOOL                   xproc_ubwc_attempted;
+    BOOL                   xproc_ubwc_registered;
+    uint32_t               xproc_registered_seed;
+    uint32_t               render_count;
+    uint8_t                dpu_ubwc_tries;
+    BOOL                   linear_stale;
+    uint64_t               linear_va;
+    uint64_t               idle_sync_seq;
     struct m2a_bo         *shadow_bo;
     struct a7xx_tex_layout shadow_layout;
+    struct m2a_bo         *linear_bo;
+    struct a7xx_tex_layout linear_layout;
+    uint32_t               linear_pitch;
     uint32_t               const64_unorm[16];
     uint32_t               const64_srgb[16];
     BOOL                   has_const64_unorm;
@@ -95,6 +108,40 @@ struct m2a_bb_cb_dirty_shadow {
     uint64_t               linear_offset;
     struct a7xx_tex_layout linear_layout;
     uint32_t               linear_pitch;
+};
+
+#define M2A_XPROC_SHADOW_MAX 64u
+
+struct m2a_xproc_ubwc_cache {
+    uint32_t               sid;
+    uint32_t               width;
+    uint32_t               height;
+    uint32_t               base_fmt;
+    uint32_t               last_seed;
+    uint32_t               kernel_gen;
+    uint64_t               last_validated_cb_seq;
+    uint64_t               last_used;
+    BOOL                   valid;
+    struct m2a_bo         *shadow_bo;
+    struct a7xx_tex_layout shadow_layout;
+    uint32_t               const64_unorm[16];
+    uint32_t               const64_srgb[16];
+    BOOL                   has_const64_unorm;
+    BOOL                   has_const64_srgb;
+};
+
+struct m2a_unaligned_ios_shadow_entry {
+    uintptr_t       key;           /* IOSurfaceID when != 0, else (uintptr_t)IOSurfaceRef */
+    bool            is_ptr_key;
+    uint32_t        plane;
+    uint32_t        aligned_pitch;
+    uint64_t        total_bytes;
+    struct m2a_bo  *bo;
+    pthread_mutex_t io_lock;
+    uint32_t        synced_seed;
+    bool            seed_valid;
+    uint32_t        pending_gpu_writes;
+    uint32_t        refcnt;
 };
 
 #ifdef M2A_ENABLE_COMPILER
@@ -141,6 +188,10 @@ struct m2a_plugin_device_state {
     struct m2a_iosurface_cache_entry *surface_cache;
     uint32_t              surface_cache_count;
     uint32_t              surface_cache_cap;
+    pthread_mutex_t                        unaligned_shadow_lock;
+    struct m2a_unaligned_ios_shadow_entry **unaligned_shadows;
+    uint32_t                               unaligned_shadow_count;
+    uint32_t                               unaligned_shadow_cap;
     uint64_t              surface_cache_bytes;
     uint64_t              surface_cache_max_bytes;
     uint32_t              surface_cache_max_entries;
@@ -204,6 +255,17 @@ struct m2a_plugin_device_state {
     atomic_uint_fast64_t  bb_sh_inval;
     atomic_uint_fast64_t  bb_sh_res_px;
     atomic_uint_fast64_t  bb_sh_full_px;
+    atomic_uint_fast64_t  bb_sh_dpu_skip;
+    atomic_bool           bb_snap_thread_started;
+    pthread_mutex_t       xproc_shadow_lock;
+    struct m2a_xproc_ubwc_cache xproc_shadows[M2A_XPROC_SHADOW_MAX];
+    atomic_uint_fast64_t  xproc_shadow_seq;
+    atomic_uint_fast64_t  xproc_cb_seq;
+    atomic_uint_fast64_t  xproc_hits;
+    atomic_uint_fast64_t  xproc_imports;
+    atomic_uint_fast64_t  xproc_misses;
+    atomic_uint_fast64_t  xproc_seed_mismatch;
+    atomic_uint_fast32_t  xproc_log_stage;
     struct a7xx_depth_stencil_cso default_ds_cso;
     struct a7xx_blend_cso         default_blend_cso;
     struct a7xx_vertex_input_cso  default_vi_cso;
@@ -276,6 +338,12 @@ static inline bool m2a_plugin_is_backboardd(void) {
     int v = atomic_load_explicit(&g_m2a_bb_cached, memory_order_relaxed);
     return (v >= 0) ? (v != 0) : m2a_plugin_is_backboardd_slow();
 }
+extern atomic_int g_m2a_bb_prof_cached;
+bool m2a_plugin_bb_prof_enabled_slow(void);
+static inline bool m2a_plugin_bb_prof_enabled(void) {
+    int v = atomic_load_explicit(&g_m2a_bb_prof_cached, memory_order_relaxed);
+    return (v >= 0) ? (v != 0) : m2a_plugin_bb_prof_enabled_slow();
+}
 #ifdef M2A_ENABLE_COMPILER
 void m2a_plugin_pack_inline_sampler(const struct m2a_inline_sampler *is, uint32_t outDwords4[4]);
 #endif
@@ -296,12 +364,27 @@ void m2a_plugin_maybe_log_bo_stat(id<MTLDevice> dev);
 BOOL m2a_plugin_single_sample_enabled(void);
 m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef surf,
                                                 BOOL needsWrite, struct m2a_bo **outBO);
+m2a_status_t m2a_plugin_acquire_unaligned_ios_shadow(id<MTLDevice> dev,
+                                                     IOSurfaceRef iosurface,
+                                                     uint32_t plane,
+                                                     uint32_t aligned_pitch,
+                                                     uint64_t total_bytes,
+                                                     struct m2a_unaligned_ios_shadow_entry **out_entry);
+void m2a_plugin_release_unaligned_ios_shadow(id<MTLDevice> dev,
+                                             struct m2a_unaligned_ios_shadow_entry *entry);
 void m2a_plugin_trim_iosurface_cache(id<MTLDevice> dev, bool dropAll);
 void m2a_plugin_note_daemon_activity(id<MTLDevice> dev);
 bool m2a_plugin_alloc_pso_state(id<MTLDevice> dev, const uint32_t *words, uint32_t dwords,
                                 struct m2a_bo **outBO, uint64_t *outIOVA);
 void m2a_plugin_ensure_default_csos(id<MTLDevice> dev, struct m2a_plugin_device_state *st);
 void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t sid);
+void m2a_plugin_send_log_note_async(id<MTLDevice> dev, const char *line);
+void m2a_plugin_send_log_notes_async(id<MTLDevice> dev, NSArray<NSString *> *lines);
+void m2a_plugin_log_bb_stall(id<MTLDevice> dev, const char *op, uint64_t t0Ns, uint64_t sz, uint64_t threshUs);
+uint64_t m2a_plugin_tls_res_ns_get(void);
+void m2a_plugin_tls_res_reset_cb(void);
+void m2a_plugin_tls_res_top(const char **outOp, uint64_t *outMaxUs, uint32_t *outCnt);
+void m2a_plugin_preload_shader_cache_async(id<MTLDevice> dev);
 
 #ifdef __cplusplus
 }
@@ -430,6 +513,7 @@ void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t s
     os_unfair_lock       _retainLock;
     struct m2a_plugin_device_state *_devState;
     BOOL                 _isBB;
+    BOOL                 _bbProf;
     BOOL                 _singleSample;
 @private
     M2ACommandQueue     *_queue;
@@ -445,6 +529,8 @@ void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t s
     NSMutableArray      *_mirroredBufferTargets;
     NSMutableArray      *_mirroredReadbackBuffers;
     NSMutableArray      *_hostImportDirtyBOs;
+    NSMutableArray      *_unalignedIosReadTextures;
+    NSMutableArray      *_unalignedIosWriteTextures;
     NSMutableArray      *_usedResidencySets;
     BOOL                 _usedResidencySet;
     dispatch_group_t     _completionGroup;
@@ -463,10 +549,28 @@ void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t s
     pthread_mutex_t      _schedLock;
     pthread_cond_t       _schedCond;
     uint64_t             _createTimeNs;
+    uint64_t             _createCpuNs;
+    uint64_t             _encodeCpuNs;
+    uint64_t             _createResNs;
+    uint64_t             _encodeResNs;
+    uint32_t             _commitCpuId;
+    const char          *_encodeTopOp;
+    uint64_t             _encodeTopOpUs;
+    uint32_t             _encodeResCnt;
     uint64_t             _submitTimeNs;
+    uint64_t             _m2aEncWallNs;
+    uint64_t             _m2aEncOpenNs;
+    uint64_t             _m2aInTicks;
+    uint64_t             _bbRpInitNs;
+    uint64_t             _bbRpEndNs;
+    uint32_t             _bbRpCount;
+    uint32_t             _bbDrawCount;
     struct m2a_cb_recorder *_traceRec;
     struct m2a_bb_cb_dirty_shadow _bbDirtyShadows[M2A_BB_SHADOW_MAX];
     uint32_t             _bbDirtyShadowCount;
+    uint32_t             _xprocDeferredSids[M2A_BB_SHADOW_MAX];
+    uint32_t             _xprocDeferredSidCount;
+    uint64_t             _xprocCbSeq;
 }
 - (instancetype)initWithQueue:(M2ACommandQueue *)queue retainedReferences:(BOOL)retained;
 - (struct m2a_cmdbuf *)coreCmdBuf;
@@ -474,6 +578,11 @@ void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t s
 - (BOOL)usedResidencySet;
 - (BOOL)profEnc;
 - (void)markHasGpuWork;
+- (void)_markM2aEncStart;
+- (void)_markM2aEncEnd;
+- (void)_addM2aInTicks:(uint64_t)ticks;
+- (void)_addBbRpEndNs:(uint64_t)ns;
+- (void)_noteBbDraw;
 - (void)markBbShadowDirtySid:(uint32_t)sid
                     shadowBO:(struct m2a_bo *)shBO
                 shadowLayout:(const struct a7xx_tex_layout *)shLayout
@@ -484,11 +593,13 @@ void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t s
                             x1:(uint32_t)x1
                             y1:(uint32_t)y1;
 - (void)resolveBbDirtyShadowsBeforeCommit;
+- (void)resolveBbDirtyShadowsForCommit:(BOOL)deferDpuUbwc;
 - (void)retainResourceForLifetime:(id)resource;
 - (struct m2a_bo *)bindMirroredInputBuffer:(M2ABuffer *)buffer cmdBuf:(struct m2a_cmdbuf *)coreCB;
 - (void)trackMirroredBuffer:(M2ABuffer *)buffer;
 - (void)trackMirroredReadbackBuffer:(M2ABuffer *)buffer;
 - (void)trackHostImportBO:(struct m2a_bo *)bo isWrite:(BOOL)isWrite;
+- (void)trackUnalignedIOSurfaceTexture:(M2ATexture *)texture isWrite:(BOOL)isWrite;
 - (NSMutableDictionary *)userDictionary;
 - (void)setResponsibleTaskIDs:(const unsigned int *)ids count:(NSUInteger)count;
 - (NSUInteger)protectionOptions;
@@ -706,6 +817,7 @@ struct m2a_rp_sh_bin {
     uint32_t                     _color0ShadowSid;
     BOOL                         _color0ShadowStore;
     BOOL                         _isBB;
+    BOOL                         _bbProf;
     uint8_t                      _colorResolveMask;
     uint8_t                      _colorSrcMask;
     uint8_t                      _colorIosMask;
@@ -736,6 +848,9 @@ struct m2a_rp_sh_bin {
     uint8_t                      _pendingOobReason;
     struct m2a_rp_trace_state   *_traceState;
     BOOL                         _g24Track;
+    BOOL                         _wpTrack;
+    uint32_t                     _wpMaxCode;
+    char                         _wpTopFn[16];
     M2ARenderPipelineState      *_g24LastPso;
     uint32_t                     _g24PipeSwitches;
     uint32_t                     _g24MaxFr;
@@ -756,6 +871,10 @@ struct m2a_rp_sh_bin {
     uint32_t                     _g24PvtDraws;
     uint32_t                     _g24S64Draws;
     uint32_t                     _g24EpDraws;
+    uint64_t                     _lastDrawPreTicks;
+    uint64_t                     _lastDrawStartTicks;
+    uint64_t                     _lastDrawFlushTicks;
+    uint64_t                     _lastDrawEmitTicks;
     uint32_t                     _g24LastIsS64;
     uint32_t                     _g24LastIsEp;
     uint32_t                     _g24LastHasPvt;
@@ -1009,6 +1128,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
     uint32_t           _cachedTexConst64[16];
     BOOL               _hasHwLayout;
     BOOL               _hasCachedTexConst64;
+    BOOL               _unalignedIosShadow;
+    NSUInteger         _unalignedIosPitch;
+    struct m2a_unaligned_ios_shadow_entry *_unalignedIosEntry;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                     descriptor:(MTLTextureDescriptor *)descriptor
@@ -1020,6 +1142,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
                           heap:(id<MTLHeap>)heap
                     heapOffset:(NSUInteger)heapOffset;
 - (struct m2a_bo *)coreBO;
+- (M2ATexture *)unalignedIOSurfaceRoot;
+- (void)incUnalignedIOSurfacePendingWrite;
+- (void)decUnalignedIOSurfacePendingWrite;
+- (void)syncFromUnalignedIOSurface;
+- (void)syncToUnalignedIOSurface;
 - (void)rebindBackingBufferBO:(struct m2a_bo *)newBO cmdBuf:(struct m2a_cmdbuf *)coreCB;
 - (const struct a7xx_tex_layout *)hwLayout;
 - (enum a7xx_pixel_format)hwPixelFormat;
@@ -1173,6 +1300,7 @@ struct m2a_lib_fn_meta {
 - (NSString *)name;
 - (NSString *)sourceName;
 - (M2ALibrary *)library;
+- (NSData *)extractRawBitcode;
 - (MTLFunctionType)functionType;
 - (NSUInteger)patchType;
 - (NSInteger)patchControlPointCount;
@@ -1327,6 +1455,8 @@ struct m2a_lib_fn_meta {
     BOOL       _hasDriverParamsUbo;
     uint32_t   _driverParamsUboSlot;
     uint32_t   _driverParamsUboSize;
+    uint32_t   _numDriverParams;
+    uint32_t   _driverParamsDstVec4;
     struct m2a_bo *_driverParamsBO;
     uint32_t   _pvtmemBytes;
     BOOL       _pvtmemPerWave;
@@ -1352,6 +1482,8 @@ struct m2a_lib_fn_meta {
 - (BOOL)usesBindlessTex;
 - (BOOL)usesBindlessSamp;
 - (BOOL)usesBindlessBuf;
+- (uint32_t)numDriverParams;
+- (uint32_t)driverParamsDstVec4;
 #ifdef M2A_ENABLE_COMPILER
 - (uint32_t)inlineSamplers:(const struct m2a_inline_sampler **)outSamps;
 #endif
@@ -1464,6 +1596,48 @@ struct m2a_arg_slot {
                      arguments:(NSArray *)arguments;
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                    bufferIndex:(NSUInteger)bufferIndex;
+@end
+
+
+typedef struct {
+    uint64_t val[2];
+} M2ATextureLayoutWatermark;
+
+@interface M2ATextureLayout : M2AObject {
+@package
+    struct a7xx_tex_layout    _hwLayout;
+    enum a7xx_pixel_format    _hwFormat;
+    MTLPixelFormat            _pixelFormat;
+    NSUInteger                _size;
+    NSUInteger                _alignment;
+    MTLSize                   _copyGranularity;
+    M2ATextureLayoutWatermark _watermark;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                    descriptor:(MTLTextureDescriptor *)descriptor
+          isHeapOrBufferBacked:(BOOL)backed;
+- (NSUInteger)size;
+- (NSUInteger)alignment;
+- (MTLSize)copyGranularity;
+- (M2ATextureLayoutWatermark)watermark;
+- (void)initializeTextureMemory:(void *)textureMemory;
+- (void)finalizeTextureMemory:(void *)textureMemory;
+- (void)copyFromLinearBytes:(const void *)linearBytes
+               linearOffset:(NSUInteger)linearOffset
+          linearBytesPerRow:(NSUInteger)linearBytesPerRow
+        linearBytesPerImage:(NSUInteger)linearBytesPerImage
+            toTextureMemory:(void *)textureMemory
+               textureSlice:(NSUInteger)textureSlice
+               textureLevel:(NSUInteger)textureLevel
+              textureRegion:(MTLRegion)textureRegion;
+- (void)copyFromTextureMemory:(const void *)textureMemory
+                 textureSlice:(NSUInteger)textureSlice
+                 textureLevel:(NSUInteger)textureLevel
+                textureRegion:(MTLRegion)textureRegion
+                toLinearBytes:(void *)linearBytes
+                 linearOffset:(NSUInteger)linearOffset
+            linearBytesPerRow:(NSUInteger)linearBytesPerRow
+          linearBytesPerImage:(NSUInteger)linearBytesPerImage;
 @end
 
 #endif /* M2A_PLUGIN_H */

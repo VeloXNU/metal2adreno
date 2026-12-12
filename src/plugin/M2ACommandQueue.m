@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #endif
@@ -165,6 +166,26 @@ static uint64_t m2a_now_ns(void) {
 #endif
 }
 
+static inline uint64_t m2a_thread_cpu_ns(void) {
+#ifdef __APPLE__
+    thread_basic_info_data_t bi;
+    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(pthread_self()),
+                    THREAD_BASIC_INFO,
+                    (thread_info_t)&bi,
+                    &cnt) == KERN_SUCCESS) {
+        uint64_t us = ((uint64_t)bi.user_time.seconds + (uint64_t)bi.system_time.seconds) * 1000000ULL +
+                      (uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds;
+        return us * 1000ULL;
+    }
+    return 0ULL;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
 static inline uint64_t m2a_now_ticks(void) {
 #ifdef __APPLE__
     return mach_absolute_time();
@@ -195,6 +216,16 @@ static bool           g_m2a_bc_env = false;
 static inline bool m2a_is_backboardd(void) {
     return m2a_plugin_is_backboardd();
 }
+
+static inline bool m2a_is_wallpaper(void) {
+    static int s_wp = -1;
+    if (__builtin_expect(s_wp < 0, 0)) {
+        const char *p = getprogname();
+        s_wp = (p && strncmp(p, "MercuryPoster", 13) == 0) ? 1 : 0;
+    }
+    return s_wp != 0;
+}
+static atomic_uint_fast32_t g_m2a_wp_ts_logged = 0u;
 
 static inline void m2a_prof_record_set_ticks(uint64_t t0);
 
@@ -533,25 +564,98 @@ static inline BOOL m2a_bb_tex_shadow_eligible(M2ATexture *tex) {
     return m2a_bb_tex_is_identity_swizzle(tex->_swizzle);
 }
 
+static uint64_t m2a_iosurf_linear_va(IOSurfaceRef surf) {
+    if (!surf) {
+        return 0ULL;
+    }
+    void *linVa = IOSurfaceGetBaseAddress(surf);
+    if (!linVa) {
+        if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == 0) {
+            linVa = IOSurfaceGetBaseAddress(surf);
+            (void)IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        }
+    }
+    return (uint64_t)(uintptr_t)linVa;
+}
+
 void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t sid) {
     if (!st || sid == 0u ||
         atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) == 0u) {
         return;
     }
+    uint64_t unregVa = 0ULL;
+    BOOL unregDpu = NO;
+    BOOL unregXproc = NO;
+    struct m2a_bo *relLinBO = NULL;
     pthread_mutex_lock(&st->bb_shadow_lock);
     uint32_t cnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
     for (uint32_t i = 0u; i < cnt && i < M2A_BB_SHADOW_MAX; i++) {
-        if (st->bb_shadows[i].sid == sid) {
-            st->bb_shadows[i].valid = NO;
+        struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
+        if (e->sid == sid) {
+            e->valid = NO;
+            if (e->dpu_ubwc_registered) {
+                unregDpu = YES;
+                unregVa = e->linear_va;
+                e->dpu_ubwc_registered = NO;
+            }
+            if (e->xproc_ubwc_registered) {
+                unregXproc = YES;
+                if (unregVa == 0ULL) {
+                    unregVa = e->linear_va;
+                }
+                e->xproc_ubwc_registered = NO;
+            }
+            e->dpu_ubwc_attempted = NO;
+            e->dpu_ubwc_tries = 0u;
+            e->xproc_ubwc_attempted = NO;
+            e->xproc_registered_seed = 0u;
+            e->render_count = 0u;
+            e->linear_stale = NO;
+            e->linear_va = 0ULL;
+            e->idle_sync_seq++;
+            relLinBO = e->linear_bo;
+            e->linear_bo = NULL;
             (void)atomic_fetch_add_explicit(&st->bb_sh_inval, 1u, memory_order_relaxed);
             break;
         }
     }
     pthread_mutex_unlock(&st->bb_shadow_lock);
+    if (relLinBO) {
+        m2a_bo_release(relLinBO);
+    }
+    if (unregVa != 0ULL && st->core_dev) {
+        if (unregDpu) {
+            (void)m2a_device_register_ubwc_shadow(st->core_dev, unregVa,
+                                                  0ULL, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        }
+        if (unregXproc) {
+            (void)m2a_device_xproc_ubwc_unregister(st->core_dev, unregVa);
+        }
+    }
+}
+
+static void m2a_bb_shadow_finish_evict(struct m2a_device *coreDev,
+                                       struct m2a_bo *evictLinBO,
+                                       uint64_t evictVa,
+                                       BOOL evictDpu,
+                                       BOOL evictXproc) {
+    if (evictLinBO) {
+        m2a_bo_release(evictLinBO);
+    }
+    if (evictVa != 0ULL && coreDev) {
+        if (evictDpu) {
+            (void)m2a_device_register_ubwc_shadow(coreDev, evictVa,
+                                                  0ULL, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        }
+        if (evictXproc) {
+            (void)m2a_device_xproc_ubwc_unregister(coreDev, evictVa);
+        }
+    }
 }
 
 static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
                                      M2ATexture *tex,
+                                     BOOL isBB,
                                      struct m2a_bo **outBO,
                                      struct a7xx_tex_layout *outLayout,
                                      BOOL *outNeedSyncIn,
@@ -572,6 +676,10 @@ static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
     const struct m2a_chip_info *chip = m2a_device_chip_info(st->core_dev);
     uint32_t w = (uint32_t)tex->_width;
     uint32_t h = (uint32_t)tex->_height;
+    if (isBB && !(baseFmt == M2A_FMT_BGRA8_UNORM &&
+                  ((w == 1800u && h == 2880u) || (w == 2880u && h == 1800u)))) {
+        return NO;
+    }
 
     pthread_mutex_lock(&st->bb_shadow_lock);
     uint32_t cnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
@@ -584,9 +692,24 @@ static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
     }
     struct m2a_bb_ubwc_shadow *entry = NULL;
     BOOL newlyAdded = NO;
+    uint64_t evictVa = 0ULL;
+    BOOL evictDpu = NO;
+    BOOL evictXproc = NO;
+    struct m2a_bo *evictLinBO = NULL;
     if (foundIdx >= 0) {
         entry = &st->bb_shadows[foundIdx];
         if (entry->width != w || entry->height != h || entry->base_fmt != baseFmt) {
+            if (entry->dpu_ubwc_registered) {
+                evictDpu = YES;
+                evictVa = entry->linear_va;
+            }
+            if (entry->xproc_ubwc_registered) {
+                evictXproc = YES;
+                if (evictVa == 0ULL) {
+                    evictVa = entry->linear_va;
+                }
+            }
+            evictLinBO = entry->linear_bo;
             if (entry->shadow_bo) {
                 m2a_bo_release(entry->shadow_bo);
             }
@@ -608,11 +731,48 @@ static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
             }
         }
         entry = &st->bb_shadows[lruIdx];
+        if (entry->dpu_ubwc_registered) {
+            evictDpu = YES;
+            evictVa = entry->linear_va;
+        }
+        if (entry->xproc_ubwc_registered) {
+            evictXproc = YES;
+            if (evictVa == 0ULL) {
+                evictVa = entry->linear_va;
+            }
+        }
+        evictLinBO = entry->linear_bo;
         if (entry->shadow_bo) {
             m2a_bo_release(entry->shadow_bo);
         }
         memset(entry, 0, sizeof(*entry));
         entry->sid = sid;
+    }
+
+    if (isBB && !entry->dpu_ubwc_registered && entry->dpu_ubwc_tries >= 5u) {
+        entry->valid = NO;
+        entry->last_used = atomic_fetch_add_explicit(&st->bb_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        if (newlyAdded) {
+            atomic_store_explicit(&st->bb_shadow_count, cnt + 1u, memory_order_release);
+        }
+        pthread_mutex_unlock(&st->bb_shadow_lock);
+        m2a_bb_shadow_finish_evict(st->core_dev, evictLinBO, evictVa, evictDpu, evictXproc);
+        return NO;
+    }
+
+    if (!isBB && !entry->shadow_bo && entry->render_count == 0u) {
+        entry->width = w;
+        entry->height = h;
+        entry->base_fmt = baseFmt;
+        entry->render_count = 1u;
+        entry->valid = NO;
+        entry->last_used = atomic_fetch_add_explicit(&st->bb_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        if (newlyAdded) {
+            atomic_store_explicit(&st->bb_shadow_count, cnt + 1u, memory_order_release);
+        }
+        pthread_mutex_unlock(&st->bb_shadow_lock);
+        m2a_bb_shadow_finish_evict(st->core_dev, evictLinBO, evictVa, evictDpu, evictXproc);
+        return NO;
     }
 
     if (!entry->shadow_bo) {
@@ -674,32 +834,390 @@ static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
         }
     }
 
+    entry->render_count++;
     BOOL needSyncIn = (!entry->valid || entry->last_seed != curSeed);
     entry->valid = YES;
     entry->last_seed = curSeed;
     entry->last_used = atomic_fetch_add_explicit(&st->bb_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
+    BOOL needRegDpuUbwc = NO;
+    BOOL needRegXproc = NO;
+    BOOL needUpdateXprocSeed = NO;
+    uint64_t updXprocVa = entry->linear_va;
+    struct a7xx_tex_layout regLayout = entry->shadow_layout;
+    if (isBB) {
+        if (!entry->dpu_ubwc_registered && entry->render_count >= 2u &&
+            entry->dpu_ubwc_tries < 5u && baseFmt == M2A_FMT_BGRA8_UNORM &&
+            ((w == 1800u && h == 2880u) || (w == 2880u && h == 1800u)) &&
+            entry->shadow_layout.tile_mode == A7XX_TILE_3 &&
+            entry->shadow_layout.ubwc_enabled) {
+            entry->dpu_ubwc_tries++;
+            entry->dpu_ubwc_attempted = YES;
+            needRegDpuUbwc = YES;
+        }
+    } else {
+        if (!entry->xproc_ubwc_attempted && entry->render_count >= 2u &&
+            entry->shadow_layout.tile_mode == A7XX_TILE_3 &&
+            entry->shadow_layout.ubwc_enabled) {
+            entry->xproc_ubwc_attempted = YES;
+            needRegXproc = YES;
+        } else if (entry->xproc_ubwc_registered &&
+                   entry->xproc_registered_seed != curSeed &&
+                   updXprocVa != 0ULL) {
+            needUpdateXprocSeed = YES;
+        }
+    }
     *outBO = m2a_bo_retain(entry->shadow_bo);
     *outLayout = entry->shadow_layout;
     *outNeedSyncIn = needSyncIn;
     *outSid = sid;
     pthread_mutex_unlock(&st->bb_shadow_lock);
 
+    m2a_bb_shadow_finish_evict(st->core_dev, evictLinBO, evictVa, evictDpu, evictXproc);
+    if (needRegDpuUbwc && *outBO) {
+        uint64_t linVa = m2a_iosurf_linear_va(tex->_iosurface);
+        if (linVa != 0ULL &&
+            m2a_device_register_ubwc_shadow(st->core_dev,
+                                            linVa,
+                                            (*outBO)->handle,
+                                            regLayout.slices[0].offset,
+                                            regLayout.slices[0].pitch,
+                                            regLayout.ubwc_slices[0].offset,
+                                            regLayout.ubwc_slices[0].pitch,
+                                            w, h, 0u) == M2A_OK) {
+            pthread_mutex_lock(&st->bb_shadow_lock);
+            uint32_t curCnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+            for (uint32_t i = 0u; i < curCnt && i < M2A_BB_SHADOW_MAX; i++) {
+                struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
+                if (e->sid == sid && e->shadow_bo == *outBO) {
+                    e->dpu_ubwc_registered = YES;
+                    e->linear_va = linVa;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&st->bb_shadow_lock);
+        }
+    }
+    if (needRegXproc && *outBO) {
+        uint64_t linVa = m2a_iosurf_linear_va(tex->_iosurface);
+        if (linVa != 0ULL &&
+            m2a_device_xproc_ubwc_register(st->core_dev,
+                                           linVa,
+                                           (*outBO)->handle,
+                                           baseFmt,
+                                           regLayout.slices[0].offset,
+                                           regLayout.slices[0].pitch,
+                                           regLayout.ubwc_slices[0].offset,
+                                           regLayout.ubwc_slices[0].pitch,
+                                           w, h, curSeed, NULL) == M2A_OK) {
+            pthread_mutex_lock(&st->bb_shadow_lock);
+            uint32_t curCnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+            for (uint32_t i = 0u; i < curCnt && i < M2A_BB_SHADOW_MAX; i++) {
+                struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
+                if (e->sid == sid && e->shadow_bo == *outBO) {
+                    e->xproc_ubwc_registered = YES;
+                    e->xproc_registered_seed = curSeed;
+                    e->linear_va = linVa;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&st->bb_shadow_lock);
+        }
+    } else if (needUpdateXprocSeed && updXprocVa != 0ULL) {
+        if (m2a_device_xproc_ubwc_update_seed(st->core_dev, updXprocVa,
+                                              curSeed, NULL) == M2A_OK) {
+            pthread_mutex_lock(&st->bb_shadow_lock);
+            uint32_t curCnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+            for (uint32_t i = 0u; i < curCnt && i < M2A_BB_SHADOW_MAX; i++) {
+                struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
+                if (e->sid == sid && e->linear_va == updXprocVa) {
+                    e->xproc_registered_seed = curSeed;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&st->bb_shadow_lock);
+        }
+    }
+
     (void)atomic_fetch_add_explicit(&st->bb_sh_rt_hits, 1u, memory_order_relaxed);
     return YES;
 }
 
-static BOOL m2a_bb_shadow_lookup_tex(struct m2a_plugin_device_state *st,
-                                     M2ATexture *tex,
-                                     struct m2a_bo **outBO,
-                                     struct a7xx_tex_layout *outLayout,
-                                     uint32_t outConst64[16]) {
+static void m2a_xproc_log_milestone(struct m2a_plugin_device_state *st,
+                                    M2ATexture *tex,
+                                    uint64_t hits,
+                                    uint32_t w,
+                                    uint32_t h) {
+    if (hits == 1ULL || hits == 100ULL || hits == 1000ULL ||
+        hits == 5000ULL || hits == 20000ULL) {
+        uint64_t imps = (uint64_t)atomic_load_explicit(&st->xproc_imports, memory_order_relaxed);
+        uint64_t miss = (uint64_t)atomic_load_explicit(&st->xproc_misses, memory_order_relaxed);
+        uint64_t mm = (uint64_t)atomic_load_explicit(&st->xproc_seed_mismatch, memory_order_relaxed);
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "M2A_XPROC_UBWC hits=%llu imp=%llu miss=%llu mm=%llu last=%ux%u",
+                 (unsigned long long)hits, (unsigned long long)imps,
+                 (unsigned long long)miss, (unsigned long long)mm, w, h);
+        m2a_plugin_send_log_note_async([tex device], msg);
+    }
+}
+
+static BOOL m2a_xproc_shadow_lookup_tex(struct m2a_plugin_device_state *st,
+                                        M2ATexture *tex,
+                                        struct m2a_bo **outBO,
+                                        struct a7xx_tex_layout *outLayout,
+                                        uint32_t outConst64[16]) {
+    if (!st || !st->core_dev || !tex || tex->_iosurface == NULL ||
+        !m2a_bb_tex_shadow_eligible(tex)) {
+        return NO;
+    }
+    uint32_t baseFmt = m2a_bb_shadow_base_fmt(tex->_hwFormat);
+    uint32_t sid = (uint32_t)IOSurfaceGetID(tex->_iosurface);
+    if (baseFmt == 0u || sid == 0u) {
+        return NO;
+    }
+    uint32_t curSeed = (uint32_t)IOSurfaceGetSeed(tex->_iosurface);
+    uint32_t w = (uint32_t)tex->_width;
+    uint32_t h = (uint32_t)tex->_height;
+    BOOL wantSrgb = (tex->_hwFormat == M2A_FMT_BGRA8_SRGB ||
+                     tex->_hwFormat == M2A_FMT_RGBA8_SRGB);
+    uint64_t cbSeq = (uint64_t)atomic_load_explicit(&st->xproc_cb_seq, memory_order_relaxed);
+
+    uint32_t expectedGen = 0u;
+    BOOL fastHit = NO;
+    BOOL fastMiss = NO;
+    pthread_mutex_lock(&st->xproc_shadow_lock);
+    for (uint32_t i = 0u; i < M2A_XPROC_SHADOW_MAX; i++) {
+        struct m2a_xproc_ubwc_cache *e = &st->xproc_shadows[i];
+        if (e->sid == sid) {
+            BOOL sameSeqWin = (cbSeq != 0ULL && cbSeq >= e->last_validated_cb_seq);
+            uint64_t seqDelta = sameSeqWin ? (cbSeq - e->last_validated_cb_seq) : UINT64_MAX;
+            if (e->valid && e->shadow_bo != NULL &&
+                e->width == w && e->height == h && e->base_fmt == baseFmt &&
+                e->last_seed == curSeed && sameSeqWin && seqDelta < 16ULL) {
+                e->last_used = atomic_fetch_add_explicit(&st->xproc_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
+                if (outBO) {
+                    *outBO = e->shadow_bo;
+                }
+                if (outLayout) {
+                    *outLayout = e->shadow_layout;
+                }
+                if (outConst64) {
+                    memcpy(outConst64,
+                           (wantSrgb && e->has_const64_srgb) ? e->const64_srgb : e->const64_unorm,
+                           sizeof(e->const64_unorm));
+                }
+                fastHit = YES;
+                break;
+            }
+            if (!e->valid && e->last_seed == curSeed && sameSeqWin && seqDelta < 60ULL) {
+                fastMiss = YES;
+                break;
+            }
+            if (e->valid && e->shadow_bo != NULL &&
+                e->width == w && e->height == h && e->base_fmt == baseFmt) {
+                expectedGen = e->kernel_gen;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&st->xproc_shadow_lock);
+    if (fastHit) {
+        uint64_t hits = (uint64_t)atomic_fetch_add_explicit(&st->xproc_hits, 1u, memory_order_relaxed) + 1ULL;
+        m2a_xproc_log_milestone(st, tex, hits, w, h);
+        return YES;
+    }
+    if (fastMiss) {
+        return NO;
+    }
+
+    uint64_t linVa = m2a_iosurf_linear_va(tex->_iosurface);
+    if (linVa == 0ULL) {
+        return NO;
+    }
+
+    struct m2a_xproc_ubwc_info info;
+    memset(&info, 0, sizeof(info));
+    m2a_status_t stRpc = m2a_device_xproc_ubwc_lookup_import(st->core_dev, linVa, expectedGen, &info);
+    if (stRpc != M2A_OK || info.accepted == 0u ||
+        info.width != w || info.height != h || info.base_fmt != baseFmt ||
+        info.ios_seed != curSeed) {
+        if (stRpc == M2A_OK && info.accepted != 0u && info.ios_seed != curSeed) {
+            (void)atomic_fetch_add_explicit(&st->xproc_seed_mismatch, 1u, memory_order_relaxed);
+        } else {
+            (void)atomic_fetch_add_explicit(&st->xproc_misses, 1u, memory_order_relaxed);
+        }
+        struct m2a_bo *relBO = NULL;
+        pthread_mutex_lock(&st->xproc_shadow_lock);
+        int pick = -1, freeIdx = -1, lruIdx = 0;
+        uint64_t minUsed = UINT64_MAX;
+        for (uint32_t i = 0u; i < M2A_XPROC_SHADOW_MAX; i++) {
+            struct m2a_xproc_ubwc_cache *e = &st->xproc_shadows[i];
+            if (e->sid == sid) {
+                pick = (int)i;
+                break;
+            }
+            if (e->sid == 0u && freeIdx < 0) {
+                freeIdx = (int)i;
+            }
+            if (e->last_used < minUsed) {
+                minUsed = e->last_used;
+                lruIdx = (int)i;
+            }
+        }
+        if (pick < 0) {
+            pick = (freeIdx >= 0) ? freeIdx : lruIdx;
+        }
+        struct m2a_xproc_ubwc_cache *e = &st->xproc_shadows[pick];
+        relBO = e->shadow_bo;
+        memset(e, 0, sizeof(*e));
+        e->sid = sid;
+        e->last_seed = curSeed;
+        e->last_validated_cb_seq = cbSeq;
+        e->last_used = atomic_fetch_add_explicit(&st->xproc_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        pthread_mutex_unlock(&st->xproc_shadow_lock);
+        if (relBO) {
+            m2a_bo_release(relBO);
+        }
+        return NO;
+    }
+
+    struct m2a_bo *impBO = NULL;
+    struct a7xx_tex_layout impLayout;
+    uint32_t cUnorm[16], cSrgb[16];
+    BOOL haveNewBO = NO;
+    if (info.handle != 0ULL) {
+        const struct m2a_chip_info *chip = m2a_device_chip_info(st->core_dev);
+        struct a7xx_tex_desc td;
+        memset(&td, 0, sizeof(td));
+        td.format = baseFmt;
+        td.type = A7XX_TEX_TYPE_2D;
+        td.width = w;
+        td.height = h;
+        td.depth = 1u;
+        td.mip_levels = 1u;
+        td.array_layers = 1u;
+        td.samples = 1u;
+        td.usage_flags = M2A_TEX_USAGE_SHADER_READ |
+                         M2A_TEX_USAGE_RENDER_TARGET |
+                         M2A_TEX_USAGE_ALLOW_UBWC;
+        if (a7xx_tex_layout_init(&impLayout, &td, chip) != M2A_OK ||
+            impLayout.tile_mode != A7XX_TILE_3 || !impLayout.ubwc_enabled ||
+            impLayout.slices[0].offset != info.data_offset ||
+            impLayout.slices[0].pitch != info.data_pitch ||
+            impLayout.ubwc_slices[0].offset != info.meta_offset ||
+            impLayout.ubwc_slices[0].pitch != info.meta_pitch ||
+            info.bytes < impLayout.total_size) {
+            return NO;
+        }
+        if (m2a_bo_wrap_imported_handle(st->core_dev, info.handle, info.bytes,
+                                        M2A_BO_GPU_READ_ONLY, &impBO) != M2A_OK || !impBO) {
+            return NO;
+        }
+        struct a7xx_tex_view_desc view;
+        memset(&view, 0, sizeof(view));
+        view.layout = &impLayout;
+        view.base_iova = impBO->iova;
+        view.base_mip = 0u;
+        view.mip_count = 1u;
+        view.base_layer = 0u;
+        view.layer_count = 1u;
+        view.format_override = baseFmt;
+        if (a7xx_pack_tex_const64(cUnorm, &view) != M2A_OK) {
+            m2a_bo_release(impBO);
+            return NO;
+        }
+        view.format_override = (baseFmt == M2A_FMT_RGBA8_UNORM)
+                                   ? M2A_FMT_RGBA8_SRGB
+                                   : M2A_FMT_BGRA8_SRGB;
+        if (a7xx_pack_tex_const64(cSrgb, &view) != M2A_OK) {
+            m2a_bo_release(impBO);
+            return NO;
+        }
+        haveNewBO = YES;
+        (void)atomic_fetch_add_explicit(&st->xproc_imports, 1u, memory_order_relaxed);
+    }
+
+    struct m2a_bo *oldRelBO = NULL;
+    BOOL ok = NO;
+    pthread_mutex_lock(&st->xproc_shadow_lock);
+    int pick = -1, freeIdx = -1, lruIdx = 0;
+    uint64_t minUsed = UINT64_MAX;
+    for (uint32_t i = 0u; i < M2A_XPROC_SHADOW_MAX; i++) {
+        struct m2a_xproc_ubwc_cache *e = &st->xproc_shadows[i];
+        if (e->sid == sid) {
+            pick = (int)i;
+            break;
+        }
+        if (e->sid == 0u && freeIdx < 0) {
+            freeIdx = (int)i;
+        }
+        if (e->last_used < minUsed) {
+            minUsed = e->last_used;
+            lruIdx = (int)i;
+        }
+    }
+    if (pick < 0) {
+        pick = (freeIdx >= 0) ? freeIdx : lruIdx;
+    }
+    struct m2a_xproc_ubwc_cache *e = &st->xproc_shadows[pick];
+    if (haveNewBO) {
+        oldRelBO = e->shadow_bo;
+        memset(e, 0, sizeof(*e));
+        e->sid = sid;
+        e->width = w;
+        e->height = h;
+        e->base_fmt = baseFmt;
+        e->shadow_bo = impBO;
+        e->shadow_layout = impLayout;
+        memcpy(e->const64_unorm, cUnorm, sizeof(cUnorm));
+        memcpy(e->const64_srgb, cSrgb, sizeof(cSrgb));
+        e->has_const64_unorm = YES;
+        e->has_const64_srgb = YES;
+        e->valid = YES;
+    }
+    if (e->sid == sid && e->valid && e->shadow_bo != NULL &&
+        e->width == w && e->height == h && e->base_fmt == baseFmt &&
+        (haveNewBO || e->kernel_gen == info.gen)) {
+        e->last_seed = curSeed;
+        e->kernel_gen = info.gen;
+        e->last_validated_cb_seq = cbSeq;
+        e->last_used = atomic_fetch_add_explicit(&st->xproc_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        if (outBO) {
+            *outBO = e->shadow_bo;
+        }
+        if (outLayout) {
+            *outLayout = e->shadow_layout;
+        }
+        if (outConst64) {
+            memcpy(outConst64,
+                   (wantSrgb && e->has_const64_srgb) ? e->const64_srgb : e->const64_unorm,
+                   sizeof(e->const64_unorm));
+        }
+        ok = YES;
+    }
+    pthread_mutex_unlock(&st->xproc_shadow_lock);
+    if (oldRelBO) {
+        m2a_bo_release(oldRelBO);
+    }
+    if (ok) {
+        uint64_t hits = (uint64_t)atomic_fetch_add_explicit(&st->xproc_hits, 1u, memory_order_relaxed) + 1ULL;
+        m2a_xproc_log_milestone(st, tex, hits, w, h);
+    }
+    return ok;
+}
+
+static BOOL m2a_bb_shadow_lookup_tex_ex(struct m2a_plugin_device_state *st,
+                                         M2ATexture *tex,
+                                         struct m2a_bo **outBO,
+                                         struct a7xx_tex_layout *outLayout,
+                                         uint32_t outConst64[16],
+                                         BOOL allowXproc) {
     if (!st || !tex || tex->_iosurface == NULL || tex->_iosurfacePlane != 0u ||
         tex->_width < 512u || tex->_height < 512u ||
         tex->_depth != 1u || tex->_mipmapLevelCount != 1u ||
         tex->_arrayLength != 1u || tex->_sampleCount > 1u ||
         tex->_bufferOffset != 0u ||
         tex->_parentRelativeLevel != 0u || tex->_parentRelativeSlice != 0u ||
-        atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) == 0u ||
         !m2a_bb_tex_is_identity_swizzle(tex->_swizzle)) {
         return NO;
     }
@@ -715,39 +1233,53 @@ static BOOL m2a_bb_shadow_lookup_tex(struct m2a_plugin_device_state *st,
     uint32_t w = (uint32_t)tex->_width;
     uint32_t h = (uint32_t)tex->_height;
 
-    pthread_mutex_lock(&st->bb_shadow_lock);
-    uint32_t cnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
-    BOOL hit = NO;
-    for (uint32_t i = 0u; i < cnt && i < M2A_BB_SHADOW_MAX; i++) {
-        struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
-        if (e->sid == sid && e->valid && e->shadow_bo != NULL &&
-            e->width == w && e->height == h && e->base_fmt == baseFmt &&
-            e->last_seed == curSeed) {
-            e->last_used = atomic_fetch_add_explicit(&st->bb_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
-            if (outBO) {
-                *outBO = e->shadow_bo;
-            }
-            if (outLayout) {
-                *outLayout = e->shadow_layout;
-            }
-            if (outConst64) {
-                BOOL wantSrgb = (tex->_hwFormat == M2A_FMT_BGRA8_SRGB ||
-                                 tex->_hwFormat == M2A_FMT_RGBA8_SRGB);
-                if (wantSrgb && e->has_const64_srgb) {
-                    memcpy(outConst64, e->const64_srgb, sizeof(e->const64_srgb));
-                } else {
-                    memcpy(outConst64, e->const64_unorm, sizeof(e->const64_unorm));
+    if (atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) > 0u) {
+        pthread_mutex_lock(&st->bb_shadow_lock);
+        uint32_t cnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+        BOOL hit = NO;
+        for (uint32_t i = 0u; i < cnt && i < M2A_BB_SHADOW_MAX; i++) {
+            struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
+            if (e->sid == sid && e->valid && e->shadow_bo != NULL &&
+                e->width == w && e->height == h && e->base_fmt == baseFmt &&
+                e->last_seed == curSeed) {
+                e->last_used = atomic_fetch_add_explicit(&st->bb_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
+                if (outBO) {
+                    *outBO = e->shadow_bo;
                 }
+                if (outLayout) {
+                    *outLayout = e->shadow_layout;
+                }
+                if (outConst64) {
+                    BOOL wantSrgb = (tex->_hwFormat == M2A_FMT_BGRA8_SRGB ||
+                                     tex->_hwFormat == M2A_FMT_RGBA8_SRGB);
+                    if (wantSrgb && e->has_const64_srgb) {
+                        memcpy(outConst64, e->const64_srgb, sizeof(e->const64_srgb));
+                    } else {
+                        memcpy(outConst64, e->const64_unorm, sizeof(e->const64_unorm));
+                    }
+                }
+                hit = YES;
+                break;
             }
-            hit = YES;
-            break;
+        }
+        pthread_mutex_unlock(&st->bb_shadow_lock);
+        if (hit) {
+            (void)atomic_fetch_add_explicit(&st->bb_sh_tex_hits, 1u, memory_order_relaxed);
+            return YES;
         }
     }
-    pthread_mutex_unlock(&st->bb_shadow_lock);
-    if (hit) {
-        (void)atomic_fetch_add_explicit(&st->bb_sh_tex_hits, 1u, memory_order_relaxed);
+    if (allowXproc && m2a_is_backboardd()) {
+        return m2a_xproc_shadow_lookup_tex(st, tex, outBO, outLayout, outConst64);
     }
-    return hit;
+    return NO;
+}
+
+static BOOL m2a_bb_shadow_lookup_tex(struct m2a_plugin_device_state *st,
+                                     M2ATexture *tex,
+                                     struct m2a_bo **outBO,
+                                     struct a7xx_tex_layout *outLayout,
+                                     uint32_t outConst64[16]) {
+    return m2a_bb_shadow_lookup_tex_ex(st, tex, outBO, outLayout, outConst64, YES);
 }
 
 static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
@@ -889,6 +1421,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
     uint64_t gap_us = (uint64_t)atomic_exchange_explicit(&g_m2a_cb_prof.gap_us, 0ULL, memory_order_acq_rel);
     struct m2a_plugin_device_state *devSt = m2a_plugin_device_state_for(dev);
     if (devSt && devSt->core_dev) {
+        NSMutableArray<NSString *> *profLines = [[NSMutableArray alloc] initWithCapacity:28];
         char line1[120];
         snprintf(line1, sizeof(line1),
                  "M2A_CB_PROF cb=%u rp=%u/%u/%u co=%u e=%llu w=%llu sy=%llu sb=%llu g=%llu gp=%llu",
@@ -896,14 +1429,14 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                  (unsigned long long)enc_us, (unsigned long long)wait_us,
                  (unsigned long long)sync_us, (unsigned long long)sub_us,
                  (unsigned long long)gpu_us, (unsigned long long)gap_us);
-        m2a_device_send_log_note(devSt->core_dev, line1);
+        if (line1[0]) [profLines addObject:[NSString stringWithUTF8String:line1]];
         char line2[128];
         snprintf(line2, sizeof(line2),
                  "M2A_CB_PROF2 dr=%u/%u/%u/%u/%u/%u dw=%u/%u bn=%u ob=%u mm=%u/%u/%u sc=%u sk=%llu",
                  dr_ds, dr_fb, dr_dc, dr_ls, dr_mm, dr_ot,
                  draws, fb_draws, gm_bins, oob_cnt, mm_mem, mm_res, mm_oth, sys_clr,
                  (unsigned long long)sub_ioctl_us);
-        m2a_device_send_log_note(devSt->core_dev, line2);
+        if (line2[0]) [profLines addObject:[NSString stringWithUTF8String:line2]];
         char lineEnc[160];
         snprintf(lineEnc, sizeof(lineEnc),
                  "M2A_ENC_PROF bg=%llu dr=%llu en=%llu st=%llu e=%llu c3=%u fb=%u/%u(%u/%u/%u) hf=%u fl=%u",
@@ -920,7 +1453,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                  fb_raw_gm,
                  hoisted_haz,
                  hw_flushes);
-        m2a_device_send_log_note(devSt->core_dev, lineEnc);
+        if (lineEnc[0]) [profLines addObject:[NSString stringWithUTF8String:lineEnc]];
         char line3[208];
         if (oobR != 0u) {
             snprintf(line3, sizeof(line3),
@@ -941,7 +1474,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                      (unsigned)topMm.cpp[2], (unsigned)topMm.load_op, (unsigned)topMm.hb,
                      noop_cnt, pruned_cnt);
         }
-        m2a_device_send_log_note(devSt->core_dev, line3);
+        if (line3[0]) [profLines addObject:[NSString stringWithUTF8String:line3]];
         uint64_t cur_ic_hit = (uint64_t)atomic_load_explicit(&devSt->surface_cache_hits, memory_order_relaxed);
         uint64_t cur_ic_miss = (uint64_t)atomic_load_explicit(&devSt->surface_cache_misses, memory_order_relaxed);
         static atomic_uint_fast64_t s_prev_ic_hit = 0;
@@ -964,30 +1497,34 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
         uint64_t cur_sh_out = (uint64_t)atomic_load_explicit(&devSt->bb_sh_res_out, memory_order_relaxed);
         uint64_t cur_sh_rpx = (uint64_t)atomic_load_explicit(&devSt->bb_sh_res_px, memory_order_relaxed);
         uint64_t cur_sh_fpx = (uint64_t)atomic_load_explicit(&devSt->bb_sh_full_px, memory_order_relaxed);
+        uint64_t cur_sh_dsk = (uint64_t)atomic_load_explicit(&devSt->bb_sh_dpu_skip, memory_order_relaxed);
         static atomic_uint_fast64_t s_prev_sh_rt = 0;
         static atomic_uint_fast64_t s_prev_sh_tx = 0;
         static atomic_uint_fast64_t s_prev_sh_in = 0;
         static atomic_uint_fast64_t s_prev_sh_out = 0;
         static atomic_uint_fast64_t s_prev_sh_rpx = 0;
         static atomic_uint_fast64_t s_prev_sh_fpx = 0;
+        static atomic_uint_fast64_t s_prev_sh_dsk = 0;
         uint64_t p_rt = (uint64_t)atomic_exchange_explicit(&s_prev_sh_rt, cur_sh_rt, memory_order_relaxed);
         uint64_t p_tx = (uint64_t)atomic_exchange_explicit(&s_prev_sh_tx, cur_sh_tx, memory_order_relaxed);
         uint64_t p_in = (uint64_t)atomic_exchange_explicit(&s_prev_sh_in, cur_sh_in, memory_order_relaxed);
         uint64_t p_out = (uint64_t)atomic_exchange_explicit(&s_prev_sh_out, cur_sh_out, memory_order_relaxed);
         uint64_t p_rpx = (uint64_t)atomic_exchange_explicit(&s_prev_sh_rpx, cur_sh_rpx, memory_order_relaxed);
         uint64_t p_fpx = (uint64_t)atomic_exchange_explicit(&s_prev_sh_fpx, cur_sh_fpx, memory_order_relaxed);
+        uint64_t p_dsk = (uint64_t)atomic_exchange_explicit(&s_prev_sh_dsk, cur_sh_dsk, memory_order_relaxed);
         uint64_t sh_rt = (cur_sh_rt >= p_rt) ? (cur_sh_rt - p_rt) : 0ULL;
         uint64_t sh_tx = (cur_sh_tx >= p_tx) ? (cur_sh_tx - p_tx) : 0ULL;
         uint64_t sh_in = (cur_sh_in >= p_in) ? (cur_sh_in - p_in) : 0ULL;
         uint64_t sh_out = (cur_sh_out >= p_out) ? (cur_sh_out - p_out) : 0ULL;
         uint64_t sh_rpx = (cur_sh_rpx >= p_rpx) ? (cur_sh_rpx - p_rpx) : 0ULL;
         uint64_t sh_fpx = (cur_sh_fpx >= p_fpx) ? (cur_sh_fpx - p_fpx) : 0ULL;
+        uint64_t sh_dsk = (cur_sh_dsk >= p_dsk) ? (cur_sh_dsk - p_dsk) : 0ULL;
         uint32_t sh_px_pct = (sh_fpx > 0ULL)
                                  ? (uint32_t)((sh_rpx * 100ULL + (sh_fpx / 2ULL)) / sh_fpx)
                                  : 0u;
-        char line4[192];
+        char line4[224];
         snprintf(line4, sizeof(line4),
-                 "M2A_BB_IDLE al=%u dr=%u em=%u s=%u:%u,%u:%u,%u:%u,%u:%u ic=%llu/%llu bp=%llu/%llu sh=%llu/%llu/%llu/%llu/%u%%",
+                 "M2A_BB_IDLE al=%u dr=%u em=%u s=%u:%u,%u:%u,%u:%u,%u:%u ic=%llu/%llu bp=%llu/%llu sh=%llu/%llu/%llu/%llu/%u%%/%llu",
                  cb_al, cb_dr, cb_em,
                  sid_id[0], sid_cnt[0], sid_id[1], sid_cnt[1],
                  sid_id[2], sid_cnt[2], sid_id[3], sid_cnt[3],
@@ -995,8 +1532,8 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                  (unsigned long long)bp_hits, (unsigned long long)bp_miss,
                  (unsigned long long)sh_rt, (unsigned long long)sh_tx,
                  (unsigned long long)sh_in, (unsigned long long)sh_out,
-                 (unsigned)sh_px_pct);
-        m2a_device_send_log_note(devSt->core_dev, line4);
+                 (unsigned)sh_px_pct, (unsigned long long)sh_dsk);
+        if (line4[0]) [profLines addObject:[NSString stringWithUTF8String:line4]];
         char rpTsLine[120];
         char g24TsLine[128];
         char g8TsLine[128];
@@ -1024,28 +1561,28 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                 &g_m2a_cb_prof.rp_ts_seq, 1u, memory_order_relaxed);
             char rpTsKey[16];
             snprintf(rpTsKey, sizeof(rpTsKey), "%u", rpTsSeq);
-            m2a_plugin_diag_note(dev, "RPTS", "M2A_RP_TS", rpTsKey, rpTsLine);
+            if (rpTsLine[0]) [profLines addObject:[NSString stringWithUTF8String:rpTsLine]];
         }
         if (g24TsLine[0]) {
-            m2a_device_send_log_note(devSt->core_dev, g24TsLine);
+            if (g24TsLine[0]) [profLines addObject:[NSString stringWithUTF8String:g24TsLine]];
         }
         if (g8TsLine[0]) {
-            m2a_device_send_log_note(devSt->core_dev, g8TsLine);
+            if (g8TsLine[0]) [profLines addObject:[NSString stringWithUTF8String:g8TsLine]];
         }
         if (splitLine[0]) {
-            m2a_device_send_log_note(devSt->core_dev, splitLine);
+            if (splitLine[0]) [profLines addObject:[NSString stringWithUTF8String:splitLine]];
         }
         if (cbG24Line[0]) {
-            m2a_device_send_log_note(devSt->core_dev, cbG24Line);
+            if (cbG24Line[0]) [profLines addObject:[NSString stringWithUTF8String:cbG24Line]];
         }
         if (cbG8Line[0]) {
-            m2a_device_send_log_note(devSt->core_dev, cbG8Line);
+            if (cbG8Line[0]) [profLines addObject:[NSString stringWithUTF8String:cbG8Line]];
         }
         if (g24MetaLine[0]) {
-            m2a_device_send_log_note(devSt->core_dev, g24MetaLine);
+            if (g24MetaLine[0]) [profLines addObject:[NSString stringWithUTF8String:g24MetaLine]];
         }
         if (g8MetaLine[0]) {
-            m2a_device_send_log_note(devSt->core_dev, g8MetaLine);
+            if (g8MetaLine[0]) [profLines addObject:[NSString stringWithUTF8String:g8MetaLine]];
         }
         char g24Line[304];
         if (g24Snap.ltx_w > 0u) {
@@ -1076,7 +1613,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                      g24Snap.fn[0] ? g24Snap.fn : "-",
                      g24Snap.fbfn[0] ? g24Snap.fbfn : "-");
         }
-        m2a_device_send_log_note(devSt->core_dev, g24Line);
+        if (g24Line[0]) [profLines addObject:[NSString stringWithUTF8String:g24Line]];
         if (g8Snap.draws > 0u) {
             char g8Line[272];
             if (g8Snap.ltx_w > 0u) {
@@ -1105,7 +1642,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                          g8Snap.fn[0] ? g8Snap.fn : "-",
                          g8Snap.fbfn[0] ? g8Snap.fbfn : "-");
             }
-            m2a_device_send_log_note(devSt->core_dev, g8Line);
+            if (g8Line[0]) [profLines addObject:[NSString stringWithUTF8String:g8Line]];
         }
         for (uint32_t si = 0u; si < 2u; si++) {
             const struct m2a_rp_sh_snap *shs = (si == 0u) ? &g24Sh : &g8Sh;
@@ -1149,7 +1686,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                 shLine[pos++] = ']';
                 shLine[pos] = '\0';
             }
-            m2a_device_send_log_note(devSt->core_dev, shLine);
+            if (shLine[0]) [profLines addObject:[NSString stringWithUTF8String:shLine]];
         }
         if (smxSnap.draws > 0u) {
             char smxLine[200];
@@ -1160,7 +1697,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                      (unsigned)smxSnap.stx_cnt, (unsigned)smxSnap.stx_lin,
                      (unsigned)smxSnap.stx_ubwc, (unsigned)smxSnap.stx_ios,
                      smxSnap.fn[0] ? smxSnap.fn : "-");
-            m2a_device_send_log_note(devSt->core_dev, smxLine);
+            if (smxLine[0]) [profLines addObject:[NSString stringWithUTF8String:smxLine]];
         }
         if (g24Snap.draws > 0u) {
             char d0Line[256];
@@ -1178,7 +1715,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                      (unsigned)g24Snap.d0_sc, (unsigned)g24Snap.d0_pt,
                      g24Snap.d0_vc,
                      g24Snap.d0_fn[0] ? g24Snap.d0_fn : "-");
-            m2a_device_send_log_note(devSt->core_dev, d0Line);
+            if (d0Line[0]) [profLines addObject:[NSString stringWithUTF8String:d0Line]];
             char vbLine[224];
             snprintf(vbLine, sizeof(vbLine),
                      "M2A_G24_VB va=%u af=%u as=%u vm=%x bi=%u bs=%u vf=%.20s f=%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f",
@@ -1190,7 +1727,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                      g24Snap.d0_floats[2], g24Snap.d0_floats[3],
                      g24Snap.d0_floats[4], g24Snap.d0_floats[5],
                      g24Snap.d0_floats[6], g24Snap.d0_floats[7]);
-            m2a_device_send_log_note(devSt->core_dev, vbLine);
+            if (vbLine[0]) [profLines addObject:[NSString stringWithUTF8String:vbLine]];
             if (g24Snap.d0_vb2_sz > 0u) {
                 char vb2Line[224];
                 snprintf(vb2Line, sizeof(vb2Line),
@@ -1201,7 +1738,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                          g24Snap.d0_vb2[14], g24Snap.d0_vb2[15],
                          g24Snap.d0_vb2[1], g24Snap.d0_vb2[4],
                          g24Snap.d0_vb2[10], g24Snap.d0_vb2[11]);
-                m2a_device_send_log_note(devSt->core_dev, vb2Line);
+                if (vb2Line[0]) [profLines addObject:[NSString stringWithUTF8String:vb2Line]];
             }
         }
         if (g24LoSnap.draws > 0u) {
@@ -1218,14 +1755,14 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                      g24LoSnap.d0_vc,
                      g24LoSnap.d0_fn[0] ? g24LoSnap.d0_fn : "-",
                      g24LoSnap.d0_vfn[0] ? g24LoSnap.d0_vfn : "-");
-            m2a_device_send_log_note(devSt->core_dev, loLine);
+            if (loLine[0]) [profLines addObject:[NSString stringWithUTF8String:loLine]];
         }
         char hfLine[144];
         snprintf(hfLine, sizeof(hfLine),
                  "M2A_HF_PROF ft=%u vt=%u fb=%u vb=%u vtx=%u ibo=%u sz=%u/%u/%u/%u",
                  hf_fstex, hf_vstex, hf_fsbuf, hf_vsbuf, hf_vb, hf_ibo,
                  sys_sz0, sys_sz1, sys_sz2, sys_sz3);
-        m2a_device_send_log_note(devSt->core_dev, hfLine);
+        if (hfLine[0]) [profLines addObject:[NSString stringWithUTF8String:hfLine]];
         if (sys_clr3d > 0u || c3_el > 0u || c3Snap.w > 0u) {
             char c3Line[256];
             snprintf(c3Line, sizeof(c3Line),
@@ -1240,8 +1777,10 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
                      c3Snap.vbm,
                      c3Snap.fl[0], c3Snap.fl[1],
                      c3Snap.fl[4], c3Snap.fl[5]);
-            m2a_device_send_log_note(devSt->core_dev, c3Line);
+            if (c3Line[0]) [profLines addObject:[NSString stringWithUTF8String:c3Line]];
         }
+        m2a_plugin_send_log_notes_async(dev, profLines);
+        [profLines release];
     }
 }
 
@@ -1306,6 +1845,8 @@ struct m2a_cb_completion_dispatch {
     uint64_t          submit_time_ns;
     double            retire_media_time;
     bool              from_pool;
+    bool              log_wp_ts;
+    char              wp_ts_line[160];
 };
 
 #define M2A_CB_DISP_POOL_CAP 64u
@@ -1383,6 +1924,9 @@ static void m2a_cb_run_handlers_on_dq(void *raw_ctx) {
     }
     @autoreleasepool {
         M2ACommandBuffer *cb = (M2ACommandBuffer *)ctx->cb_obj;
+        if (ctx->wp_ts_line[0] != '\0') {
+            m2a_plugin_send_log_note_async([cb device], ctx->wp_ts_line);
+        }
         [cb _deliverHandlersWithStatus:ctx->status gpuEndTime:ctx->retire_media_time];
         [cb release];
     }
@@ -1412,9 +1956,36 @@ static void m2a_cb_retire_trampoline(const struct m2a_completion_event *ev) {
         }
     }
     if (ev->prof_ts && ev->prof_ts->has_cb_ts) {
-        m2a_prof_ts_global_record(ev->prof_ts);
-        if (ev->prof_ts->gpu_hw_us >= 5500ULL) {
-            atomic_store_explicit(&g_m2a_cb_prof.sample_next_hw, true, memory_order_release);
+        if (ctx->log_wp_ts) {
+            uint32_t idx = (uint32_t)atomic_fetch_add_explicit(&g_m2a_wp_ts_logged, 1u, memory_order_relaxed);
+            if (idx < 8u) {
+                int off = snprintf(ctx->wp_ts_line, sizeof(ctx->wp_ts_line),
+                                   "M2A_WP_TS#%u gpu=%llu rps=%u",
+                                   (unsigned)idx,
+                                   (unsigned long long)ev->prof_ts->gpu_hw_us,
+                                   (unsigned)ev->prof_ts->rp_count);
+                uint32_t n = ev->prof_ts->rp_count;
+                if (n > M2A_PROF_MAX_RPS) n = M2A_PROF_MAX_RPS;
+                for (uint32_t i = 0u; i < n && i < 3u && off > 0 && (size_t)off < sizeof(ctx->wp_ts_line) - 1u; i++) {
+                    const struct m2a_prof_rp_record *r = &ev->prof_ts->rps[i];
+                    uint64_t r_us = (r->end_tick > r->start_tick && r->start_tick > 0ULL)
+                                        ? m2a_aon_ticks_to_us(r->end_tick - r->start_tick)
+                                        : 0ULL;
+                    off += snprintf(ctx->wp_ts_line + off, sizeof(ctx->wp_ts_line) - (size_t)off,
+                                    " %ux%u/%c/b%u/d%u/u%llu/%s/k%u",
+                                    (unsigned)r->width, (unsigned)r->height,
+                                    r->use_gmem ? 'G' : 'S',
+                                    (unsigned)r->nbins, (unsigned)r->draw_count,
+                                    (unsigned long long)r_us,
+                                    r->meta.top_fn[0] ? r->meta.top_fn : "-",
+                                    (unsigned)r->meta.top_code_kb);
+                }
+            }
+        } else {
+            m2a_prof_ts_global_record(ev->prof_ts);
+            if (ev->prof_ts->gpu_hw_us >= 5500ULL) {
+                atomic_store_explicit(&g_m2a_cb_prof.sample_next_hw, true, memory_order_release);
+            }
         }
     }
     ctx->status = ev->status;
@@ -1824,6 +2395,8 @@ static void m2a_init_border_color_table(void *dst) {
         _mirroredBufferTargets = nil;
         _mirroredReadbackBuffers = nil;
         _hostImportDirtyBOs = nil;
+        _unalignedIosReadTextures = nil;
+        _unalignedIosWriteTextures = nil;
         _usedResidencySets = nil;
         _usedResidencySet = NO;
         _completionGroup = dispatch_group_create();
@@ -1836,6 +2409,10 @@ static void m2a_init_border_color_table(void *dst) {
         _retainLock = OS_UNFAIR_LOCK_INIT;
         _devState = m2a_plugin_device_state_for(_device);
         _isBB = m2a_is_backboardd();
+        if (_isBB && _devState) {
+            _xprocCbSeq = (uint64_t)atomic_fetch_add_explicit(&_devState->xproc_cb_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        }
+        _bbProf = (_isBB && m2a_plugin_bb_prof_enabled());
         _singleSample = m2a_plugin_single_sample_enabled();
 
         if (![queue coreQueue] ||
@@ -1847,7 +2424,7 @@ static void m2a_init_border_color_table(void *dst) {
         if (M2A_TRACE_ENABLED()) {
             _traceRec = m2a_cb_recorder_create();
         }
-        if (m2a_is_backboardd()) {
+        if (_bbProf) {
             _profEnc =
                 ((atomic_fetch_add_explicit(&g_m2a_cb_prof.enc_prof_seq, 1u,
                                             memory_order_relaxed) & 31u) == 0u);
@@ -1856,7 +2433,14 @@ static void m2a_init_border_color_table(void *dst) {
                                          memory_order_acq_rel);
             (void)m2a_cmdbuf_prof_enable(_coreCmdBuf, sampleRps);
             _createTimeNs = m2a_now_ns();
+            _createCpuNs = m2a_thread_cpu_ns();
+            _createResNs = m2a_plugin_tls_res_ns_get();
+            m2a_plugin_tls_res_reset_cb();
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.cb_alloc, 1u, memory_order_relaxed);
+        } else if (m2a_is_wallpaper() &&
+                   atomic_load_explicit(&g_m2a_wp_ts_logged, memory_order_relaxed) < 8u) {
+            _profEnc = NO;
+            (void)m2a_cmdbuf_prof_enable(_coreCmdBuf, true);
         } else {
             _profEnc = NO;
         }
@@ -1865,7 +2449,7 @@ static void m2a_init_border_color_table(void *dst) {
 }
 
 - (void)dealloc {
-    if (m2a_is_backboardd() && !_committed) {
+    if (_bbProf && !_committed) {
         (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.cb_drop, 1u, memory_order_relaxed);
     }
     pthread_cond_destroy(&_schedCond);
@@ -1934,6 +2518,16 @@ static void m2a_init_border_color_table(void *dst) {
         [_hostImportDirtyBOs release];
         _hostImportDirtyBOs = nil;
     }
+    if (_unalignedIosWriteTextures) {
+        NSUInteger uwc = [_unalignedIosWriteTextures count];
+        for (NSUInteger uwi = 0u; uwi < uwc; uwi++) {
+            [(M2ATexture *)[_unalignedIosWriteTextures objectAtIndex:uwi] decUnalignedIOSurfacePendingWrite];
+        }
+    }
+    [_unalignedIosReadTextures release];
+    _unalignedIosReadTextures = nil;
+    [_unalignedIosWriteTextures release];
+    _unalignedIosWriteTextures = nil;
     [_usedResidencySets release];
     _usedResidencySets = nil;
     for (uint32_t di = 0u; di < _bbDirtyShadowCount && di < M2A_BB_SHADOW_MAX; di++) {
@@ -1972,6 +2566,40 @@ static void m2a_init_border_color_table(void *dst) {
 
 - (void)markHasGpuWork {
     _hasGpuWork = YES;
+}
+
+- (void)_markM2aEncStart {
+    if (_bbProf && _m2aEncOpenNs == 0ULL) {
+        _m2aEncOpenNs = m2a_now_ns();
+    }
+}
+
+- (void)_markM2aEncEnd {
+    if (_bbProf && _m2aEncOpenNs > 0ULL) {
+        uint64_t now = m2a_now_ns();
+        if (now > _m2aEncOpenNs) {
+            _m2aEncWallNs += (now - _m2aEncOpenNs);
+        }
+        _m2aEncOpenNs = 0ULL;
+    }
+}
+
+- (void)_addM2aInTicks:(uint64_t)ticks {
+    if (_bbProf) {
+        _m2aInTicks += ticks;
+    }
+}
+
+- (void)_addBbRpEndNs:(uint64_t)ns {
+    if (_bbProf) {
+        _bbRpEndNs += ns;
+    }
+}
+
+- (void)_noteBbDraw {
+    if (_bbProf) {
+        _bbDrawCount++;
+    }
 }
 
 - (void)markBbShadowDirtySid:(uint32_t)sid
@@ -2044,6 +2672,190 @@ static void m2a_init_border_color_table(void *dst) {
 }
 
 - (void)resolveBbDirtyShadowsBeforeCommit {
+    [self resolveBbDirtyShadowsForCommit:NO];
+}
+
+struct m2a_bb_snap_item {
+    struct m2a_bo         *shadow_bo;
+    struct m2a_bo         *linear_bo;
+    struct a7xx_tex_layout shadow_layout;
+    struct a7xx_tex_layout linear_layout;
+    uint32_t               linear_pitch;
+    uint32_t               base_fmt;
+    uint32_t               width;
+    uint32_t               height;
+};
+
+static void m2a_bb_blit_snap_items(struct m2a_plugin_device_state *dSt,
+                                   struct m2a_bb_snap_item *items,
+                                   uint32_t nItems) {
+    if (!dSt || !dSt->core_dev || !items || nItems == 0u) {
+        return;
+    }
+    const struct m2a_chip_info *dChip = m2a_device_chip_info(dSt->core_dev);
+    pthread_mutex_lock(&dSt->blit_lock);
+    if (!dSt->blit_queue) {
+        (void)m2a_queue_create(dSt->core_dev, 0u, &dSt->blit_queue);
+    }
+    if (dSt->blit_queue) {
+        struct m2a_cmdbuf *cb = NULL;
+        if (m2a_cmdbuf_begin(dSt->blit_queue, &cb) == M2A_OK && cb) {
+            if (!dSt->blit_init_hw_emitted && dChip) {
+                struct m2a_bo *initBo = NULL;
+                if (m2a_bo_alloc(dSt->core_dev, 4096ULL,
+                                 M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED,
+                                 true, &initBo) == M2A_OK && initBo) {
+                    struct m2a_cs initCs;
+                    if (m2a_cs_init(&initCs, initBo) == M2A_OK) {
+                        a7xx_hw_emit_init_hw(&initCs, dChip);
+                        uint32_t dw = m2a_cs_dwords(&initCs);
+                        if (dw > 0u) {
+                            m2a_bo_sync_cache(initBo, 0ULL,
+                                              (uint64_t)dw * 4ULL,
+                                              M2A_CACHE_CLEAN);
+                            (void)m2a_cmdbuf_add_ib(cb, initBo, dw);
+                            dSt->blit_init_hw_emitted = YES;
+                        }
+                    }
+                    m2a_bo_release(initBo);
+                }
+            }
+            for (uint32_t i = 0u; i < nItems; i++) {
+                struct m2a_blit_op op;
+                memset(&op, 0, sizeof(op));
+                op.kind = A7XX_BLIT_COPY_TEX;
+                op.chip = dChip;
+                op.src_bo = items[i].shadow_bo;
+                op.src_offset = 0ULL;
+                op.src_layout = &items[i].shadow_layout;
+                op.src_format = items[i].base_fmt;
+                op.src_pitch = items[i].shadow_layout.pitch0;
+                op.dst_bo = items[i].linear_bo;
+                op.dst_offset = 0ULL;
+                op.dst_layout = &items[i].linear_layout;
+                op.dst_format = items[i].base_fmt;
+                op.dst_pitch = items[i].linear_pitch;
+                op.width = items[i].width;
+                op.height = items[i].height;
+                op.flush_after = true;
+                a7xx_hw_emit_blit(cb, &op);
+            }
+            uint64_t ep = 0ULL;
+            if (m2a_cmdbuf_commit(cb, &ep) == M2A_OK) {
+                (void)m2a_cmdbuf_wait_completed(cb, UINT64_MAX);
+            }
+            m2a_cmdbuf_release(cb);
+        }
+    }
+    pthread_mutex_unlock(&dSt->blit_lock);
+    for (uint32_t i = 0u; i < nItems; i++) {
+        struct m2a_bo *linBO = items[i].linear_bo;
+        if (linBO && m2a_bo_needs_host_dcache_sync(linBO)) {
+            uint64_t syncBytes = linBO->alloc_size > 0ULL
+                                     ? linBO->alloc_size
+                                     : linBO->logical_size;
+            if (syncBytes > 0ULL) {
+                m2a_bo_sync_cache(linBO, 0ULL, syncBytes, M2A_CACHE_INVALIDATE);
+            }
+        }
+        if (items[i].shadow_bo) {
+            m2a_bo_release(items[i].shadow_bo);
+        }
+        if (linBO) {
+            m2a_bo_release(linBO);
+        }
+    }
+}
+
+static void m2a_xproc_flush_sids(struct m2a_plugin_device_state *dSt,
+                                 const uint32_t *sids,
+                                 uint32_t count,
+                                 BOOL checkSeq,
+                                 uint64_t expectedSeq) {
+    if (!dSt || !dSt->core_dev || !sids || count == 0u) {
+        return;
+    }
+    struct m2a_bb_snap_item items[M2A_BB_SHADOW_MAX];
+    uint32_t nItems = 0u;
+    pthread_mutex_lock(&dSt->bb_shadow_lock);
+    uint32_t cnt = atomic_load_explicit(&dSt->bb_shadow_count, memory_order_relaxed);
+    for (uint32_t si = 0u; si < count && nItems < M2A_BB_SHADOW_MAX; si++) {
+        uint32_t sid = sids[si];
+        if (sid == 0u) {
+            continue;
+        }
+        for (uint32_t k = 0u; k < cnt && k < M2A_BB_SHADOW_MAX; k++) {
+            struct m2a_bb_ubwc_shadow *e = &dSt->bb_shadows[k];
+            if (e->sid == sid && e->xproc_ubwc_registered && e->linear_stale &&
+                (!checkSeq || e->idle_sync_seq == expectedSeq) &&
+                e->shadow_bo && e->linear_bo && e->width > 0u && e->height > 0u) {
+                struct m2a_bb_snap_item *it = &items[nItems++];
+                it->shadow_bo = m2a_bo_retain(e->shadow_bo);
+                it->linear_bo = m2a_bo_retain(e->linear_bo);
+                it->shadow_layout = e->shadow_layout;
+                it->linear_layout = e->linear_layout;
+                it->linear_pitch = e->linear_pitch;
+                it->base_fmt = e->base_fmt ? e->base_fmt : M2A_FMT_BGRA8_UNORM;
+                it->width = e->width;
+                it->height = e->height;
+                e->linear_stale = NO;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&dSt->bb_shadow_lock);
+    if (nItems > 0u) {
+        m2a_bb_blit_snap_items(dSt, items, nItems);
+    }
+}
+
+static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_state *st) {
+    if (!device || !st || !st->core_dev || !m2a_is_backboardd()) {
+        return;
+    }
+    if (atomic_exchange_explicit(&st->bb_snap_thread_started, true, memory_order_acq_rel)) {
+        return;
+    }
+    id devHold = [device retain];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        struct m2a_plugin_device_state *dSt = m2a_plugin_device_state_for(devHold);
+        while (dSt && dSt->core_dev) {
+            if (m2a_device_register_ubwc_shadow(dSt->core_dev, 0ULL, 0ULL,
+                                                0u, 0u, 0u, 0u, 0u, 0u, 1u) != M2A_OK) {
+                break;
+            }
+            struct m2a_bb_snap_item items[M2A_BB_SHADOW_MAX];
+            uint32_t nItems = 0u;
+            pthread_mutex_lock(&dSt->bb_shadow_lock);
+            uint32_t cnt = atomic_load_explicit(&dSt->bb_shadow_count, memory_order_relaxed);
+            for (uint32_t k = 0u; k < cnt && k < M2A_BB_SHADOW_MAX; k++) {
+                struct m2a_bb_ubwc_shadow *e = &dSt->bb_shadows[k];
+                if (e->dpu_ubwc_registered && e->linear_stale &&
+                    e->shadow_bo && e->linear_bo && e->width > 0u && e->height > 0u) {
+                    struct m2a_bb_snap_item *it = &items[nItems++];
+                    it->shadow_bo = m2a_bo_retain(e->shadow_bo);
+                    it->linear_bo = m2a_bo_retain(e->linear_bo);
+                    it->shadow_layout = e->shadow_layout;
+                    it->linear_layout = e->linear_layout;
+                    it->linear_pitch = e->linear_pitch;
+                    it->base_fmt = e->base_fmt ? e->base_fmt : M2A_FMT_BGRA8_UNORM;
+                    it->width = e->width;
+                    it->height = e->height;
+                    e->linear_stale = NO;
+                }
+            }
+            pthread_mutex_unlock(&dSt->bb_shadow_lock);
+            if (nItems > 0u) {
+                m2a_bb_blit_snap_items(dSt, items, nItems);
+            }
+            (void)m2a_device_register_ubwc_shadow(dSt->core_dev, 0ULL, 0ULL,
+                                                0u, 0u, 0u, 0u, 0u, 0u, 2u);
+        }
+        [devHold release];
+    });
+}
+
+- (void)resolveBbDirtyShadowsForCommit:(BOOL)deferDpuUbwc {
     if (_bbDirtyShadowCount == 0u) {
         return;
     }
@@ -2055,7 +2867,70 @@ static void m2a_init_border_color_table(void *dst) {
         struct m2a_bb_cb_dirty_shadow *d = &_bbDirtyShadows[i];
         uint64_t fullPx = (uint64_t)d->width * (uint64_t)d->height;
         BOOL emitted = NO;
-        if (_coreCmdBuf && d->shadow_bo && d->linear_bo &&
+        BOOL skippedDpu = NO;
+        if (deferDpuUbwc && st && d->shadow_bo && d->linear_bo &&
+            d->linear_offset == 0ULL &&
+            d->dirty_x1 > d->dirty_x0 && d->dirty_y1 > d->dirty_y0) {
+            BOOL matched = NO;
+            BOOL matchedXproc = NO;
+            uint64_t idleSeq = 0ULL;
+            struct m2a_bo *oldLinBO = NULL;
+            uint32_t sid = d->sid;
+            pthread_mutex_lock(&st->bb_shadow_lock);
+            uint32_t cnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+            for (uint32_t si = 0u; si < cnt && si < M2A_BB_SHADOW_MAX; si++) {
+                struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[si];
+                if (e->sid == sid && e->shadow_bo == d->shadow_bo &&
+                    ((_isBB && e->dpu_ubwc_registered) || (!_isBB && e->xproc_ubwc_registered))) {
+                    oldLinBO = e->linear_bo;
+                    e->linear_bo = m2a_bo_retain(d->linear_bo);
+                    e->linear_layout = d->linear_layout;
+                    e->linear_pitch = d->linear_pitch;
+                    e->linear_stale = YES;
+                    idleSeq = ++e->idle_sync_seq;
+                    matched = YES;
+                    matchedXproc = (!_isBB && e->xproc_ubwc_registered);
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&st->bb_shadow_lock);
+            if (oldLinBO) {
+                m2a_bo_release(oldLinBO);
+            }
+            if (matched) {
+                if (matchedXproc) {
+                    BOOL dup = NO;
+                    for (uint32_t di = 0u; di < _xprocDeferredSidCount; di++) {
+                        if (_xprocDeferredSids[di] == sid) {
+                            dup = YES;
+                            break;
+                        }
+                    }
+                    if (!dup && _xprocDeferredSidCount < M2A_BB_SHADOW_MAX) {
+                        _xprocDeferredSids[_xprocDeferredSidCount++] = sid;
+                    }
+                    id devHold = [_device retain];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5000000000LL),
+                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                        struct m2a_plugin_device_state *dSt = m2a_plugin_device_state_for(devHold);
+                        if (dSt) {
+                            m2a_xproc_flush_sids(dSt, &sid, 1u, YES, idleSeq);
+                        }
+                        [devHold release];
+                    });
+                } else {
+                    (void)atomic_fetch_add_explicit(&st->bb_sh_dpu_skip, 1u, memory_order_relaxed);
+                    if (fullPx > 0ULL) {
+                        (void)atomic_fetch_add_explicit(&st->bb_sh_full_px, fullPx, memory_order_relaxed);
+                    }
+                    if (!atomic_load_explicit(&st->bb_snap_thread_started, memory_order_acquire)) {
+                        m2a_bb_ensure_ubwc_snap_thread(_device, st);
+                    }
+                }
+                skippedDpu = YES;
+            }
+        }
+        if (!skippedDpu && _coreCmdBuf && d->shadow_bo && d->linear_bo &&
             d->dirty_x1 > d->dirty_x0 && d->dirty_y1 > d->dirty_y0) {
             uint32_t rx0 = d->dirty_x0 & ~63u;
             uint32_t ry0 = d->dirty_y0 & ~15u;
@@ -2104,11 +2979,21 @@ static void m2a_init_border_color_table(void *dst) {
                                                     (uint64_t)rw * (uint64_t)rh,
                                                     memory_order_relaxed);
                     (void)atomic_fetch_add_explicit(&st->bb_sh_full_px, fullPx, memory_order_relaxed);
+                    pthread_mutex_lock(&st->bb_shadow_lock);
+                    uint32_t c = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+                    for (uint32_t k = 0u; k < c && k < M2A_BB_SHADOW_MAX; k++) {
+                        if (st->bb_shadows[k].sid == d->sid) {
+                            st->bb_shadows[k].linear_stale = NO;
+                            st->bb_shadows[k].idle_sync_seq++;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&st->bb_shadow_lock);
                 }
                 emitted = YES;
             }
         }
-        if (!emitted && st && fullPx > 0ULL) {
+        if (!emitted && !skippedDpu && st && fullPx > 0ULL) {
             (void)atomic_fetch_add_explicit(&st->bb_sh_full_px, fullPx, memory_order_relaxed);
         }
         if (d->shadow_bo) {
@@ -2165,6 +3050,39 @@ static void m2a_init_border_color_table(void *dst) {
         [_hostImportDirtyBOs addObject:[NSValue valueWithPointer:m2a_bo_retain(bo)]];
     }
     os_unfair_lock_unlock(&_retainLock);
+}
+
+- (void)trackUnalignedIOSurfaceTexture:(M2ATexture *)texture isWrite:(BOOL)isWrite {
+    M2ATexture *root = texture ? [texture unalignedIOSurfaceRoot] : nil;
+    if (!root) {
+        return;
+    }
+    BOOL addedWrite = NO;
+    os_unfair_lock_lock(&_retainLock);
+    if (isWrite) {
+        if (!_unalignedIosWriteTextures) {
+            _unalignedIosWriteTextures = [[NSMutableArray alloc] init];
+        }
+        if ([_unalignedIosWriteTextures indexOfObjectIdenticalTo:root] == NSNotFound) {
+            [_unalignedIosWriteTextures addObject:root];
+            addedWrite = YES;
+        }
+    } else {
+        BOOL alreadyWritten = (_unalignedIosWriteTextures &&
+                               [_unalignedIosWriteTextures indexOfObjectIdenticalTo:root] != NSNotFound);
+        if (!alreadyWritten) {
+            if (!_unalignedIosReadTextures) {
+                _unalignedIosReadTextures = [[NSMutableArray alloc] init];
+            }
+            if ([_unalignedIosReadTextures indexOfObjectIdenticalTo:root] == NSNotFound) {
+                [_unalignedIosReadTextures addObject:root];
+            }
+        }
+    }
+    os_unfair_lock_unlock(&_retainLock);
+    if (addedWrite) {
+        [root incUnalignedIOSurfacePendingWrite];
+    }
 }
 
 - (struct m2a_bo *)bindMirroredInputBuffer:(M2ABuffer *)buffer cmdBuf:(struct m2a_cmdbuf *)coreCB {
@@ -2403,6 +3321,7 @@ static void m2a_init_border_color_table(void *dst) {
     NSArray *retained = nil;
     NSArray *readbacks = nil;
     NSArray *dirtyHostBOs = nil;
+    NSArray *unalignedWrites = nil;
     pthread_mutex_lock(&_stateLock);
     if (_traceRec) {
         if (status != M2A_OK && m2a_trace_get_mode() == M2A_TRACE_OUT_LOG_ON_ERR) {
@@ -2449,6 +3368,10 @@ static void m2a_init_border_color_table(void *dst) {
         dirtyHostBOs = [_hostImportDirtyBOs copy];
         [_hostImportDirtyBOs removeAllObjects];
     }
+    if (_unalignedIosWriteTextures && [_unalignedIosWriteTextures count] > 0u) {
+        unalignedWrites = [_unalignedIosWriteTextures copy];
+        [_unalignedIosWriteTextures removeAllObjects];
+    }
     if (_usedResidencySets) {
         [_usedResidencySets removeAllObjects];
     }
@@ -2480,6 +3403,17 @@ static void m2a_init_border_color_table(void *dst) {
             [rb decPendingMirrorReadback];
         }
         [readbacks release];
+    }
+    if (unalignedWrites) {
+        NSUInteger uwc = [unalignedWrites count];
+        for (NSUInteger uwi = 0u; uwi < uwc; uwi++) {
+            M2ATexture *ut = (M2ATexture *)[unalignedWrites objectAtIndex:uwi];
+            if (status == M2A_OK) {
+                [ut syncToUnalignedIOSurface];
+            }
+            [ut decUnalignedIOSurfacePendingWrite];
+        }
+        [unalignedWrites release];
     }
 
     if (sched) {
@@ -2528,6 +3462,7 @@ static void m2a_init_border_color_table(void *dst) {
 
     NSArray *mirrored = nil;
     NSArray *targets = nil;
+    NSArray *unalignedReads = nil;
     NSArray *resSets = nil;
     os_unfair_lock_lock(&_retainLock);
     if (_mirroredBuffers && [_mirroredBuffers count] > 0u) {
@@ -2535,6 +3470,10 @@ static void m2a_init_border_color_table(void *dst) {
         targets = _mirroredBufferTargets ? [_mirroredBufferTargets copy] : nil;
         [_mirroredBuffers removeAllObjects];
         [_mirroredBufferTargets removeAllObjects];
+    }
+    if (_unalignedIosReadTextures && [_unalignedIosReadTextures count] > 0u) {
+        unalignedReads = [_unalignedIosReadTextures copy];
+        [_unalignedIosReadTextures removeAllObjects];
     }
     if (_usedResidencySets && [_usedResidencySets count] > 0u) {
         resSets = [_usedResidencySets copy];
@@ -2558,6 +3497,13 @@ static void m2a_init_border_color_table(void *dst) {
             }
             [mb decPendingMirrorSync];
         }
+    }
+    if (unalignedReads) {
+        NSUInteger urc = [unalignedReads count];
+        for (NSUInteger uri = 0u; uri < urc; uri++) {
+            [(M2ATexture *)[unalignedReads objectAtIndex:uri] syncFromUnalignedIOSurface];
+        }
+        [unalignedReads release];
     }
     if (resSets) {
         struct m2a_plugin_device_state *msSt = m2a_plugin_device_state_for(_device);
@@ -2609,6 +3555,7 @@ static void m2a_init_border_color_table(void *dst) {
                          commitEntryNs:(uint64_t)t_commit_entry
                                   isBB:(bool)isBB
                          trackAsyncSeq:(BOOL)trackAsyncSeq {
+    const bool bbProf = (isBB && _bbProf);
     if (pendingWaits) {
         NSUInteger wc = [pendingWaits count];
         for (NSUInteger wi = 0u; wi + 1u < wc; wi += 2u) {
@@ -2628,8 +3575,8 @@ static void m2a_init_border_color_table(void *dst) {
         }
     }
 
-    uint64_t t_after_waits = isBB ? m2a_now_ns() : 0ULL;
-    if (isBB && t_commit_entry > 0ULL && t_after_waits > t_commit_entry) {
+    uint64_t t_after_waits = bbProf ? m2a_now_ns() : 0ULL;
+    if (bbProf && t_commit_entry > 0ULL && t_after_waits > t_commit_entry) {
         (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.wait_us,
                                         (t_after_waits - t_commit_entry) / 1000ULL,
                                         memory_order_relaxed);
@@ -2640,7 +3587,8 @@ static void m2a_init_border_color_table(void *dst) {
         dispatch_queue_t dq = [_queue copyRetainedCompletionQueue];
         disp->dq = dq;
         disp->cb_obj = (void *)[self retain];
-        disp->submit_time_ns = isBB ? m2a_now_ns() : 0ULL;
+        disp->submit_time_ns = bbProf ? m2a_now_ns() : 0ULL;
+        disp->log_wp_ts = (!isBB && m2a_is_wallpaper());
         if (_completionGroup) {
             dispatch_group_enter(_completionGroup);
         }
@@ -2669,7 +3617,7 @@ static void m2a_init_border_color_table(void *dst) {
     m2a_plugin_maybe_log_bo_stat(_device);
 
     uint64_t t_before_sub = 0ULL;
-    if (isBB) {
+    if (bbProf) {
         t_before_sub = m2a_now_ns();
         if (t_after_waits > 0ULL && t_before_sub > t_after_waits) {
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.sync_us,
@@ -2691,7 +3639,7 @@ static void m2a_init_border_color_table(void *dst) {
     if (t_kernel_end <= t_kernel_start) {
         t_kernel_end = t_kernel_start + 1e-6;
     }
-    if (isBB) {
+    if (bbProf) {
         struct m2a_flush_state *fst = m2a_cmdbuf_flush_state(_coreCmdBuf);
         if (fst && fst->emitted_flush_count > 0u) {
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.hw_flushes,
@@ -2718,6 +3666,79 @@ static void m2a_init_border_color_table(void *dst) {
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.coal, 1u, memory_order_relaxed);
         }
         m2a_cb_prof_maybe_log(_device, t_after_sub);
+        static atomic_uint_fast64_t s_prev_bb_sub_ns = 0ULL;
+        static atomic_uint s_bb_sub_cnt = 0u;
+        static atomic_uint s_bb_gap_logs = 0u;
+        uint32_t subCnt = atomic_fetch_add_explicit(&s_bb_sub_cnt, 1u, memory_order_relaxed) + 1u;
+        uint64_t prevSubNs = atomic_exchange_explicit(&s_prev_bb_sub_ns, t_after_sub, memory_order_acq_rel);
+        uint64_t this_enc_us = (_createTimeNs > 0ULL && t_commit_entry > _createTimeNs)
+                                   ? ((t_commit_entry - _createTimeNs) / 1000ULL)
+                                   : 0ULL;
+        uint64_t this_wait_us = (t_commit_entry > 0ULL && t_after_waits > t_commit_entry)
+                                    ? ((t_after_waits - t_commit_entry) / 1000ULL)
+                                    : 0ULL;
+        uint64_t this_sub_us = (t_before_sub > 0ULL && t_after_sub > t_before_sub)
+                                   ? ((t_after_sub - t_before_sub) / 1000ULL)
+                                   : 0ULL;
+        uint64_t this_gap_us = (prevSubNs > 0ULL && t_after_sub > prevSubNs)
+                                   ? ((t_after_sub - prevSubNs) / 1000ULL)
+                                   : 0ULL;
+        uint64_t this_q_us = (prevSubNs > 0ULL && _createTimeNs > prevSubNs)
+                                 ? ((_createTimeNs - prevSubNs) / 1000ULL)
+                                 : 0ULL;
+        uint64_t this_cpu_us = _encodeCpuNs / 1000ULL;
+        uint64_t this_m2a_us = _m2aEncWallNs / 1000ULL;
+        uint64_t this_in_us = m2a_ticks_to_us(_m2aInTicks);
+        uint64_t this_res_us = _encodeResNs / 1000ULL;
+        if (subCnt > 120u &&
+            ((this_gap_us >= 13000ULL && this_gap_us <= 45000ULL) ||
+             this_enc_us >= 3500ULL || this_sub_us >= 3500ULL)) {
+            if (atomic_fetch_add_explicit(&s_bb_gap_logs, 1u, memory_order_relaxed) < 256u) {
+                char gline[288];
+                if (this_enc_us >= 3500ULL) {
+                    snprintf(gline, sizeof(gline),
+                             "M2A_BB_GAP gap=%llu q=%llu e=%llu cpu=%llu m2a=%llu in=%llu res=%llu rop=%s:%llu/%u c=%u rp=%u dr=%u rinit=%llu rend=%llu sb=%llu w=%llu sid=%u",
+                             (unsigned long long)this_gap_us,
+                             (unsigned long long)this_q_us,
+                             (unsigned long long)this_enc_us,
+                             (unsigned long long)this_cpu_us,
+                             (unsigned long long)this_m2a_us,
+                             (unsigned long long)this_in_us,
+                             (unsigned long long)this_res_us,
+                             _encodeTopOp ? _encodeTopOp : "-",
+                             (unsigned long long)_encodeTopOpUs,
+                             (unsigned)_encodeResCnt,
+                             (unsigned)_commitCpuId,
+                             (unsigned)_bbRpCount,
+                             (unsigned)_bbDrawCount,
+                             (unsigned long long)(_bbRpInitNs / 1000ULL),
+                             (unsigned long long)(_bbRpEndNs / 1000ULL),
+                             (unsigned long long)this_sub_us,
+                             (unsigned long long)this_wait_us,
+                             (unsigned)subCnt);
+                } else {
+                    snprintf(gline, sizeof(gline),
+                             "M2A_BB_GAP gap=%llu q=%llu e=%llu cpu=%llu m2a=%llu in=%llu res=%llu rop=%s:%llu/%u c=%u rp=%u dr=%u sb=%llu w=%llu sid=%u",
+                             (unsigned long long)this_gap_us,
+                             (unsigned long long)this_q_us,
+                             (unsigned long long)this_enc_us,
+                             (unsigned long long)this_cpu_us,
+                             (unsigned long long)this_m2a_us,
+                             (unsigned long long)this_in_us,
+                             (unsigned long long)this_res_us,
+                             _encodeTopOp ? _encodeTopOp : "-",
+                             (unsigned long long)_encodeTopOpUs,
+                             (unsigned)_encodeResCnt,
+                             (unsigned)_commitCpuId,
+                             (unsigned)_bbRpCount,
+                             (unsigned)_bbDrawCount,
+                             (unsigned long long)this_sub_us,
+                             (unsigned long long)this_wait_us,
+                             (unsigned)subCnt);
+                }
+                m2a_plugin_send_log_note_async(_device, gline);
+            }
+        }
     }
 
     NSArray *sched = nil;
@@ -2777,10 +3798,23 @@ static void m2a_init_border_color_table(void *dst) {
     }
     pthread_mutex_unlock(&_stateLock);
 
-    const bool isBB = m2a_is_backboardd();
+    const bool isBB = _isBB;
+    const bool bbProf = _bbProf;
     uint64_t t_commit_entry = 0ULL;
-    if (isBB) {
+    if (bbProf) {
         t_commit_entry = m2a_now_ns();
+        uint64_t t_cpu_now = m2a_thread_cpu_ns();
+        if (_createCpuNs > 0ULL && t_cpu_now >= _createCpuNs) {
+            _encodeCpuNs = t_cpu_now - _createCpuNs;
+        }
+        uint64_t t_res_now = m2a_plugin_tls_res_ns_get();
+        if (t_res_now >= _createResNs) {
+            _encodeResNs = t_res_now - _createResNs;
+        }
+        m2a_plugin_tls_res_top(&_encodeTopOp, &_encodeTopOpUs, &_encodeResCnt);
+        uint64_t tpidrro = 0ULL;
+        __asm__ volatile("mrs %0, TPIDRRO_EL0" : "=r"(tpidrro));
+        _commitCpuId = (uint32_t)(tpidrro & 0x7ULL);
         if (_createTimeNs > 0ULL && t_commit_entry > _createTimeNs) {
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.enc_us,
                                             (t_commit_entry - _createTimeNs) / 1000ULL,
@@ -2796,9 +3830,17 @@ static void m2a_init_border_color_table(void *dst) {
     }
 
     /* Snapshot CPU-written mirrored buffers synchronously before returning from -commit. */
+    uint64_t t_m0 = bbProf ? m2a_now_ns() : 0ULL;
     [self _syncMirroredInputsForCommit];
-    if (isBB) {
-        [self resolveBbDirtyShadowsBeforeCommit];
+    if (isBB || _bbDirtyShadowCount > 0u) {
+        [self resolveBbDirtyShadowsForCommit:YES];
+    }
+    if (bbProf && t_m0 > 0ULL) {
+        uint64_t t_m1 = m2a_now_ns();
+        if (t_m1 > t_m0) {
+            _m2aEncWallNs += (t_m1 - t_m0);
+        }
+        m2a_plugin_log_bb_stall(_device, "mirror", t_m0, 0ULL, 2000ULL);
     }
 
     bool canInline = ([_queue pendingAsyncCommits] == 0u);
@@ -2882,6 +3924,10 @@ static void m2a_init_border_color_table(void *dst) {
     pthread_mutex_unlock(&_schedLock);
     if (_completionGroup && !inOwnSchedHandler) {
         (void)dispatch_group_wait(_completionGroup, DISPATCH_TIME_FOREVER);
+    }
+    if (!_isBB && _xprocDeferredSidCount > 0u && _devState) {
+        m2a_xproc_flush_sids(_devState, _xprocDeferredSids, _xprocDeferredSidCount, NO, 0ULL);
+        _xprocDeferredSidCount = 0u;
     }
 }
 
@@ -2971,17 +4017,34 @@ static void m2a_init_border_color_table(void *dst) {
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
+    uint64_t t0Ns = _bbProf ? m2a_now_ns() : 0ULL;
+    if (_bbProf) {
+        _bbRpCount++;
+    }
     M2ARenderCommandEncoder *enc =
         [[[M2ARenderCommandEncoder alloc] initWithCommandBuffer:self
                                                      descriptor:descriptor] autorelease];
     if (t0 > 0ULL) {
         uint64_t t1 = m2a_now_ticks();
         if (t1 > t0) {
-            (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_begin_us,
-                                            t1 - t0,
-                                            memory_order_relaxed);
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_begin_us,
+                                                dt,
+                                                memory_order_relaxed);
+            }
+            if (_bbProf) {
+                _m2aInTicks += dt;
+            }
         }
+    }
+    if (_bbProf) {
+        uint64_t t1Ns = m2a_now_ns();
+        if (t1Ns > t0Ns) {
+            _bbRpInitNs += (t1Ns - t0Ns);
+        }
+        m2a_plugin_log_bb_stall(_device, "rp_init", t0Ns, 0ULL, 2000ULL);
     }
     return enc;
 }
@@ -3038,6 +4101,7 @@ static void m2a_init_border_color_table(void *dst) {
     self = [super initWithDevice:[commandBuffer device]];
     if (self) {
         _commandBuffer = [commandBuffer retain];
+        [_commandBuffer _markM2aEncStart];
     }
     return self;
 }
@@ -3053,7 +4117,10 @@ static void m2a_init_border_color_table(void *dst) {
 }
 
 - (void)endEncoding {
-    _ended = YES;
+    if (!_ended) {
+        _ended = YES;
+        [_commandBuffer _markM2aEncEnd];
+    }
 }
 
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
@@ -3106,6 +4173,14 @@ static void m2a_init_border_color_table(void *dst) {
                 }
                 if (m2a_bo_needs_host_dcache_sync(bo)) {
                     [_commandBuffer trackHostImportBO:bo isWrite:((usage & 2u) != 0u)];
+                }
+            }
+            if (mtex->_unalignedIosShadow) {
+                if ((usage & 1u) != 0u || usage == 0u) {
+                    [_commandBuffer trackUnalignedIOSurfaceTexture:mtex isWrite:NO];
+                }
+                if ((usage & 2u) != 0u) {
+                    [_commandBuffer trackUnalignedIOSurfaceTexture:mtex isWrite:YES];
                 }
             }
             if (bbuf && [bbuf isMirrored]) {
@@ -3547,6 +4622,46 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
         disp.shared_bytes = _tgMemTotal;
     }
 
+    uint32_t csSubgroupSize = disp.double_threadsize ? 128u : 64u;
+    uint32_t csSubgroupShift = disp.double_threadsize ? 7u : 6u;
+    uint32_t csDp[16] = {
+        disp.workgroups[0], disp.workgroups[1], disp.workgroups[2], 3u,
+        0u, 0u, 0u, csSubgroupSize,
+        disp.local_size[0], disp.local_size[1], disp.local_size[2], csSubgroupShift,
+        0u, 0u, 0u, 0u
+    };
+    struct m2a_bo *dpBO = NULL;
+    BOOL dpFromSlab = NO;
+    if (disp.has_driver_params_ubo && disp.driver_params_ubo_size > 0u) {
+        struct m2a_cmdbuf *coreCB = [_commandBuffer coreCmdBuf];
+        uint64_t dpOff = 0ULL;
+        void *dpMap = NULL;
+        m2a_status_t dpSt = M2A_OK;
+        if (m2a_alloc_transient_or_bo(coreCB, st->core_dev, 64ULL,
+                                      M2A_BO_DESC_HEAP | M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                                      &dpBO, &dpOff, &dpMap, &dpFromSlab, &dpSt)) {
+            memcpy(dpMap, csDp, sizeof(csDp));
+            if (!dpFromSlab) {
+                m2a_bo_sync_cache(dpBO, 0ULL, 64ULL, M2A_CACHE_CLEAN);
+                (void)m2a_cmdbuf_attach_bo(coreCB, dpBO);
+            }
+            disp.driver_params_bo = dpBO;
+            disp.driver_params_offset = dpOff;
+        } else {
+            m2a_note_transient_oom(_device, st->core_dev, 64ULL, dpSt);
+            _encodingFailed = YES;
+            return;
+        }
+    } else if ([_pipeline numDriverParams] > 0u) {
+        uint32_t dpCnt = [_pipeline numDriverParams];
+        if (dpCnt > 16u) {
+            dpCnt = 16u;
+        }
+        disp.driver_params_dwords = csDp;
+        disp.driver_params_dword_count = dpCnt;
+        disp.driver_params_dst_vec4 = [_pipeline driverParamsDstVec4];
+    }
+
     disp.texture_heap = st->tex_heap;
     disp.sampler_heap = st->samp_heap;
     if (st->tex_heap) {
@@ -3601,51 +4716,8 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
             bcount++;
         }
     }
-    uint32_t cImgMask = 0u;
-    if ([_pipeline numImages] > 0u) {
-        BOOL isBBImg = m2a_is_backboardd();
-        for (uint32_t s = 0u; s < 32u && bcount < 94u; s++) {
-            uint32_t desc[16];
-            if (_boundTextures[s] && [_boundTextures[s] coreBO] &&
-                [_boundTextures[s] packHwStorageConst64:desc]) {
-                if (isBBImg && _boundTextures[s]->_iosurface != NULL) {
-                    [_commandBuffer resolveBbDirtyShadowsBeforeCommit];
-                    m2a_bb_shadow_invalidate_sid(st, (uint32_t)IOSurfaceGetID(_boundTextures[s]->_iosurface));
-                }
-                memset(&bindings[bcount], 0, sizeof(bindings[bcount]));
-                bindings[bcount].set = 0u;
-                bindings[bcount].slot = M2A_STAGE_BUF_IMG_BASE_VS + s;
-                bindings[bcount].kind = M2A_BINDLESS_BUF_RAW_64B;
-                bindings[bcount].bo = [_boundTextures[s] coreBO];
-                m2a_plugin_note_gpu_write_bo(_device, bindings[bcount].bo);
-                if (m2a_bo_needs_host_dcache_sync(bindings[bcount].bo)) {
-                    [_commandBuffer trackHostImportBO:bindings[bcount].bo isWrite:YES];
-                }
-                memcpy(bindings[bcount].raw_desc, desc, sizeof(desc));
-                bcount++;
-                cImgMask |= (1u << s);
-            }
-        }
-        if (cImgMask != 0u) {
-            disp.uses_bindless_ibo = true;
-            m2a_plugin_diag_hit(_device, M2A_DIAG_CS_STORAGE_IMAGE,
-                                "CS_STORAGE_IMAGE",
-                                (uint64_t)[_pipeline numImages],
-                                (uint64_t)cImgMask);
-        }
-    }
-    if (bcount > 0u) {
-        disp.bindings = bindings;
-        disp.binding_count = bcount;
-        if (disp.num_ibo < bcount) {
-            disp.num_ibo = bcount;
-        }
-    }
-    if (bcount > 0u || [_pipeline numImages] > 0u || [_pipeline usesBindlessBuf]) {
-        disp.min_stage_buf_slots = M2A_STAGE_BUF_SLOT_COUNT;
-    }
-
-    /* Stage textures (Set 1) & samplers + inline constexpr samplers (Set 2) for compute */
+    /* Stage textures (Set 1) BEFORE storage-image bindings so read-only unaligned
+     * IOSurface inputs upload before any writable storage-image tracking. */
     uint32_t cTexMask = 0u;
     for (uint32_t i = 0u; i < 32u; i++) {
         if (_boundTextures[i]) {
@@ -3670,13 +4742,14 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
         if (m2a_alloc_transient_or_bo(coreCB, st->core_dev, tblBytes,
                                       M2A_BO_DESC_HEAP | M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
                                       &tblBO, &tblOff, (void **)&map, &fromSlab, &allocSt)) {
-            BOOL isBBTex = m2a_is_backboardd();
+            BOOL checkShadowTex = (m2a_is_backboardd() ||
+                                   atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) > 0u);
             for (uint32_t s = 0u; s <= maxSlot; s++) {
                 uint32_t desc[16];
                 M2ATexture *ct = _boundTextures[s];
                 struct m2a_bo *shBO = NULL;
                 uint32_t shConst[16];
-                if (ct && isBBTex &&
+                if (ct && checkShadowTex &&
                     m2a_bb_shadow_lookup_tex(st, ct, &shBO, NULL, shConst)) {
                     (void)m2a_cmdbuf_attach_bo(coreCB, shBO);
                     memcpy(map + (size_t)s * 64u, shConst, sizeof(shConst));
@@ -3685,6 +4758,7 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
                     if (m2a_bo_needs_host_dcache_sync(tbo)) {
                         [_commandBuffer trackHostImportBO:tbo isWrite:NO];
                     }
+                    [_commandBuffer trackUnalignedIOSurfaceTexture:_boundTextures[s] isWrite:NO];
                     memcpy(map + (size_t)s * 64u, desc, sizeof(desc));
                 } else if (hasNull) {
                     memcpy(map + (size_t)s * 64u, nullConst, sizeof(nullConst));
@@ -3702,10 +4776,62 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
             }
             disp.set_iova_override[M2A_PLUGIN_SET_STAGE_TEX] = tblBO->iova + tblOff;
         } else {
+            if (dpBO && !dpFromSlab) {
+                m2a_bo_release(dpBO);
+            }
             m2a_note_transient_oom(_device, st->core_dev, tblBytes, allocSt);
             _encodingFailed = YES;
             return;
         }
+    }
+
+    uint32_t cImgMask = 0u;
+    if ([_pipeline numImages] > 0u) {
+        BOOL isBBImg = m2a_is_backboardd();
+        for (uint32_t s = 0u; s < 32u && bcount < 94u; s++) {
+            uint32_t desc[16];
+            if (_boundTextures[s] && [_boundTextures[s] coreBO] &&
+                [_boundTextures[s] packHwStorageConst64:desc]) {
+                if ((isBBImg || atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) > 0u) &&
+                    _boundTextures[s]->_iosurface != NULL) {
+                    [_commandBuffer resolveBbDirtyShadowsBeforeCommit];
+                    m2a_bb_shadow_invalidate_sid(st, (uint32_t)IOSurfaceGetID(_boundTextures[s]->_iosurface));
+                }
+                memset(&bindings[bcount], 0, sizeof(bindings[bcount]));
+                bindings[bcount].set = 0u;
+                bindings[bcount].slot = M2A_STAGE_BUF_IMG_BASE_VS + s;
+                bindings[bcount].kind = M2A_BINDLESS_BUF_RAW_64B;
+                bindings[bcount].bo = [_boundTextures[s] coreBO];
+                m2a_plugin_note_gpu_write_bo(_device, bindings[bcount].bo);
+                if (m2a_bo_needs_host_dcache_sync(bindings[bcount].bo)) {
+                    [_commandBuffer trackHostImportBO:bindings[bcount].bo isWrite:YES];
+                }
+                if ([_boundTextures[s] usage] == 0u ||
+                    (([_boundTextures[s] usage] & MTLTextureUsageShaderWrite) != 0u)) {
+                    [_commandBuffer trackUnalignedIOSurfaceTexture:_boundTextures[s] isWrite:YES];
+                }
+                memcpy(bindings[bcount].raw_desc, desc, sizeof(desc));
+                bcount++;
+                cImgMask |= (1u << s);
+            }
+        }
+        if (cImgMask != 0u) {
+            disp.uses_bindless_ibo = true;
+            m2a_plugin_diag_hit(_device, M2A_DIAG_CS_STORAGE_IMAGE,
+                                "CS_STORAGE_IMAGE",
+                                (uint64_t)[_pipeline numImages],
+                                (uint64_t)cImgMask);
+        }
+    }
+    if (bcount > 0u) {
+        disp.bindings = bindings;
+        disp.binding_count = bcount;
+        if (disp.num_ibo < bcount) {
+            disp.num_ibo = bcount;
+        }
+    }
+    if (bcount > 0u || [_pipeline numImages] > 0u || [_pipeline usesBindlessBuf]) {
+        disp.min_stage_buf_slots = M2A_STAGE_BUF_SLOT_COUNT;
     }
 
     uint32_t cSampMask = 0u;
@@ -3770,6 +4896,9 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
             }
             disp.set_iova_override[M2A_PLUGIN_SET_STAGE_SAMP] = tblBO->iova + tblOff;
         } else {
+            if (dpBO && !dpFromSlab) {
+                m2a_bo_release(dpBO);
+            }
             m2a_note_transient_oom(_device, st->core_dev, tblBytes, allocSt);
             _encodingFailed = YES;
             return;
@@ -3778,6 +4907,9 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
 
     a7xx_prof_emit_cb_start([_commandBuffer coreCmdBuf]);
     a7xx_hw_emit_compute([_commandBuffer coreCmdBuf], &disp);
+    if (dpBO && !dpFromSlab) {
+        m2a_bo_release(dpBO);
+    }
     a7xx_cb_ensure_end_flush([_commandBuffer coreCmdBuf]);
     [_commandBuffer markHasGpuWork];
 }
@@ -3933,6 +5065,54 @@ static void m2a_redirect_color_to_resolve(struct a7xx_color_attachment *dstCa,
     dstCa->samples = 1u;
     dstCa->memoryless = false;
     m2a_clear_color_resolve(dstCa);
+}
+
+static void m2a_attach_redirect_color0_shadow(M2ACommandBuffer *commandBuffer,
+                                              struct m2a_cmdbuf *coreCB,
+                                              struct m2a_plugin_device_state *st,
+                                              BOOL isBB,
+                                              M2ATexture *rtex,
+                                              struct a7xx_color_attachment *dstCa,
+                                              struct m2a_bo **outShadowBO,
+                                              struct a7xx_tex_layout *outShadowLayout,
+                                              BOOL *outHasShadow,
+                                              uint32_t *outShadowSid,
+                                              BOOL *outShadowStore) {
+    if (isBB || !commandBuffer || !coreCB || !st || !st->core_dev || !rtex || !dstCa ||
+        !outHasShadow || *outHasShadow || !m2a_bb_tex_shadow_eligible(rtex)) {
+        return;
+    }
+    struct m2a_bo *shBO = NULL;
+    struct a7xx_tex_layout shLayout;
+    BOOL needSyncIn = NO;
+    uint32_t shSid = 0u;
+    if (!m2a_bb_shadow_prepare_rt(st, rtex, isBB, &shBO, &shLayout, &needSyncIn, &shSid) ||
+        !shBO) {
+        return;
+    }
+    (void)needSyncIn;
+    *outShadowBO = shBO;
+    *outShadowLayout = shLayout;
+    *outHasShadow = YES;
+    dstCa->bo = shBO;
+    dstCa->offset = 0ULL;
+    dstCa->layout = outShadowLayout;
+    dstCa->format = rtex->_hwFormat;
+    dstCa->pitch = shLayout.pitch0;
+    (void)m2a_cmdbuf_attach_bo(coreCB, shBO);
+    if (dstCa->store_op == A7XX_STORE_STORE) {
+        *outShadowSid = shSid;
+        *outShadowStore = YES;
+        [commandBuffer markBbShadowDirtySid:shSid
+                                   shadowBO:shBO
+                               shadowLayout:outShadowLayout
+                                  linearTex:rtex];
+        [commandBuffer expandBbShadowDirtySid:shSid
+                                           x0:0u
+                                           y0:0u
+                                           x1:(uint32_t)rtex->_width
+                                           y1:(uint32_t)rtex->_height];
+    }
 }
 
 @implementation M2ARenderCommandEncoder
@@ -4172,6 +5352,7 @@ static void m2a_pre_begin_consume_read_bo(struct m2a_flush_state *fst,
             uint32_t hoisted = 0u;
             uint32_t hFt = 0u, hVt = 0u, hFb = 0u, hVb = 0u, hVtx = 0u;
             BOOL isBBHaz = m2a_is_backboardd();
+            BOOL checkShadowHaz = (isBBHaz || (st && atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) > 0u));
             uint32_t fm = _fsTexMask;
             while (fm != 0u) {
                 uint32_t s = (uint32_t)__builtin_ctz(fm);
@@ -4179,7 +5360,7 @@ static void m2a_pre_begin_consume_read_bo(struct m2a_flush_state *fst,
                 M2ATexture *t = _fsTexs[s];
                 if (t) {
                     struct m2a_bo *readBO = t->_bo;
-                    if (isBBHaz) {
+                    if (checkShadowHaz) {
                         struct m2a_bo *shBO = NULL;
                         if (m2a_bb_shadow_lookup_tex(st, t, &shBO, NULL, NULL) && shBO) {
                             readBO = shBO;
@@ -4195,7 +5376,7 @@ static void m2a_pre_begin_consume_read_bo(struct m2a_flush_state *fst,
                 M2ATexture *t = _vsTexs[s];
                 if (t) {
                     struct m2a_bo *readBO = t->_bo;
-                    if (isBBHaz) {
+                    if (checkShadowHaz) {
                         struct m2a_bo *shBO = NULL;
                         if (m2a_bb_shadow_lookup_tex(st, t, &shBO, NULL, NULL) && shBO) {
                             readBO = shBO;
@@ -4231,7 +5412,7 @@ static void m2a_pre_begin_consume_read_bo(struct m2a_flush_state *fst,
                 }
             }
             hoisted = hFt + hVt + hFb + hVb + hVtx;
-            if (hoisted > 0u && m2a_is_backboardd()) {
+            if (hoisted > 0u && _bbProf) {
                 (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.hoisted_haz, hoisted, memory_order_relaxed);
                 if (hFt) (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.hf_fstex, hFt, memory_order_relaxed);
                 if (hVt) (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.hf_vstex, hVt, memory_order_relaxed);
@@ -4247,6 +5428,9 @@ static void m2a_pre_begin_consume_read_bo(struct m2a_flush_state *fst,
     }
     _g24Track = (_passDesc.width == 1800u && _passDesc.height == 2880u && m2a_is_backboardd());
     _shHistActive = _g24Track;
+    _wpTrack = (!_g24Track && m2a_is_wallpaper() && coreCB && m2a_cmdbuf_prof_is_enabled(coreCB));
+    _wpMaxCode = 0u;
+    _wpTopFn[0] = '\0';
     if (_color0IosId != 0u && _passDesc.width == 1800u && _passDesc.height == 2880u &&
         m2a_is_backboardd()) {
         m2a_bb_record_sid(_color0IosId);
@@ -4351,8 +5535,10 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
         _profEnc = commandBuffer ? [commandBuffer profEnc] : NO;
         _stageObjsRetainedByCB = (commandBuffer != nil && commandBuffer->_retainedReferences != NO);
         BOOL isBB = commandBuffer ? commandBuffer->_isBB : m2a_is_backboardd();
+        BOOL bbProf = commandBuffer ? commandBuffer->_bbProf : (isBB && m2a_plugin_bb_prof_enabled());
         BOOL singleSample = commandBuffer ? commandBuffer->_singleSample : m2a_plugin_single_sample_enabled();
         _isBB = isBB;
+        _bbProf = bbProf;
         if (st && !atomic_load_explicit(&st->default_csos_ready, memory_order_acquire)) {
             m2a_plugin_ensure_default_csos(_device, st);
         }
@@ -4431,19 +5617,19 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
                     dstCa->samples = (tex->_sampleCount > 0u) ? (uint32_t)tex->_sampleCount : 1u;
                     dstCa->memoryless = isMemless ? true : false;
                     id caRes = ca.resolveTexture;
-                    if (isBB && i == 0u && !isMemless && caRes == nil &&
+                    if (i == 0u && !isMemless && caRes == nil &&
                         st && st->core_dev && _coreCB &&
                         m2a_bb_tex_shadow_eligible(tex)) {
                         struct m2a_bo *shBO = NULL;
                         struct a7xx_tex_layout shLayout;
                         BOOL needSyncIn = NO;
                         uint32_t shSid = 0u;
-                        if (m2a_bb_shadow_prepare_rt(st, tex, &shBO, &shLayout, &needSyncIn, &shSid) &&
+                        if (m2a_bb_shadow_prepare_rt(st, tex, isBB, &shBO, &shLayout, &needSyncIn, &shSid) &&
                             shBO) {
                             _color0ShadowBO = shBO;
                             _color0ShadowLayout = shLayout;
                             _hasColor0Shadow = YES;
-                            if (needSyncIn) {
+                            if (needSyncIn && dstCa->load_op == A7XX_LOAD_LOAD) {
                                 struct m2a_blit_op syncOp;
                                 memset(&syncOp, 0, sizeof(syncOp));
                                 syncOp.kind = A7XX_BLIT_COPY_TEX;
@@ -4523,6 +5709,13 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
                                                           _colorResolveLevels[i],
                                                           _colorResolveSlices[i]);
                             _singleSampleRedirectMask |= (1u << i);
+                            if (i == 0u && _colorResolveLevels[i] == 0u &&
+                                _colorResolveSlices[i] == 0u) {
+                                m2a_attach_redirect_color0_shadow(commandBuffer, _coreCB, st, isBB, rtex, dstCa,
+                                                                  &_color0ShadowBO, &_color0ShadowLayout,
+                                                                  &_hasColor0Shadow, &_color0ShadowSid,
+                                                                  &_color0ShadowStore);
+                            }
                         } else if (caStore == MTLStoreActionMultisampleResolve ||
                                    caStore == MTLStoreActionStoreAndMultisampleResolve) {
                             if (singleSample && tex->_bo != NULL) {
@@ -4571,6 +5764,17 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
                     } else if (_colorResolveTextures[i] &&
                                m2a_bo_needs_host_dcache_sync(_colorResolveTextures[i]->_bo)) {
                         [commandBuffer trackHostImportBO:_colorResolveTextures[i]->_bo isWrite:YES];
+                    }
+                    if (!isMemless) {
+                        if (dstCa->load_op == A7XX_LOAD_LOAD) {
+                            [commandBuffer trackUnalignedIOSurfaceTexture:tex isWrite:NO];
+                        }
+                        if (dstCa->store_op == A7XX_STORE_STORE) {
+                            [commandBuffer trackUnalignedIOSurfaceTexture:tex isWrite:YES];
+                        }
+                    }
+                    if (_colorResolveTextures[i]) {
+                        [commandBuffer trackUnalignedIOSurfaceTexture:_colorResolveTextures[i] isWrite:YES];
                     }
                     _colorSlotMap[i] = (int8_t)i;
                     if (ts) {
@@ -5015,7 +6219,8 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
 }
 
 - (void)endEncoding {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
+    uint64_t t0Ns = _bbProf ? m2a_now_ns() : 0ULL;
     if (!_ended && !_hwEnc && _passDesc.width > 0u && _passDesc.height > 0u) {
         (void)[self _ensureHwEncoderStarted];
     }
@@ -5102,13 +6307,21 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
                 snprintf(meta.top_fn, sizeof(meta.top_fn), "%.15s", _g24TopFn);
             }
             m2a_cmdbuf_prof_rp_set_meta(_coreCB, &meta);
+        } else if (_wpTrack && _coreCB && m2a_cmdbuf_prof_is_enabled(_coreCB)) {
+            struct m2a_prof_rp_meta meta;
+            memset(&meta, 0, sizeof(meta));
+            meta.top_code_kb = (uint16_t)((_wpMaxCode + 512u) >> 10);
+            if (_wpTopFn[0]) {
+                snprintf(meta.top_fn, sizeof(meta.top_fn), "%.15s", _wpTopFn);
+            }
+            m2a_cmdbuf_prof_rp_set_meta(_coreCB, &meta);
         }
         struct a7xx_rp_end_stats rpStats;
         memset(&rpStats, 0, sizeof(rpStats));
         (void)a7xx_render_pass_end_with_stats(_hwEnc, &rpStats);
         bool wasHwBin = rpStats.used_hw_binning;
         _hwEnc = NULL;
-        if (_isBB) {
+        if (_bbProf) {
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.draws, draws, memory_order_relaxed);
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.fb_draws, fbDraws, memory_order_relaxed);
             if (rpStats.fb_raw_barriers > 0u) {
@@ -5486,10 +6699,23 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
     if (t0 > 0ULL) {
         uint64_t t1 = m2a_now_ticks();
         if (t1 > t0) {
-            (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_end_us,
-                                            t1 - t0,
-                                            memory_order_relaxed);
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_end_us,
+                                                dt,
+                                                memory_order_relaxed);
+            }
+            if (_bbProf && _commandBuffer) {
+                [_commandBuffer _addM2aInTicks:dt];
+            }
         }
+    }
+    if (_bbProf) {
+        uint64_t t1Ns = m2a_now_ns();
+        if (t1Ns > t0Ns && _commandBuffer) {
+            [_commandBuffer _addBbRpEndNs:(t1Ns - t0Ns)];
+        }
+        m2a_plugin_log_bb_stall(_device, "rp_end", t0Ns, 0ULL, 2000ULL);
     }
 }
 
@@ -5734,6 +6960,7 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
                         M2ATexture *t = _vsTexs[s];
                         if (t) {
                             a7xx_render_note_read_bo(_hwEnc, t->_bo);
+                            [_commandBuffer trackUnalignedIOSurfaceTexture:t isWrite:YES];
                             uint32_t desc[16];
                             if ([t packHwStorageConst64:desc]) {
                                 memcpy(map + (size_t)(M2A_STAGE_BUF_IMG_BASE_VS - minSlot + s) * M2A_BINDLESS_BUF_DESC_SIZE,
@@ -5846,6 +7073,7 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
                         M2ATexture *t = _fsTexs[s];
                         if (t) {
                             a7xx_render_note_read_bo(_hwEnc, t->_bo);
+                            [_commandBuffer trackUnalignedIOSurfaceTexture:t isWrite:YES];
                             uint32_t desc[16];
                             if ([t packHwStorageConst64:desc]) {
                                 memcpy(map + (size_t)(M2A_STAGE_BUF_IMG_BASE_FS - minSlot + s) * M2A_BINDLESS_BUF_DESC_SIZE,
@@ -5926,7 +7154,7 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
                     (void)m2a_cmdbuf_attach_bo(coreCB, nullTexBO);
                     _nullTexAttached = YES;
                 }
-                BOOL isBBTex = m2a_is_backboardd();
+                BOOL checkShadowTex = (m2a_is_backboardd() || atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) > 0u);
                 if (vsNeedsTex) {
                     for (uint32_t s = 0u; s <= vsMax; s++) {
                         uint8_t *slotPtr = map + (size_t)(M2A_STAGE_TEX_BASE_VS - minSlot + s) * 64u;
@@ -5934,7 +7162,7 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
                         if (t) {
                             struct m2a_bo *shBO = NULL;
                             uint32_t shConst[16];
-                            if (isBBTex && m2a_bb_shadow_lookup_tex(st, t, &shBO, NULL, shConst) && shBO) {
+                            if (checkShadowTex && m2a_bb_shadow_lookup_tex(st, t, &shBO, NULL, shConst) && shBO) {
                                 if (coreCB) {
                                     (void)m2a_cmdbuf_attach_bo(coreCB, shBO);
                                 }
@@ -5969,7 +7197,7 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
                         if (t) {
                             struct m2a_bo *shBO = NULL;
                             uint32_t shConst[16];
-                            if (isBBTex && m2a_bb_shadow_lookup_tex(st, t, &shBO, NULL, shConst) && shBO) {
+                            if (checkShadowTex && m2a_bb_shadow_lookup_tex(st, t, &shBO, NULL, shConst) && shBO) {
                                 if (coreCB) {
                                     (void)m2a_cmdbuf_attach_bo(coreCB, shBO);
                                 }
@@ -6304,9 +7532,20 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
 }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
     [self _setRenderPipelineStateCore:pipelineState];
-    m2a_prof_record_set_ticks(t0);
+    if (t0 > 0ULL) {
+        uint64_t t1 = m2a_now_ticks();
+        if (t1 > t0) {
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_set_us, dt, memory_order_relaxed);
+            }
+            if (_bbProf && _commandBuffer) {
+                [_commandBuffer _addM2aInTicks:dt];
+            }
+        }
+    }
 }
 
 - (void)_bindStageBuffer:(id<MTLBuffer>)buffer
@@ -6642,9 +7881,20 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
     [self _bindStageBuffer:buffer offset:offset atIndex:index isVertex:YES hasDynStride:NO stride:0u];
-    m2a_prof_record_set_ticks(t0);
+    if (t0 > 0ULL) {
+        uint64_t t1 = m2a_now_ticks();
+        if (t1 > t0) {
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_set_us, dt, memory_order_relaxed);
+            }
+            if (_bbProf && _commandBuffer) {
+                [_commandBuffer _addM2aInTicks:dt];
+            }
+        }
+    }
 }
 
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -6689,15 +7939,37 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
 }
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
     [self _bindStageBytes:bytes length:length atIndex:index isVertex:YES hasDynStride:NO stride:0u];
-    m2a_prof_record_set_ticks(t0);
+    if (t0 > 0ULL) {
+        uint64_t t1 = m2a_now_ticks();
+        if (t1 > t0) {
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_set_us, dt, memory_order_relaxed);
+            }
+            if (_bbProf && _commandBuffer) {
+                [_commandBuffer _addM2aInTicks:dt];
+            }
+        }
+    }
 }
 
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
     [self _bindStageBuffer:buffer offset:offset atIndex:index isVertex:NO hasDynStride:NO stride:0u];
-    m2a_prof_record_set_ticks(t0);
+    if (t0 > 0ULL) {
+        uint64_t t1 = m2a_now_ticks();
+        if (t1 > t0) {
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_set_us, dt, memory_order_relaxed);
+            }
+            if (_bbProf && _commandBuffer) {
+                [_commandBuffer _addM2aInTicks:dt];
+            }
+        }
+    }
 }
 
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -6731,9 +8003,20 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
     [self _bindStageBytes:bytes length:length atIndex:index isVertex:NO hasDynStride:NO stride:0u];
-    m2a_prof_record_set_ticks(t0);
+    if (t0 > 0ULL) {
+        uint64_t t1 = m2a_now_ticks();
+        if (t1 > t0) {
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_set_us, dt, memory_order_relaxed);
+            }
+            if (_bbProf && _commandBuffer) {
+                [_commandBuffer _addM2aInTicks:dt];
+            }
+        }
+    }
 }
 
 - (void)_bindStageTexture:(id<MTLTexture>)texture
@@ -6767,6 +8050,7 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
             if (mtex->_backingBuffer && [mtex->_backingBuffer isMirrored]) {
                 [_commandBuffer trackMirroredBuffer:mtex->_backingBuffer];
             }
+            [_commandBuffer trackUnalignedIOSurfaceTexture:mtex isWrite:NO];
         }
     }
     uint32_t bit = (1u << (uint32_t)index);
@@ -6879,7 +8163,8 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
 }
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
+    uint64_t t0Ns = _bbProf ? m2a_now_ns() : 0ULL;
     [self _bindStageTexture:texture atIndex:index stages:MTLRenderStageFragment];
     if (M2A_TRACE_ENABLED() && index < 32u) {
         struct m2a_rp_trace_state *ts = m2a_enc_ensure_trace_state(&_traceState);
@@ -6891,7 +8176,21 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
             }
         }
     }
-    m2a_prof_record_set_ticks(t0);
+    if (t0 > 0ULL) {
+        uint64_t t1 = m2a_now_ticks();
+        if (t1 > t0) {
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_set_us, dt, memory_order_relaxed);
+            }
+            if (_bbProf && _commandBuffer) {
+                [_commandBuffer _addM2aInTicks:dt];
+            }
+        }
+    }
+    if (_bbProf) {
+        m2a_plugin_log_bb_stall(_device, "set_tex", t0Ns, (uint64_t)index, 2000ULL);
+    }
 }
 
 - (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range {
@@ -8070,6 +9369,7 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
     if (_ended || _encodingFailed) {
         return;
     }
+    uint64_t dt_a = _bbProf ? m2a_now_ticks() : 0ULL;
     if (_hwEnc == NULL) {
         [self _tryPreElideColor0ClearForPrim:primitiveType
                                   vertexStart:(uint32_t)vertexStart
@@ -8080,10 +9380,19 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
                                   indexOffset:0ULL
                                    baseVertex:0];
     }
+    uint64_t dt_b = _bbProf ? m2a_now_ticks() : 0ULL;
     if (![self _ensureHwEncoderStarted]) {
         return;
     }
+    uint64_t dt_c = _bbProf ? m2a_now_ticks() : 0ULL;
     [self _flushPendingState];
+    uint64_t dt_d = _bbProf ? m2a_now_ticks() : 0ULL;
+    if (_bbProf) {
+        _lastDrawPreTicks = (dt_b > dt_a) ? (dt_b - dt_a) : 0ULL;
+        _lastDrawStartTicks = (dt_c > dt_b) ? (dt_c - dt_b) : 0ULL;
+        _lastDrawFlushTicks = (dt_d > dt_c) ? (dt_d - dt_c) : 0ULL;
+        _lastDrawEmitTicks = 0ULL;
+    }
     if (_encodingFailed) {
         return;
     }
@@ -8125,6 +9434,18 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
                      (uint32_t)vertexStart, (uint32_t)baseInstance);
     if (_g24Track) {
         [self _recordG24DrawStats:(uint32_t)vertexCount primType:primitiveType];
+    } else if (_wpTrack && _pipeline) {
+        uint32_t code = _pipeline->_fsCodeBytes;
+        if (code >= _wpMaxCode) {
+            _wpMaxCode = code;
+            if (_pipeline->_fsNameBuf[0]) {
+                snprintf(_wpTopFn, sizeof(_wpTopFn), "%.15s", _pipeline->_fsNameBuf);
+            }
+        }
+    }
+    if (_bbProf) {
+        uint64_t dt_e = m2a_now_ticks();
+        _lastDrawEmitTicks = (dt_e > dt_d) ? (dt_e - dt_d) : 0ULL;
     }
     if (_hwEnc->encode_failed) {
         _encodingFailed = YES;
@@ -8138,7 +9459,10 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
+    if (_bbProf && _commandBuffer) {
+        [_commandBuffer _noteBbDraw];
+    }
     [self _drawPrimitivesCore:primitiveType
                   vertexStart:vertexStart
                   vertexCount:vertexCount
@@ -8147,9 +9471,32 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
     if (t0 > 0ULL) {
         uint64_t t1 = m2a_now_ticks();
         if (t1 > t0) {
-            (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_draw_us,
-                                            t1 - t0,
-                                            memory_order_relaxed);
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_draw_us,
+                                                dt,
+                                                memory_order_relaxed);
+            }
+            if (_bbProf) {
+                if (_commandBuffer) {
+                    [_commandBuffer _addM2aInTicks:dt];
+                }
+                uint64_t du = m2a_ticks_to_us(dt);
+                if (du >= 2000ULL && m2a_now_ns() >= 75ULL * 1000000000ULL) {
+                    static atomic_uint g_bb_draw_stall = 0u;
+                    if (atomic_fetch_add_explicit(&g_bb_draw_stall, 1u, memory_order_relaxed) < 64u) {
+                        char dline[160];
+                        snprintf(dline, sizeof(dline),
+                                 "M2A_BB_STALL prog=backboardd op=draw us=%llu sz=%llu pre=%llu st=%llu fl=%llu dr=%llu",
+                                 (unsigned long long)du, (unsigned long long)vertexCount,
+                                 (unsigned long long)m2a_ticks_to_us(_lastDrawPreTicks),
+                                 (unsigned long long)m2a_ticks_to_us(_lastDrawStartTicks),
+                                 (unsigned long long)m2a_ticks_to_us(_lastDrawFlushTicks),
+                                 (unsigned long long)m2a_ticks_to_us(_lastDrawEmitTicks));
+                        m2a_plugin_send_log_note_async(_device, dline);
+                    }
+                }
+            }
         }
     }
 }
@@ -8194,12 +9541,13 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
         uint32_t hoisted = 0u;
         m2a_pre_begin_consume_read_bo(m2a_cmdbuf_flush_state(coreCB), ibo,
                                       M2A_INVAL_UCHE, false, &hoisted);
-        if (hoisted > 0u && m2a_is_backboardd()) {
+        if (hoisted > 0u && _bbProf) {
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.hoisted_haz, hoisted, memory_order_relaxed);
             (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.hf_ibo, hoisted, memory_order_relaxed);
         }
     }
     enum a7xx_index_size isz = (indexType == MTLIndexTypeUInt32) ? A7XX_INDEX_32 : A7XX_INDEX_16;
+    uint64_t dt_a = _bbProf ? m2a_now_ticks() : 0ULL;
     if (_hwEnc == NULL) {
         [self _tryPreElideColor0ClearForPrim:primitiveType
                                   vertexStart:0u
@@ -8210,11 +9558,20 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
                                   indexOffset:(uint64_t)indexBufferOffset
                                    baseVertex:(int32_t)baseVertex];
     }
+    uint64_t dt_b = _bbProf ? m2a_now_ticks() : 0ULL;
     if (![self _ensureHwEncoderStarted]) {
         return;
     }
+    uint64_t dt_c = _bbProf ? m2a_now_ticks() : 0ULL;
     a7xx_render_note_read_bo(_hwEnc, ibo);
     [self _flushPendingState];
+    uint64_t dt_d = _bbProf ? m2a_now_ticks() : 0ULL;
+    if (_bbProf) {
+        _lastDrawPreTicks = (dt_b > dt_a) ? (dt_b - dt_a) : 0ULL;
+        _lastDrawStartTicks = (dt_c > dt_b) ? (dt_c - dt_b) : 0ULL;
+        _lastDrawFlushTicks = (dt_d > dt_c) ? (dt_d - dt_c) : 0ULL;
+        _lastDrawEmitTicks = 0ULL;
+    }
     if (_encodingFailed) {
         return;
     }
@@ -8248,6 +9605,18 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
                              0u, (int32_t)baseVertex, (uint32_t)baseInstance);
     if (_g24Track) {
         [self _recordG24DrawStats:(uint32_t)indexCount primType:primitiveType];
+    } else if (_wpTrack && _pipeline) {
+        uint32_t code = _pipeline->_fsCodeBytes;
+        if (code >= _wpMaxCode) {
+            _wpMaxCode = code;
+            if (_pipeline->_fsNameBuf[0]) {
+                snprintf(_wpTopFn, sizeof(_wpTopFn), "%.15s", _pipeline->_fsNameBuf);
+            }
+        }
+    }
+    if (_bbProf) {
+        uint64_t dt_e = m2a_now_ticks();
+        _lastDrawEmitTicks = (dt_e > dt_d) ? (dt_e - dt_d) : 0ULL;
     }
     if (_hwEnc->encode_failed) {
         _encodingFailed = YES;
@@ -8277,7 +9646,10 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
                 instanceCount:(NSUInteger)instanceCount
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
-    uint64_t t0 = _profEnc ? m2a_now_ticks() : 0ULL;
+    uint64_t t0 = (_profEnc || _bbProf) ? m2a_now_ticks() : 0ULL;
+    if (_bbProf && _commandBuffer) {
+        [_commandBuffer _noteBbDraw];
+    }
     [self _drawIndexedPrimitivesCore:primitiveType
                           indexCount:indexCount
                            indexType:indexType
@@ -8289,9 +9661,32 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
     if (t0 > 0ULL) {
         uint64_t t1 = m2a_now_ticks();
         if (t1 > t0) {
-            (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_draw_us,
-                                            t1 - t0,
-                                            memory_order_relaxed);
+            uint64_t dt = t1 - t0;
+            if (_profEnc) {
+                (void)atomic_fetch_add_explicit(&g_m2a_cb_prof.rp_draw_us,
+                                                dt,
+                                                memory_order_relaxed);
+            }
+            if (_bbProf) {
+                if (_commandBuffer) {
+                    [_commandBuffer _addM2aInTicks:dt];
+                }
+                uint64_t du = m2a_ticks_to_us(dt);
+                if (du >= 2000ULL && m2a_now_ns() >= 75ULL * 1000000000ULL) {
+                    static atomic_uint g_bb_idraw_stall = 0u;
+                    if (atomic_fetch_add_explicit(&g_bb_idraw_stall, 1u, memory_order_relaxed) < 64u) {
+                        char dline[160];
+                        snprintf(dline, sizeof(dline),
+                                 "M2A_BB_STALL prog=backboardd op=draw us=%llu sz=%llu pre=%llu st=%llu fl=%llu dr=%llu",
+                                 (unsigned long long)du, (unsigned long long)indexCount,
+                                 (unsigned long long)m2a_ticks_to_us(_lastDrawPreTicks),
+                                 (unsigned long long)m2a_ticks_to_us(_lastDrawStartTicks),
+                                 (unsigned long long)m2a_ticks_to_us(_lastDrawFlushTicks),
+                                 (unsigned long long)m2a_ticks_to_us(_lastDrawEmitTicks));
+                        m2a_plugin_send_log_note_async(_device, dline);
+                    }
+                }
+            }
         }
     }
 }
@@ -8520,6 +9915,11 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
         dstCa->store_op = (storeAction == MTLStoreActionDontCare)
                               ? A7XX_STORE_DONT_CARE
                               : A7XX_STORE_STORE;
+        if (colorAttachmentIndex == 0u && _hasColor0Shadow) {
+            if (storeAction == MTLStoreActionDontCare) {
+                _color0ShadowStore = NO;
+            }
+        }
         m2a_clear_color_resolve(dstCa);
         return;
     }
@@ -8540,6 +9940,13 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
                 (void)m2a_cmdbuf_attach_bo([_commandBuffer coreCmdBuf], dstCa->bo);
             }
             _singleSampleRedirectMask |= (1u << colorAttachmentIndex);
+            if (colorAttachmentIndex == 0u && _colorResolveLevels[0] == 0u &&
+                _colorResolveSlices[0] == 0u) {
+                m2a_attach_redirect_color0_shadow(_commandBuffer, _coreCB, _devState, _isBB, rtex, dstCa,
+                                                  &_color0ShadowBO, &_color0ShadowLayout,
+                                                  &_hasColor0Shadow, &_color0ShadowSid,
+                                                  &_color0ShadowStore);
+            }
             return;
         }
     }
@@ -8873,6 +10280,10 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 @end
 
 static inline enum a7xx_pixel_format m2a_blit_raw_copy_format(enum a7xx_pixel_format fmt) {
+    const struct a7xx_format_hw_info *fi = a7xx_get_format_info(fmt);
+    if (fi && fi->is_compressed) {
+        return M2A_FMT_RGBA32_UINT;
+    }
     if (fmt == M2A_FMT_RGBA8_SRGB) {
         return M2A_FMT_RGBA8_UNORM;
     }
@@ -9053,27 +10464,30 @@ static inline enum a7xx_pixel_format m2a_blit_raw_copy_format(enum a7xx_pixel_fo
             struct a7xx_tex_layout srcShLay;
             const struct a7xx_tex_layout *srcLay = [srcTex hwLayout];
             enum a7xx_pixel_format srcCopyFmt = m2a_blit_raw_copy_format([srcTex hwPixelFormat]);
+            BOOL checkShadow = (isBB || (st && atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) > 0u));
             struct m2a_bo *srcShBO = NULL;
-            if (isBB && srcMip == 0u && srcSlice == 0u &&
+            if (checkShadow && srcMip == 0u && srcSlice == 0u &&
                 m2a_bb_shadow_lookup_tex(st, srcTex, &srcShBO, &srcShLay, NULL) && srcShBO) {
                 srcBO = srcShBO;
                 srcOff = 0ULL;
                 srcLay = &srcShLay;
-                srcCopyFmt = M2A_FMT_BGRA8_UNORM;
+                uint32_t bf = m2a_bb_shadow_base_fmt([srcTex hwPixelFormat]);
+                srcCopyFmt = bf ? (enum a7xx_pixel_format)bf : M2A_FMT_BGRA8_UNORM;
             }
             struct m2a_bo *dstBO = [dstTex coreBO];
             uint64_t dstOff = (uint64_t)[dstTex bufferOffset];
             struct a7xx_tex_layout dstShLay;
             const struct a7xx_tex_layout *dstLay = [dstTex hwLayout];
             enum a7xx_pixel_format dstCopyFmt = m2a_blit_raw_copy_format([dstTex hwPixelFormat]);
-            if (isBB && dstTex->_iosurface != NULL) {
+            if (checkShadow && dstTex->_iosurface != NULL) {
                 struct m2a_bo *dstShBO = NULL;
                 if (dstMip == 0u && dstSlice == 0u && m2a_bb_tex_shadow_eligible(dstTex) &&
-                    m2a_bb_shadow_lookup_tex(st, dstTex, &dstShBO, &dstShLay, NULL) && dstShBO) {
+                    m2a_bb_shadow_lookup_tex_ex(st, dstTex, &dstShBO, &dstShLay, NULL, NO) && dstShBO) {
                     dstBO = dstShBO;
                     dstOff = 0ULL;
                     dstLay = &dstShLay;
-                    dstCopyFmt = M2A_FMT_BGRA8_UNORM;
+                    uint32_t bf = m2a_bb_shadow_base_fmt([dstTex hwPixelFormat]);
+                    dstCopyFmt = bf ? (enum a7xx_pixel_format)bf : M2A_FMT_BGRA8_UNORM;
                     [_commandBuffer markBbShadowDirtySid:(uint32_t)IOSurfaceGetID(dstTex->_iosurface)
                                                 shadowBO:dstShBO
                                             shadowLayout:&dstShLay
@@ -9107,18 +10521,43 @@ static inline enum a7xx_pixel_format m2a_blit_raw_copy_format(enum a7xx_pixel_fo
             op.src_format = srcCopyFmt;
             op.src_mip = srcMip;
             op.src_layer = srcSlice;
-            op.src_x = (uint32_t)sourceOrigin.x;
-            op.src_y = (uint32_t)sourceOrigin.y;
+            const struct a7xx_format_hw_info *sfi = a7xx_get_format_info([srcTex hwPixelFormat]);
+            const struct a7xx_format_hw_info *dfi = a7xx_get_format_info([dstTex hwPixelFormat]);
+            uint32_t sx = (uint32_t)sourceOrigin.x;
+            uint32_t sy = (uint32_t)sourceOrigin.y;
+            uint32_t dx = (uint32_t)destinationOrigin.x;
+            uint32_t dy = (uint32_t)destinationOrigin.y;
+            uint32_t cw = (uint32_t)sourceSize.width;
+            uint32_t ch = (uint32_t)sourceSize.height;
+            if (sfi && sfi->is_compressed) {
+                uint32_t sbw = a7xx_fmt_block_w(sfi);
+                uint32_t sbh = a7xx_fmt_block_h(sfi);
+                sx /= sbw;
+                sy /= sbh;
+                cw = (cw + sbw - 1u) / sbw;
+                ch = (ch + sbh - 1u) / sbh;
+            } else if (dfi && dfi->is_compressed) {
+                uint32_t dbw = a7xx_fmt_block_w(dfi);
+                uint32_t dbh = a7xx_fmt_block_h(dfi);
+                cw = (cw + dbw - 1u) / dbw;
+                ch = (ch + dbh - 1u) / dbh;
+            }
+            if (dfi && dfi->is_compressed) {
+                dx /= a7xx_fmt_block_w(dfi);
+                dy /= a7xx_fmt_block_h(dfi);
+            }
+            op.src_x = sx;
+            op.src_y = sy;
             op.dst_bo = dstBO;
             op.dst_offset = dstOff;
             op.dst_layout = dstLay;
             op.dst_format = dstCopyFmt;
             op.dst_mip = dstMip;
             op.dst_layer = dstSlice;
-            op.dst_x = (uint32_t)destinationOrigin.x;
-            op.dst_y = (uint32_t)destinationOrigin.y;
-            op.width = (uint32_t)sourceSize.width;
-            op.height = (uint32_t)sourceSize.height;
+            op.dst_x = dx;
+            op.dst_y = dy;
+            op.width = cw;
+            op.height = ch;
             op.flush_after = true;
             a7xx_prof_emit_cb_start([_commandBuffer coreCmdBuf]);
             a7xx_hw_emit_blit([_commandBuffer coreCmdBuf], &op);
@@ -9169,7 +10608,8 @@ static inline enum a7xx_pixel_format m2a_blit_raw_copy_format(enum a7xx_pixel_fo
             [_commandBuffer bindMirroredInputBuffer:srcBuf cmdBuf:[_commandBuffer coreCmdBuf]];
         if (srcBO && [dstTex coreBO]) {
             struct m2a_plugin_device_state *st = m2a_plugin_device_state_for(_device);
-            if (m2a_is_backboardd() && dstTex->_iosurface != NULL) {
+            if ((m2a_is_backboardd() || (st && atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) > 0u)) &&
+                dstTex->_iosurface != NULL) {
                 [_commandBuffer resolveBbDirtyShadowsBeforeCommit];
                 m2a_bb_shadow_invalidate_sid(st, (uint32_t)IOSurfaceGetID(dstTex->_iosurface));
             }
@@ -9188,10 +10628,23 @@ static inline enum a7xx_pixel_format m2a_blit_raw_copy_format(enum a7xx_pixel_fo
             op.dst_format = copyFmt;
             op.dst_mip = (uint32_t)destinationLevel + (uint32_t)[dstTex parentRelativeLevel];
             op.dst_layer = (uint32_t)destinationSlice + (uint32_t)[dstTex parentRelativeSlice];
-            op.dst_x = (uint32_t)destinationOrigin.x;
-            op.dst_y = (uint32_t)destinationOrigin.y;
-            op.width = (uint32_t)sourceSize.width;
-            op.height = (uint32_t)sourceSize.height;
+            const struct a7xx_format_hw_info *dfi = a7xx_get_format_info([dstTex hwPixelFormat]);
+            uint32_t dx = (uint32_t)destinationOrigin.x;
+            uint32_t dy = (uint32_t)destinationOrigin.y;
+            uint32_t cw = (uint32_t)sourceSize.width;
+            uint32_t ch = (uint32_t)sourceSize.height;
+            if (dfi && dfi->is_compressed) {
+                uint32_t dbw = a7xx_fmt_block_w(dfi);
+                uint32_t dbh = a7xx_fmt_block_h(dfi);
+                dx /= dbw;
+                dy /= dbh;
+                cw = (cw + dbw - 1u) / dbw;
+                ch = (ch + dbh - 1u) / dbh;
+            }
+            op.dst_x = dx;
+            op.dst_y = dy;
+            op.width = cw;
+            op.height = ch;
             op.flush_after = true;
             a7xx_prof_emit_cb_start([_commandBuffer coreCmdBuf]);
             a7xx_hw_emit_blit([_commandBuffer coreCmdBuf], &op);
@@ -9246,12 +10699,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             struct a7xx_tex_layout srcShLay;
             const struct a7xx_tex_layout *srcLay = [srcTex hwLayout];
             struct m2a_bo *srcShBO = NULL;
-            if (m2a_is_backboardd() && srcMip == 0u && srcSlice == 0u &&
+            if ((m2a_is_backboardd() || (st && atomic_load_explicit(&st->bb_shadow_count, memory_order_acquire) > 0u)) &&
+                srcMip == 0u && srcSlice == 0u &&
                 m2a_bb_shadow_lookup_tex(st, srcTex, &srcShBO, &srcShLay, NULL) && srcShBO) {
                 srcBO = srcShBO;
                 srcOff = 0ULL;
                 srcLay = &srcShLay;
-                copyFmt = M2A_FMT_BGRA8_UNORM;
+                uint32_t bf = m2a_bb_shadow_base_fmt([srcTex hwPixelFormat]);
+                copyFmt = bf ? (enum a7xx_pixel_format)bf : M2A_FMT_BGRA8_UNORM;
             }
             op.src_bo = srcBO;
             op.src_offset = srcOff;
@@ -9259,14 +10714,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             op.src_format = copyFmt;
             op.src_mip = srcMip;
             op.src_layer = srcSlice;
-            op.src_x = (uint32_t)sourceOrigin.x;
-            op.src_y = (uint32_t)sourceOrigin.y;
+            const struct a7xx_format_hw_info *sfi = a7xx_get_format_info([srcTex hwPixelFormat]);
+            uint32_t sx = (uint32_t)sourceOrigin.x;
+            uint32_t sy = (uint32_t)sourceOrigin.y;
+            uint32_t cw = (uint32_t)sourceSize.width;
+            uint32_t ch = (uint32_t)sourceSize.height;
+            if (sfi && sfi->is_compressed) {
+                uint32_t sbw = a7xx_fmt_block_w(sfi);
+                uint32_t sbh = a7xx_fmt_block_h(sfi);
+                sx /= sbw;
+                sy /= sbh;
+                cw = (cw + sbw - 1u) / sbw;
+                ch = (ch + sbh - 1u) / sbh;
+            }
+            op.src_x = sx;
+            op.src_y = sy;
             op.dst_bo = [dstBuf coreBO];
             op.dst_offset = (uint64_t)destinationOffset;
             op.dst_format = copyFmt;
             op.dst_pitch = (uint32_t)destinationBytesPerRow;
-            op.width = (uint32_t)sourceSize.width;
-            op.height = (uint32_t)sourceSize.height;
+            op.width = cw;
+            op.height = ch;
             op.flush_after = true;
             a7xx_prof_emit_cb_start([_commandBuffer coreCmdBuf]);
             a7xx_hw_emit_blit([_commandBuffer coreCmdBuf], &op);
@@ -9282,10 +10750,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     M2ATexture *tex = (M2ATexture *)texture;
+    const struct a7xx_format_hw_info *tfi = a7xx_get_format_info([tex hwPixelFormat]);
     struct m2a_bo *bo = [tex coreBO];
     const struct a7xx_tex_layout *layout = [tex hwLayout];
     NSUInteger mips = [tex mipmapLevelCount];
-    if (!bo || !layout || mips <= 1u) {
+    if (!bo || !layout || mips <= 1u || (tfi && tfi->is_compressed)) {
         return;
     }
 

@@ -1499,6 +1499,8 @@ m2a_status_t m2a_cmdbuf_commit(struct m2a_cmdbuf *cb, uint64_t *out_epoch) {
     uint64_t hw_fence = 0u;
     struct timespec t_sub_start = {0, 0}, t_sub_end = {0, 0};
     clock_gettime(CLOCK_MONOTONIC, &t_sub_start);
+    uint64_t sub_mark_ns = (uint64_t)t_sub_start.tv_sec * 1000000000ULL + (uint64_t)t_sub_start.tv_nsec;
+    atomic_store_explicit(&dev->last_submit_ns, sub_mark_ns, memory_order_relaxed);
     m2a_status_t st = dev->tr_ops->submit(dev->tr_ctx, q->qid,
                                           submit_ibs, submit_ib_count,
                                           cb->waits, cb->wait_count,

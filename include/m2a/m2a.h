@@ -266,6 +266,10 @@ struct m2a_compute_dispatch {
     uint32_t                    driver_params_ubo_slot;
     uint32_t                    driver_params_ubo_size;
     struct m2a_bo              *driver_params_bo;
+    uint64_t                    driver_params_offset;
+    const uint32_t             *driver_params_dwords;
+    uint32_t                    driver_params_dword_count;
+    uint32_t                    driver_params_dst_vec4;
     uint32_t                    pvtmem_bytes;
     bool                        pvtmem_per_wave;
     struct m2a_bo              *pvtmem_bo;
@@ -330,6 +334,32 @@ m2a_status_t m2a_device_wait_idle(struct m2a_device *dev);
 void         m2a_device_send_log_note(struct m2a_device *dev, const char *line);
 void         m2a_device_send_bb_seq_note(struct m2a_device *dev, uint32_t gen,
                                          uint32_t comm, uint32_t done);
+m2a_status_t m2a_device_register_ubwc_shadow(struct m2a_device *dev,
+                                             uint64_t linear_va,
+                                             uint64_t shadow_handle,
+                                             uint32_t data_offset, uint32_t data_pitch,
+                                             uint32_t meta_offset, uint32_t meta_pitch,
+                                             uint32_t width, uint32_t height,
+                                             uint32_t flags);
+m2a_status_t m2a_device_xproc_ubwc_register(struct m2a_device *dev,
+                                            uint64_t linear_va,
+                                            uint64_t shadow_handle,
+                                            uint32_t base_fmt,
+                                            uint32_t data_offset, uint32_t data_pitch,
+                                            uint32_t meta_offset, uint32_t meta_pitch,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t ios_seed,
+                                            uint32_t *out_gen);
+m2a_status_t m2a_device_xproc_ubwc_update_seed(struct m2a_device *dev,
+                                               uint64_t linear_va,
+                                               uint32_t ios_seed,
+                                               uint32_t *out_gen);
+m2a_status_t m2a_device_xproc_ubwc_unregister(struct m2a_device *dev,
+                                              uint64_t linear_va);
+m2a_status_t m2a_device_xproc_ubwc_lookup_import(struct m2a_device *dev,
+                                                 uint64_t linear_va,
+                                                 uint32_t expected_gen,
+                                                 struct m2a_xproc_ubwc_info *out_info);
 struct a7xx_sysmem_clear3d;
 
 void         m2a_device_set_border_color_bo(struct m2a_device *dev, struct m2a_bo *bo);
@@ -343,6 +373,9 @@ m2a_status_t m2a_bo_alloc(struct m2a_device *dev, uint64_t logical_bytes, uint32
                           bool use_pool, struct m2a_bo **out_bo);
 m2a_status_t m2a_bo_import_host(struct m2a_device *dev, void *host_addr, uint64_t logical_bytes,
                                 uint32_t flags, struct m2a_bo **out_bo);
+m2a_status_t m2a_bo_wrap_imported_handle(struct m2a_device *dev, uint64_t handle,
+                                         uint64_t logical_bytes, uint32_t flags,
+                                         struct m2a_bo **out_bo);
 struct m2a_bo *m2a_bo_retain(struct m2a_bo *bo);
 void           m2a_bo_release(struct m2a_bo *bo);
 void          *m2a_bo_cpu_map(struct m2a_bo *bo);

@@ -3417,6 +3417,7 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
         cur_fb_fetch ? (enc->gfx.pipeline->fbfetch_mrt_mask ? enc->gfx.pipeline->fbfetch_mrt_mask
                                                             : 0xffu)
                      : 0u;
+    bool cur_self_overlap_fb = cur_fb_fetch && ((cur_read_mask & cur_write_mask) != 0u);
     if (enc->fbfetch_demote_possible) {
         bool large_fb = rp_is_large_fbfetch_surface(enc->pass);
         bool would_raw = cur_fb_fetch && (enc->gmem_draw_count > 0u || enc->used_3d_clear) &&
@@ -3433,9 +3434,8 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
              enc->fb_raw_barriers >= A7XX_DEMOTE_FB_MAX_RAW_LARGE)) {
             enc->fbfetch_demote_possible = false;
             if (enc->gmem_spec_overlap_from_start && !enc->spec_fb_barrier_overflow) {
-                /* Every draw from Draw 0 onward emitted gid=10 (M2A_A7XX_DS_GMEM FLUSH_PER_OVERLAP),
-                 * so GMEM has no non-overlap dirty MRTs and needs no transition WFI barrier. */
-                enc->dirty_mrt_no_overlap_mask = 0u;
+                /* Do not wipe dirty_mrt_no_overlap_mask: non-fbfetch / cross-MRT draws did not
+                 * emit gid=10 (FLUSH_PER_OVERLAP), so later self-overlapping fbfetch still needs RAW. */
                 enc->pending_fb_read_mask = 0u;
             }
         }
@@ -3451,17 +3451,8 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
     bool did_wfi = false;
     bool spec_raw = false;
     bool spec_war = false;
-    if (use_gmem_overlap) {
-        if (cur_fb_fetch) {
-            enc->dirty_mrt_no_overlap_mask = 0u;
-        }
-    } else if (cur_fb_fetch && (enc->gmem_draw_count > 0u || enc->used_3d_clear) &&
-               ((enc->dirty_mrt_no_overlap_mask & cur_read_mask) != 0u)) {
-        bool can_spec = (may_demote && enc->gmem_spec_overlap_from_start &&
-                         enc->use_gmem && dcs == &enc->draw_cs &&
-                         !enc->spec_fb_barrier_overflow &&
-                         enc->spec_fb_barrier_count < A7XX_MAX_SPEC_FB_BARRIERS);
-        uint32_t bar_off = can_spec ? m2a_cs_dwords(dcs) : 0u;
+    if (cur_fb_fetch && (enc->gmem_draw_count > 0u || enc->used_3d_clear) &&
+        ((enc->dirty_mrt_no_overlap_mask & cur_read_mask) != 0u)) {
         if (enc->use_gmem) {
             a7xx_emit_event_write7(dcs, M2A_VGT_CCU_CLEAN_COLOR, 0u, 0u, 0u);
             a7xx_emit_event_write7(dcs, M2A_VGT_CACHE_INVALIDATE7, 0u, 0u, 0u);
@@ -3469,20 +3460,6 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
         } else {
             a7xx_hw_emit_flush(dcs, enc->flush_st,
                                M2A_FLUSH_CCU_COLOR | M2A_INVAL_UCHE | M2A_WAIT_FOR_IDLE);
-        }
-        if (can_spec) {
-            uint32_t bar_len = m2a_cs_dwords(dcs) - bar_off;
-            if (bar_len >= 1u && bar_len <= 0xffffu) {
-                enc->spec_fb_barriers[enc->spec_fb_barrier_count].dw_off = bar_off;
-                enc->spec_fb_barriers[enc->spec_fb_barrier_count].dw_len = (uint16_t)bar_len;
-                enc->spec_fb_barriers[enc->spec_fb_barrier_count].is_war = 0u;
-                enc->spec_fb_barrier_count++;
-                spec_raw = true;
-            } else {
-                enc->spec_fb_barrier_overflow = true;
-            }
-        } else if (may_demote && enc->gmem_spec_overlap_from_start) {
-            enc->spec_fb_barrier_overflow = true;
         }
         did_wfi = true;
         enc->fb_raw_barriers++;
@@ -3492,7 +3469,7 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
         if (!spec_raw) {
             enc->tile_init_mask = 0u;
         }
-    } else if (!did_wfi && !cur_fb_fetch &&
+    } else if (!did_wfi && !cur_fb_fetch && !use_gmem_overlap &&
                enc->gmem_draw_count > 0u &&
                ((enc->pending_fb_read_mask & cur_write_mask) != 0u)) {
         /* WAR barrier: ensure previous fb_fetch draw finishes TPL1/UCHE reads before
@@ -3696,12 +3673,13 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
             enc->dynamic_stencil_dirty = false;
         }
 
-        bool war_need_overlap =
+        bool need_gmem_overlap =
             (use_gmem_overlap || (may_demote && enc->gmem_spec_overlap_from_start)) &&
-            !cur_fb_fetch &&
-            ((enc->gmem_pending_fb_read_mask & cur_write_mask) != 0u);
-        if (war_need_overlap) {
-            if ((orig_dirty & A7XX_DIRTY_PIPELINE) != 0u || !enc->gmem_overlap_emitted) {
+            ((cur_fb_fetch && !cur_self_overlap_fb) ||
+             (!cur_fb_fetch &&
+              ((enc->gmem_pending_fb_read_mask & cur_write_mask) != 0u)));
+        if (need_gmem_overlap) {
+            if ((orig_dirty & A7XX_DIRTY_PIPELINE) != 0u || !enc->gmem_gid10_enabled) {
                 uint64_t ov_iova = ensure_gmem_overlap_state_iova(enc);
                 if (ov_iova != 0ULL) {
                     slots[slot_cnt].gid = 10u;
@@ -3723,8 +3701,8 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
                 slot_cnt++;
                 enc->gmem_gid10_enabled = false;
             }
-            if (cur_fb_fetch || (orig_dirty & A7XX_DIRTY_PIPELINE) != 0u) {
-                enc->gmem_overlap_emitted = cur_fb_fetch;
+            if (cur_self_overlap_fb || (orig_dirty & A7XX_DIRTY_PIPELINE) != 0u) {
+                enc->gmem_overlap_emitted = cur_self_overlap_fb;
             }
             if (!cur_fb_fetch) {
                 enc->gmem_nf_draws++;
@@ -3752,7 +3730,7 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
         if (!enc->use_gmem || !cur_fb_fetch || may_demote) {
             enc->dirty_mrt_mask |= cur_write_mask;
         }
-        if (!cur_fb_fetch && !use_gmem_overlap) {
+        if (!cur_self_overlap_fb && (!enc->gmem_gid10_enabled || may_demote)) {
             enc->dirty_mrt_no_overlap_mask |= cur_write_mask;
         }
         enc->pending_fb_read_mask |= cur_read_mask;
@@ -3771,7 +3749,7 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
     }
 
     (void)a7xx_gfx_state_flush_dirty(&enc->gfx, dcs);
-    enc->gmem_overlap_emitted = cur_fb_fetch;
+    enc->gmem_overlap_emitted = cur_self_overlap_fb;
     enc->gmem_gid10_enabled = false;
     if (!cur_fb_fetch) {
         enc->gmem_nf_draws++;
@@ -3799,7 +3777,7 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
     if (!enc->use_gmem || !cur_fb_fetch || may_demote) {
         enc->dirty_mrt_mask |= cur_write_mask;
     }
-    if (!cur_fb_fetch && !use_gmem_overlap) {
+    if (!cur_self_overlap_fb) {
         enc->dirty_mrt_no_overlap_mask |= cur_write_mask;
     }
     enc->pending_fb_read_mask |= cur_read_mask;
@@ -4340,6 +4318,9 @@ m2a_status_t a7xx_render_pass_end_with_stats(struct a7xx_render_encoder *enc,
         enc->draw_cs_bo != NULL && enc->draw_cs.start != NULL) {
         uint32_t total_dw = m2a_cs_dwords(&enc->draw_cs);
         for (uint32_t i = 0u; i < enc->spec_fb_barrier_count; i++) {
+            if (!enc->spec_fb_barriers[i].is_war) {
+                continue;
+            }
             uint32_t off = enc->spec_fb_barriers[i].dw_off;
             uint32_t len = enc->spec_fb_barriers[i].dw_len;
             if (len >= 1u && off + len <= total_dw) {

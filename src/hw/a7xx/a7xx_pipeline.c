@@ -1082,7 +1082,19 @@ static void emit_fs_and_outputs(struct m2a_cs *cs, const struct a7xx_graphics_pi
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_FSR_CONFIG, 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_FSR_CONFIG, 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_FSR_CONFIG, 0u);
-    uint32_t sc_cntl = desc->fs.uses_fb_fetch ? (2u | (3u << 3)) : 2u; /* CCUSINGLECACHELINESIZE=2, FLUSH_PER_OVERLAP for fbfetch */
+    uint32_t sc_written_mask = 0u;
+    for (uint32_t i = 0u; i < desc->mrt_count && i < M2A_A7XX_MAX_MRTS; i++) {
+        uint32_t rt_aliased = (fs->aliased_components >> (i * 4u)) & 0xfu;
+        if (desc->mrt_formats[i] != M2A_FMT_NONE &&
+            (fs->mrt_regid[i] != M2A_A7XX_REG_INVALID || rt_aliased != 0u)) {
+            sc_written_mask |= (1u << i);
+        }
+    }
+    uint32_t sc_fb_mask = desc->fs.uses_fb_fetch
+                              ? (desc->fs.fbfetch_mrt_mask ? desc->fs.fbfetch_mrt_mask : 0xffu)
+                              : 0u;
+    bool self_overlap_fb = desc->fs.uses_fb_fetch && ((sc_written_mask & sc_fb_mask) != 0u);
+    uint32_t sc_cntl = self_overlap_fb ? (2u | (3u << 3)) : 2u; /* CCUSINGLECACHELINESIZE=2, FLUSH_PER_OVERLAP only for self-overlapping fbfetch */
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_SC_CNTL, sc_cntl);
 }
 

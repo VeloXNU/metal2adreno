@@ -72,6 +72,34 @@ enum a7xx_pixel_format {
     M2A_FMT_D24_UNORM_S8_UINT,
     M2A_FMT_S8_UINT,
     M2A_FMT_D32_FLOAT_S8_UINT,
+    M2A_FMT_ASTC_4x4_LDR,
+    M2A_FMT_ASTC_5x4_LDR,
+    M2A_FMT_ASTC_5x5_LDR,
+    M2A_FMT_ASTC_6x5_LDR,
+    M2A_FMT_ASTC_6x6_LDR,
+    M2A_FMT_ASTC_8x5_LDR,
+    M2A_FMT_ASTC_8x6_LDR,
+    M2A_FMT_ASTC_8x8_LDR,
+    M2A_FMT_ASTC_10x5_LDR,
+    M2A_FMT_ASTC_10x6_LDR,
+    M2A_FMT_ASTC_10x8_LDR,
+    M2A_FMT_ASTC_10x10_LDR,
+    M2A_FMT_ASTC_12x10_LDR,
+    M2A_FMT_ASTC_12x12_LDR,
+    M2A_FMT_ASTC_4x4_SRGB,
+    M2A_FMT_ASTC_5x4_SRGB,
+    M2A_FMT_ASTC_5x5_SRGB,
+    M2A_FMT_ASTC_6x5_SRGB,
+    M2A_FMT_ASTC_6x6_SRGB,
+    M2A_FMT_ASTC_8x5_SRGB,
+    M2A_FMT_ASTC_8x6_SRGB,
+    M2A_FMT_ASTC_8x8_SRGB,
+    M2A_FMT_ASTC_10x5_SRGB,
+    M2A_FMT_ASTC_10x6_SRGB,
+    M2A_FMT_ASTC_10x8_SRGB,
+    M2A_FMT_ASTC_10x10_SRGB,
+    M2A_FMT_ASTC_12x10_SRGB,
+    M2A_FMT_ASTC_12x12_SRGB,
 };
 
 enum a7xx_tile_mode {
@@ -154,7 +182,18 @@ struct a7xx_format_hw_info {
     bool     is_int;
     bool     is_uint;
     bool     has_alpha;
+    uint8_t  block_w;
+    uint8_t  block_h;
+    bool     is_compressed;
 };
+
+static inline uint32_t a7xx_fmt_block_w(const struct a7xx_format_hw_info *fi) {
+    return (fi && fi->block_w > 1u) ? (uint32_t)fi->block_w : 1u;
+}
+
+static inline uint32_t a7xx_fmt_block_h(const struct a7xx_format_hw_info *fi) {
+    return (fi && fi->block_h > 1u) ? (uint32_t)fi->block_h : 1u;
+}
 
 struct a7xx_tex_slice {
     uint32_t offset;

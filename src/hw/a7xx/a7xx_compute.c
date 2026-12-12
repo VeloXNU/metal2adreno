@@ -148,9 +148,21 @@ static void emit_compute_packets(struct m2a_cs *cs,
     }
     if (disp->has_driver_params_ubo && disp->driver_params_bo && disp->driver_params_ubo_size > 0u) {
         uint32_t desc[16];
-        a7xx_pack_ubo_desc64(desc, disp->driver_params_bo->iova, 64ULL);
+        a7xx_pack_ubo_desc64(desc, disp->driver_params_bo->iova + disp->driver_params_offset, 64ULL);
         a7xx_emit_load_state6_direct(cs, M2A_CP_LOAD_STATE6_FRAG, disp->driver_params_ubo_slot,
                                      M2A_A7XX_ST_UBO, M2A_A7XX_SB_CS_SHADER, 1u, desc, 2u);
+    } else if (disp->driver_params_dwords && disp->driver_params_dword_count > 0u) {
+        uint32_t cnt = disp->driver_params_dword_count > 16u ? 16u : disp->driver_params_dword_count;
+        uint32_t padded = (cnt + 3u) & ~3u;
+        uint32_t units = padded / 4u;
+        uint32_t tmp[16];
+        memset(tmp, 0, sizeof(tmp));
+        memcpy(tmp, disp->driver_params_dwords, cnt * sizeof(uint32_t));
+        a7xx_emit_load_state6_direct(cs, M2A_CP_LOAD_STATE6_FRAG,
+                                     disp->driver_params_dst_vec4,
+                                     M2A_A7XX_ST_CONSTANTS,
+                                     M2A_A7XX_SB_CS_SHADER,
+                                     units, tmp, padded);
     }
 
     if (disp->const_dwords && disp->const_dword_count > 0u) {
@@ -309,7 +321,7 @@ void a7xx_hw_emit_compute(struct m2a_cmdbuf *cb, const struct m2a_compute_dispat
         m2a_bo_release(cs_bo);
         return;
     }
-    if (!m2a_cs_reserve(&local_cs, 160u + disp->const_dword_count)) {
+    if (!m2a_cs_reserve(&local_cs, 160u + disp->const_dword_count + disp->driver_params_dword_count + 8u)) {
         m2a_bo_release(cs_bo);
         return;
     }

@@ -33,6 +33,7 @@ struct m2a_device {
     struct m2a_bo_pool              bo_pool;
     pthread_mutex_t                 cpu_map_lock;
     atomic_uint_fast32_t            total_in_flight;
+    atomic_uint_fast64_t            last_submit_ns;
 
     /* Global monotonic 64-bit software epoch vector.
      * retired_epoch[] is initialized to 0 ONLY ONCE in m2a_device_create(). */

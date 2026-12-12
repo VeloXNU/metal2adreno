@@ -75,6 +75,7 @@ m2a_status_t m2a_device_create(const struct m2a_transport_ops *tr_ops, void *tr_
     }
     atomic_init(&dev->commit_seq_gen, 0u);
     atomic_init(&dev->total_in_flight, 0u);
+    atomic_init(&dev->last_submit_ns, 0u);
     atomic_init(&dev->border_color_bo, NULL);
     atomic_init(&dev->clear3d, NULL);
 
@@ -321,6 +322,90 @@ void m2a_device_send_bb_seq_note(struct m2a_device *dev, uint32_t gen,
     }
     uint32_t words[4] = { 0x4e544342u, gen, comm, done };
     dev->tr_ops->send_note(dev->tr_ctx, M2A_NOTE_POST_SUBMIT_ENCODE_DONE, words, 4u);
+}
+
+m2a_status_t m2a_device_register_ubwc_shadow(struct m2a_device *dev,
+                                             uint64_t linear_va,
+                                             uint64_t shadow_handle,
+                                             uint32_t data_offset, uint32_t data_pitch,
+                                             uint32_t meta_offset, uint32_t meta_pitch,
+                                             uint32_t width, uint32_t height,
+                                             uint32_t flags) {
+    if (!dev || !dev->tr_ops || !dev->tr_ops->register_ubwc_shadow) {
+        return M2A_ERR_UNSUPPORTED;
+    }
+    return dev->tr_ops->register_ubwc_shadow(dev->tr_ctx, linear_va, shadow_handle,
+                                             data_offset, data_pitch,
+                                             meta_offset, meta_pitch,
+                                             width, height, flags);
+}
+
+static m2a_status_t m2a_device_xproc_ubwc_call(struct m2a_device *dev,
+                                               uint32_t op,
+                                               uint64_t linear_va,
+                                               uint64_t shadow_handle,
+                                               uint32_t base_fmt,
+                                               uint32_t data_offset, uint32_t data_pitch,
+                                               uint32_t meta_offset, uint32_t meta_pitch,
+                                               uint32_t width, uint32_t height,
+                                               uint32_t ios_seed,
+                                               struct m2a_xproc_ubwc_info *out_info) {
+    if (!dev || !dev->tr_ops || !dev->tr_ops->xproc_ubwc || !out_info) {
+        return M2A_ERR_UNSUPPORTED;
+    }
+    return dev->tr_ops->xproc_ubwc(dev->tr_ctx, op, linear_va, shadow_handle,
+                                   base_fmt, data_offset, data_pitch,
+                                   meta_offset, meta_pitch, width, height,
+                                   ios_seed, out_info);
+}
+
+m2a_status_t m2a_device_xproc_ubwc_register(struct m2a_device *dev,
+                                            uint64_t linear_va,
+                                            uint64_t shadow_handle,
+                                            uint32_t base_fmt,
+                                            uint32_t data_offset, uint32_t data_pitch,
+                                            uint32_t meta_offset, uint32_t meta_pitch,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t ios_seed,
+                                            uint32_t *out_gen) {
+    struct m2a_xproc_ubwc_info info;
+    m2a_status_t st = m2a_device_xproc_ubwc_call(dev, 1u, linear_va, shadow_handle,
+                                                 base_fmt, data_offset, data_pitch,
+                                                 meta_offset, meta_pitch, width, height,
+                                                 ios_seed, &info);
+    if (st == M2A_OK && out_gen) {
+        *out_gen = info.gen;
+    }
+    return st;
+}
+
+m2a_status_t m2a_device_xproc_ubwc_update_seed(struct m2a_device *dev,
+                                               uint64_t linear_va,
+                                               uint32_t ios_seed,
+                                               uint32_t *out_gen) {
+    struct m2a_xproc_ubwc_info info;
+    m2a_status_t st = m2a_device_xproc_ubwc_call(dev, 2u, linear_va, 0ULL,
+                                                 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+                                                 ios_seed, &info);
+    if (st == M2A_OK && out_gen) {
+        *out_gen = info.gen;
+    }
+    return st;
+}
+
+m2a_status_t m2a_device_xproc_ubwc_unregister(struct m2a_device *dev,
+                                              uint64_t linear_va) {
+    struct m2a_xproc_ubwc_info info;
+    return m2a_device_xproc_ubwc_call(dev, 3u, linear_va, 0ULL,
+                                      0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, &info);
+}
+
+m2a_status_t m2a_device_xproc_ubwc_lookup_import(struct m2a_device *dev,
+                                                 uint64_t linear_va,
+                                                 uint32_t expected_gen,
+                                                 struct m2a_xproc_ubwc_info *out_info) {
+    return m2a_device_xproc_ubwc_call(dev, 4u, linear_va, (uint64_t)expected_gen,
+                                      0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, out_info);
 }
 
 void m2a_device_set_border_color_bo(struct m2a_device *dev, struct m2a_bo *bo) {
