@@ -2,14 +2,14 @@
 
 <p>
   <img alt="GPU Stack" src="https://img.shields.io/badge/GPU%20Stack-100%25%20Complete-059669?style=flat-square">
-  <img alt="Target OS" src="https://img.shields.io/badge/OS-iOS%20%2F%20iPadOS%2027.2.1%20(24B156)-0284C7?style=flat-square">
-  <img alt="Steady State" src="https://img.shields.io/badge/120Hz%20Steady--State-119.9%20FPS%20(0%20Warm%20Drops)-2563EB?style=flat-square">
-  <img alt="GMU Preemption" src="https://img.shields.io/badge/GMU%204--RB%20HW%20Preempt-99.2%25%20(120%2F121)-6366F1?style=flat-square">
+  <img alt="Target OS" src="https://img.shields.io/badge/OS-iOS%20%2F%20iPadOS%2018.6.2%20%26%2027.2.1-0284C7?style=flat-square">
+  <img alt="Peak / Steady" src="https://img.shields.io/badge/120Hz-120.0%20FPS%20(18)%20%C2%B7%20119.9%20FPS%20(27)-2563EB?style=flat-square">
+  <img alt="GMU Preemption" src="https://img.shields.io/badge/GMU%204--RB%20HW%20Preempt-99.2%25%E2%80%93100%25-6366F1?style=flat-square">
   <img alt="ABI" src="https://img.shields.io/badge/ABI-11%20%C2%B7%20Pure%20C11-1E293B?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-0EA5E9?style=flat-square">
 </p>
 
-> **面向 iOS 27+ / iPadOS 27.2.1 (`24B156`) 的通用、性能优先、纯 C11 原生 Metal → Adreno GPU 驱动（100% 硬件特性闭环）**
+> **面向 iOS / iPadOS 18.6.2 (`22G100`) 与 27.2.1 (`24B156`) 的通用、性能优先、纯 C11 原生 Metal → Adreno GPU 驱动（100% 硬件特性闭环）**
 
 `metal2adreno` 是一个从零干净构建的原生用户态 Metal GPU 驱动（Clean-room 核心），直接将 Apple `Metal.framework` 的渲染、计算与传输语义编码为 Qualcomm Adreno A7xx+ GPU 原生 PM4 命令流与 `ir3` 机器码，**单路线全自研 A7xx+ Direct PM4 硬件后端、无 Metal → Vulkan 运行时翻译层**。
 
@@ -25,6 +25,13 @@
    - 修复 `ir3` Preamble 预取屏障并重新启用 A750 Descriptor Prefetch（`ABI 11`），大尺寸 `PixelFormatView` 与 Shared 2D 纹理全面启用 `TILE_3 + UBWC`；补齐 **ASTC** 纹理、**Stitched Libraries**、AIR ptr-struct 返回以及 Compute per-dispatch `ir3_driver_params_cs`，达成 Adreno 750 桌面与系统渲染 100% 特性闭环。
 4. **原生支持 iPadOS 27.2.1 (`24B156`)**
    - 完整适配 `iPadOS 27.2.1 (24B156)` QuartzCore / `backboardd` 特性档案（`M2A_BB_QUIRK prof=24B156`）与全屏 GPU 合成链路。
+
+- **整体对比一览（同一套纯 C11 `metal2adreno` ABI 11 跨代直驱双系统）**：
+
+| OS 基线 | 总交互 FPS / Active FPS | `CC_DRAG` 成绩 | 硬件抢占胜率 | 专项报告 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`iPadOS 18.6.2 (22G100)`** (`0x6bac40c1`) | `105.4` / **`116.0 FPS`** (`7,081` swaps) | **`120.0 FPS`（`0` 丢帧，`low1=119.7`）** | **`100.0%` (`896/896`)** | [ipados18.6.2-adreno750-120hz.md](docs/reports/ipados18.6.2-adreno750-120hz.md) |
+| **`iPadOS 27.2.1 (24B156)`** (`0x6ba66d91`) | `88.5` / **`110.5 FPS`** (`11,139` swaps) | **`119.9 FPS` 稳态（`0` 暖帧丢帧）** | **`99.2%` (`120/121`)** | [ios27.2.1-adreno750-100pct-rev46.md](docs/reports/ios27.2.1-adreno750-100pct-rev46.md) |
 
 ### 实机 120Hz 交互基准成绩（`iPadOS 27.2.1 · desktop-common rev 46 · Run 0x6ba66d91`）
 
@@ -184,6 +191,7 @@ M2A_MAC_HOST=<mac-host> tools/mac_build_ios.sh \
 | 文档 | 内容摘要 |
 | :--- | :--- |
 | [docs/reports/ios27.2.1-adreno750-100pct-rev46.md](docs/reports/ios27.2.1-adreno750-100pct-rev46.md) | **iPadOS 27.2.1 (`24B156`) GPU 100% 闭环与高性能报告**（`0x6ba66d91`：UBWC 4.0、4-RB HW 抢占、Descriptor Prefetch） |
+| [docs/reports/ipados18.6.2-adreno750-120hz.md](docs/reports/ipados18.6.2-adreno750-120hz.md) | **iPadOS 18.6.2 (`22G100`) 120Hz 跨代实测报告**（`0x6bac40c1`：`120.0 FPS` `CC_DRAG`、`116.0 FPS` active、`896/896` HW 抢占） |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 纯 C11 核心与 Mesa `25.0.7` 边界、`m2a_gpu_caps`/`bo_sync_cache`/`M2A_CAP_CLIENT_IOVA`、单调 Epoch 与单一 `m2a_retire_worker` |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | 架构决策记录（ADR-001..005）与待决问题 |
 | [docs/MEMORY-SAFETY.md](docs/MEMORY-SAFETY.md) | 五层内存安全：Arena（ASan 投毒）、qslot 排空复用、先回收后 `@autoreleasepool`、4K/16K 页解耦与 Debug `pattern` |
