@@ -302,6 +302,8 @@ struct m2a_hw_ops {
 };
 
 const struct m2a_hw_ops *m2a_a7xx_hw_ops(void);
+const struct m2a_hw_ops *m2a_a8xx_hw_ops(void);
+const struct m2a_hw_ops *m2a_hw_ops_for_chip(const struct m2a_chip_info *chip);
 
 /* --------------------------------------------------------------------------
  * Device & BO Pool

@@ -96,11 +96,14 @@ m2a_status_t a7xx_gmem_partition(const struct m2a_chip_info *chip,
     memset(out_cfg, 0, sizeof(*out_cfg));
     uint32_t eff_layers = layers > 0u ? layers : 1u;
 
+    uint32_t max_gmem = (chip && chip->gen == M2A_GEN_8XX)
+                            ? (18u * 1024u * 1024u)
+                            : M2A_A750_GMEM_TOTAL_BYTES;
     uint32_t total_gmem = (chip && chip->gmem_bytes > 0u)
                               ? chip->gmem_bytes
-                              : M2A_A750_GMEM_TOTAL_BYTES;
-    if (total_gmem > M2A_A750_GMEM_TOTAL_BYTES) {
-        total_gmem = M2A_A750_GMEM_TOTAL_BYTES;
+                              : max_gmem;
+    if (total_gmem > max_gmem) {
+        total_gmem = max_gmem;
     }
     uint32_t num_ccu = M2A_A750_NUM_CCU;
     uint32_t vpc_per_ccu = M2A_A750_VPC_ATTR_SIZE_PER_CCU;

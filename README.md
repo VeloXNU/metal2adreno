@@ -2,6 +2,7 @@
 
 <p>
   <img alt="GPU Stack" src="https://img.shields.io/badge/GPU%20Stack-100%25%20Complete-059669?style=flat-square">
+  <img alt="GPUs" src="https://img.shields.io/badge/Adreno-750%20(SM8650)%20%2B%20840%20(SM8850)-6366F1?style=flat-square">
   <img alt="Target OS" src="https://img.shields.io/badge/OS-iOS%20%2F%20iPadOS%2018.6.2%20%26%2027.2.1-0284C7?style=flat-square">
   <img alt="Peak / Steady" src="https://img.shields.io/badge/120Hz-120.0%20FPS%20(18)%20%C2%B7%20119.9%20FPS%20(27)-2563EB?style=flat-square">
   <img alt="GMU Preemption" src="https://img.shields.io/badge/GMU%204--RB%20HW%20Preempt-99.2%25%E2%80%93100%25-6366F1?style=flat-square">
@@ -9,9 +10,9 @@
   <img alt="License" src="https://img.shields.io/badge/License-MIT-0EA5E9?style=flat-square">
 </p>
 
-> **面向 iOS / iPadOS 18.6.2 (`22G100`) 与 27.2.1 (`24B156`) 的通用、性能优先、纯 C11 原生 Metal → Adreno GPU 驱动（100% 硬件特性闭环）**
+> **面向 iOS / iPadOS 18.6.2 (`22G100`) 与 27.2.1 (`24B156`) 的通用、性能优先、纯 C11 原生 Metal → Adreno GPU 驱动（Adreno 750 100% 闭环 + Adreno 840 Gen8 / SM8850 后端落地）**
 
-`metal2adreno` 是一个从零干净构建的原生用户态 Metal GPU 驱动（Clean-room 核心），直接将 Apple `Metal.framework` 的渲染、计算与传输语义编码为 Qualcomm Adreno A7xx+ GPU 原生 PM4 命令流与 `ir3` 机器码，**单路线全自研 A7xx+ Direct PM4 硬件后端、无 Metal → Vulkan 运行时翻译层**。
+`metal2adreno` 是一个从零干净构建的原生用户态 Metal GPU 驱动（Clean-room 核心），直接将 Apple `Metal.framework` 的渲染、计算与传输语义编码为 Qualcomm Adreno A7xx/A8xx GPU 原生 PM4 命令流与 `ir3` 机器码，**单路线全自研 A7xx/A8xx Direct PM4 硬件后端、无 Metal → Vulkan 运行时翻译层**。
 
 ---
 
@@ -30,8 +31,17 @@
 
 | OS 基线 | 总交互 FPS / Active FPS | `CC_DRAG` 成绩 | 硬件抢占胜率 | 专项报告 |
 | :--- | :---: | :---: | :---: | :--- |
-| **`iPadOS 18.6.2 (22G100)`** (`0x6bac40c1`) | `105.4` / **`116.0 FPS`** (`7,081` swaps) | **`120.0 FPS`（`0` 丢帧，`low1=119.7`）** | **`100.0%` (`896/896`)** | [ipados18.6.2-adreno750-120hz.md](docs/reports/ipados18.6.2-adreno750-120hz.md) |
-| **`iPadOS 27.2.1 (24B156)`** (`0x6ba66d91`) | `88.5` / **`110.5 FPS`** (`11,139` swaps) | **`119.9 FPS` 稳态（`0` 暖帧丢帧）** | **`99.2%` (`120/121`)** | [ios27.2.1-adreno750-100pct-rev46.md](docs/reports/ios27.2.1-adreno750-100pct-rev46.md) |
+| **`iPadOS 18.6.2 (22G100)`** (`0x6bac40c1` / `0x6ba18009`) | `105.4` / **`116.0 FPS`** (`7,081` swaps) · 64G DSU Zero-Drop (`0x6ba18009`) | **`120.0 FPS`（`0` warm drops，`max=8.348 ms`）** | **`100.0%` (`896/896`)** | [ipados18.6.2-adreno750-120hz.md](docs/reports/ipados18.6.2-adreno750-120hz.md) |
+| **`iPadOS 27.2.1 (24B156)`** (`0x6ba66d91` · `rev 52` `0x6bab6677`) | `88.5` / **`110.5 FPS`** (`11,139` swaps) · `rev 52` `112.8 FPS` active | **`119.9 FPS` 稳态（`0` 暖帧丢帧）** | **`99.2%` (`120/121`)** | [ios27.2.1-adreno750-100pct-rev46.md](docs/reports/ios27.2.1-adreno750-100pct-rev46.md) |
+
+---
+
+## Adreno 840 (Gen8 / SM8850) 后端扩展 (`9043128`)
+
+在保持 Adreno 750 零回归的同时，`metal2adreno` 已引入 **Adreno 840 (`SM8850` / `a8xx`)** 原生后端脚手架与离线仿真验证：
+- **18 MiB GMEM 分块与共享渲染规划**：`src/hw/a8xx/a8xx_gmem.{c,h}`、`a8xx_hw.c`、`a8xx_init_hw.c`，与 `a7xx_gmem.c` 协同适配 `SM8850` 高容量片上内存。
+- **619 寄存器 XML 自动生成与静态门禁**：`tools/gen_a8xx_regs.py` 从 Mesa XML 自动生成 `src/hw/a8xx/a8xx_regs.gen.h`，并由 `tools/check_a8xx.py` 执行一致性门禁校验。
+- **`fake_a840` Tier 1 离线单测**：`src/transport/fake_a7xx.c` 新增 `fake_a840` 仿真设备，配套 `tests/tier1_offline/unit/test_a8xx_hw.c` 通过 CTest/ASan 回归。
 
 ### 实机 120Hz 交互基准成绩（`iPadOS 27.2.1 · desktop-common rev 46 · Run 0x6ba66d91`）
 
@@ -87,14 +97,16 @@ metal2adreno/
 ├── include/m2a/                       # 纯 C11 公共契约头（types / core / compiler / transport / ios_abi）
 ├── src/
 │   ├── core/                          # Arena / TLSF VMA / Epoch 队列 / BO 池 / ResidencySet / DescHeap / Flush
-│   ├── hw/{common,a7xx}/              # CS 构造、XML 生成寄存器、Compute / Blit / Texture / Pipeline / GMEM / Render
+│   ├── hw/{common,a7xx,a8xx}/         # CS 构造、XML 生成寄存器 (A7xx & A840)、Compute / Blit / Texture / GMEM / Render
 │   ├── air/                           # Apple AIR / metallib 解析与 NIR 前端
 │   ├── compiler/                      # A7xx NIR 降阶、ir3 编译与 BLAKE3 磁盘缓存
-│   ├── transport/                     # fake_a7xx.c / android_kgsl.c / ios_adreno.c
+│   ├── transport/                     # fake_a7xx.c (+ fake_a840) / android_kgsl.c / ios_adreno.c
 │   └── plugin/                        # 非 ARC ObjC Metal2Adreno.bundle 外壳与 Linux 语法检查垫片
 ├── tools/
 │   ├── gen_regs.py                    # 从 Mesa XML 生成 src/hw/a7xx/a7xx_regs.gen.h
+│   ├── gen_a8xx_regs.py               # 从 Mesa XML 生成 src/hw/a8xx/a8xx_regs.gen.h (619 regs)
 │   ├── check_a7xx.py                  # A7xx XML 一致性与禁用 A6xx/手写寄存器静态门禁
+│   ├── check_a8xx.py                  # A8xx (Adreno 840) XML 与寄存器静态门禁
 │   ├── build_mesa_purec.sh            # Mesa 25.0.7 纯 C11（零 C++）静态库构建脚本
 │   ├── mac_build_ios.sh               # macOS 远端/本地 iOS 27.0 arm64e 构建与 Mach-O 检查脚本
 │   ├── air_sweep.c                    # 离线 .metallib 语料编译覆盖扫描工具

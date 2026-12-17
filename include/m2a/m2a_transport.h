@@ -204,6 +204,9 @@ struct m2a_fake_a750_config {
 m2a_status_t m2a_fake_a750_create(const struct m2a_fake_a750_config *cfg,
                                   const struct m2a_transport_ops **out_ops,
                                   void **out_ctx);
+m2a_status_t m2a_fake_a840_create(const struct m2a_fake_a750_config *cfg,
+                                  const struct m2a_transport_ops **out_ops,
+                                  void **out_ctx);
 void         m2a_fake_a750_destroy(void *ctx);
 bool         m2a_fake_a750_last_fault(void *ctx, struct m2a_fake_fault_info *out);
 void         m2a_fake_a750_clear_fault(void *ctx);

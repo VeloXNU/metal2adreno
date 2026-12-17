@@ -1617,6 +1617,21 @@ m2a_status_t m2a_fake_a750_create(const struct m2a_fake_a750_config *cfg,
     return M2A_OK;
 }
 
+m2a_status_t m2a_fake_a840_create(const struct m2a_fake_a750_config *cfg,
+                                  const struct m2a_transport_ops **out_ops,
+                                  void **out_ctx) {
+    m2a_status_t st = m2a_fake_a750_create(cfg, out_ops, out_ctx);
+    if (st != M2A_OK) {
+        return st;
+    }
+    struct fake_a750_ctx *ctx = (struct fake_a750_ctx *)(*out_ctx);
+    ctx->caps.chip_id = 0x44050A31u;            /* Adreno 840 (SM8850 Kaanapali) */
+    ctx->caps.gpu_id = 840u;
+    ctx->caps.gmem_bytes = 18u * 1024u * 1024u; /* 18 MiB GMEM */
+    ctx->caps.ubwc_version = 5u;
+    return M2A_OK;
+}
+
 void m2a_fake_a750_destroy(void *vctx) {
     struct fake_a750_ctx *ctx = (struct fake_a750_ctx *)vctx;
     if (!ctx) {

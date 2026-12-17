@@ -75,6 +75,36 @@ target_link_libraries(m2a_tier1_sim
 )
 m2a_apply_c11_flags(m2a_tier1_sim)
 
+add_executable(m2a_tier1_a8xx
+    unit/test_a8xx_hw.c
+)
+target_include_directories(m2a_tier1_a8xx
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/include"
+        "${CMAKE_SOURCE_DIR}/src"
+        "${CMAKE_SOURCE_DIR}/tests/common"
+)
+target_link_libraries(m2a_tier1_a8xx
+    PRIVATE
+        m2a_core
+        m2a_hw_common
+        m2a_hw_a7xx
+        m2a_hw_a8xx
+        m2a_transport_fake
+        m2a_test_common
+        Threads::Threads
+)
+m2a_apply_c11_flags(m2a_tier1_a8xx)
+
+add_test(NAME tier1_fast_a8xx COMMAND m2a_tier1_a8xx)
+set_tests_properties(tier1_fast_a8xx PROPERTIES LABELS "tier1-fast")
+
+add_test(NAME tier1_check_a8xx
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/check_a8xx.py"
+            --gen-header "${CMAKE_SOURCE_DIR}/src/hw/a8xx/a8xx_regs.gen.h"
+)
+set_tests_properties(tier1_check_a8xx PROPERTIES LABELS "tier1-fast")
+
 add_test(NAME tier1_fast_unit COMMAND m2a_tier1_unit)
 set_tests_properties(tier1_fast_unit PROPERTIES LABELS "tier1-fast")
 

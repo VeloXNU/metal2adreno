@@ -92,6 +92,19 @@ add_dependencies(m2a_hw_a7xx m2a_gen_regs)
 target_link_libraries(m2a_hw_a7xx PUBLIC m2a_core m2a_hw_common)
 m2a_apply_c11_flags(m2a_hw_a7xx)
 
+add_library(m2a_hw_a8xx STATIC
+    src/hw/a8xx/a8xx_hw.c
+    src/hw/a8xx/a8xx_init_hw.c
+    src/hw/a8xx/a8xx_gmem.c
+)
+target_include_directories(m2a_hw_a8xx
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+add_dependencies(m2a_hw_a8xx m2a_gen_regs)
+target_link_libraries(m2a_hw_a8xx PUBLIC m2a_core m2a_hw_common m2a_hw_a7xx)
+m2a_apply_c11_flags(m2a_hw_a8xx)
+
 if(M2A_ENABLE_FAKE_TRANSPORT)
     add_library(m2a_transport_fake STATIC
         src/transport/fake_a7xx.c
