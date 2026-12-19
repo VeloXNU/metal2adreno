@@ -1,14 +1,11 @@
-#include "hw/a7xx/a7xx_pipeline.h"
+#include "hw/adreno/adreno_pipeline.h"
 #include "m2a/m2a_compiler.h"
 
 #include <math.h>
 #include <string.h>
 
 static void init_blob_cs(struct m2a_cs *cs, uint32_t *buf, uint32_t capacity_dwords) {
-    cs->start = buf;
-    cs->cur   = buf;
-    cs->end   = buf + capacity_dwords;
-    cs->bo    = NULL;
+    (void)m2a_cs_init_external(cs, buf, capacity_dwords);
 }
 
 static uint32_t f32_to_u32(float f) {
@@ -17,16 +14,35 @@ static uint32_t f32_to_u32(float f) {
     return u;
 }
 
-static m2a_status_t emit_blob(struct m2a_cs *cs, const uint32_t *blob, uint32_t dwords) {
+m2a_status_t a7xx_cs_emit_blob(struct m2a_cs *cs, const uint32_t *blob, uint32_t dwords) {
     if (dwords == 0u) {
         return M2A_OK;
     }
-    if (!m2a_cs_reserve(cs, dwords)) {
-        return M2A_ERR_NO_MEM;
+    if (!cs || !blob) {
+        return M2A_ERR_INVALID_ARG;
     }
-    memcpy(cs->cur, blob, (size_t)dwords * sizeof(uint32_t));
-    cs->cur += dwords;
-    return M2A_OK;
+    return adreno_cs_gen(cs)->emit_cso_blob(cs, blob, dwords);
+}
+
+uint32_t adreno_translate_cso_blob(const struct m2a_chip_info *chip,
+                                   const uint32_t *in_words, uint32_t in_dwords,
+                                   uint32_t *out_words, uint32_t out_cap_dwords) {
+    if (!in_words || in_dwords == 0u || !out_words || out_cap_dwords == 0u) {
+        return 0u;
+    }
+    struct m2a_cs tcs;
+    if (m2a_cs_init_external(&tcs, out_words, out_cap_dwords) != M2A_OK) {
+        return 0u;
+    }
+    adreno_cs_bind_chip(&tcs, chip);
+    if (a7xx_cs_emit_blob(&tcs, in_words, in_dwords) != M2A_OK) {
+        return 0u;
+    }
+    return m2a_cs_dwords(&tcs);
+}
+
+static m2a_status_t emit_blob(struct m2a_cs *cs, const uint32_t *blob, uint32_t dwords) {
+    return a7xx_cs_emit_blob(cs, blob, dwords);
 }
 
 static uint32_t calc_guardband_3_6(float offset, float scale) {
@@ -153,7 +169,8 @@ m2a_status_t a7xx_blend_cso_bake(struct a7xx_blend_cso *out,
     uint32_t sp_blend = (enable_mask & 0xffu) |
                         (1u << 8) |
                         (dual_src ? (1u << 9) : 0u) |
-                        (desc->alpha_to_coverage ? (1u << 10) : 0u);
+                        (desc->alpha_to_coverage ? (1u << 10) : 0u) |
+                        (desc->alpha_to_one ? (1u << 11) : 0u);
     m2a_cs_write_reg32(&cs, M2A_REG_A7XX_SP_BLEND_CNTL, sp_blend);
 
     uint32_t rb_blend = (enable_mask & 0xffu) |
@@ -847,7 +864,7 @@ static void emit_fs_and_outputs(struct m2a_cs *cs, const struct a7xx_graphics_pi
     uint32_t non_bindless_samp =
         (fs->uses_bindless_tex || fs->uses_bindless_samp || fs->uses_fb_fetch) ? 0u : fs->num_samp;
     uint32_t fs_cfg = (1u << 8) |
-                      (fs->uses_bindless_tex ? (1u << 0) : 0u) |
+                      ((fs->uses_bindless_tex || fs->uses_fb_fetch) ? (1u << 0) : 0u) |
                       (fs->uses_bindless_samp ? (1u << 1) : 0u) |
                       (fs->uses_bindless_ibo ? (1u << 2) : 0u) |
                       (fs->uses_bindless_ubo ? (1u << 3) : 0u) |
@@ -857,6 +874,8 @@ static void emit_fs_and_outputs(struct m2a_cs *cs, const struct a7xx_graphics_pi
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_FS_CNTL,
                        (((fs->constlen_vec4 + 3u) >> 2) & 0xffu) | (1u << 8));
 
+    const struct adreno_gen_ops *gen = desc->chip ? adreno_gen_ops_for_chip(desc->chip)
+                                                  : adreno_cs_gen(cs);
     bool enable_var = fs->total_in > 0u;
     uint32_t thrsz = fs->double_threadsize ? 1u : 0u;
     uint32_t fs_ctrl0 = ((fs->half_regs & 0x3fu) << 1) |
@@ -889,7 +908,7 @@ static void emit_fs_and_outputs(struct m2a_cs *cs, const struct a7xx_graphics_pi
         emit_stage_ubo_desc(cs, M2A_CP_LOAD_STATE6_FRAG, M2A_A7XX_SB_FS_SHADER,
                             fs->driver_params_ubo_slot, fs->driver_params_bo->iova, 64ULL);
     } else if (fs->num_driver_params > 0u && fs->constlen_vec4 > fs->driver_params_dst_vec4) {
-        uint32_t dp_dw[4] = { fs->double_threadsize ? 128u : 64u, 0u, 0u, 0u };
+        uint32_t dp_dw[4] = { thrsz ? 128u : 64u, 0u, 0u, 0u };
         a7xx_emit_load_state6_direct(cs, M2A_CP_LOAD_STATE6_FRAG, fs->driver_params_dst_vec4,
                                      M2A_A7XX_ST_CONSTANTS, M2A_A7XX_SB_FS_SHADER,
                                      1u, dp_dw, 4u);
@@ -901,7 +920,8 @@ static void emit_fs_and_outputs(struct m2a_cs *cs, const struct a7xx_graphics_pi
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_FS_UNKNOWN_A9AA, 0u);
 
     /* SP_FS_PREFETCH_CNTL + prefetch commands (CONSTSLOTID=0x1ff, CONSTSLOTID4COORD=0x1ff). */
-    uint32_t pcnt = fs->prefetch_count > 4u ? 4u : fs->prefetch_count;
+    uint32_t max_pf = gen->caps.max_fs_prefetch;
+    uint32_t pcnt = (fs->prefetch_count > max_pf) ? max_pf : fs->prefetch_count;
     bool ij_persp_pix_valid = (fs->ij_regid[0] != M2A_A7XX_REG_INVALID);
     uint32_t prefetch_cntl = (pcnt & 0x7u) |
                              (ij_persp_pix_valid ? 0u : (1u << 3)) |
@@ -961,7 +981,11 @@ static void emit_fs_and_outputs(struct m2a_cs *cs, const struct a7xx_graphics_pi
     bool per_samp = fs->per_samp ||
                     (fs->ij_regid[2] != M2A_A7XX_REG_INVALID) ||
                     (fs->ij_regid[5] != M2A_A7XX_REG_INVALID);
-    bool need_size = fs->frag_face || (fs->fragcoord_compmask != 0u);
+    /* A740+/A8xx set has_implicit_fragface_fragcoord_ij_linear = true in Mesa Turnip:
+     * do not force IJ_LINEAR_PIXEL solely for frag_face/fragcoord, and set FACENESS/CENTERRHW
+     * on GRAS_CL_INTERP_CNTL to match RB_PS_INPUT_CNTL. */
+    bool need_size = !gen->caps.implicit_fragface_ij_linear &&
+                     (fs->frag_face || (fs->fragcoord_compmask != 0u));
     bool need_size_persamp = false;
     if (fs->ij_regid[6] != M2A_A7XX_REG_INVALID) {
         if (per_samp) {
@@ -970,16 +994,22 @@ static void emit_fs_and_outputs(struct m2a_cs *cs, const struct a7xx_graphics_pi
             need_size = true;
         }
     }
-    uint32_t gras_cntl = (fs->ij_regid[0] != M2A_A7XX_REG_INVALID ? (1u << 0) : 0u) |
-                         (fs->ij_regid[1] != M2A_A7XX_REG_INVALID ? (1u << 1) : 0u) |
-                         (fs->ij_regid[2] != M2A_A7XX_REG_INVALID ? (1u << 2) : 0u) |
-                         ((fs->ij_regid[3] != M2A_A7XX_REG_INVALID || need_size) ? (1u << 3) : 0u) |
-                         (fs->ij_regid[4] != M2A_A7XX_REG_INVALID ? (1u << 4) : 0u) |
-                         ((fs->ij_regid[5] != M2A_A7XX_REG_INVALID || need_size_persamp) ? (1u << 5) : 0u) |
-                         (((uint32_t)fs->fragcoord_compmask & 0xfu) << 6);
+    uint32_t interp_base = (fs->ij_regid[0] != M2A_A7XX_REG_INVALID ? (1u << 0) : 0u) |
+                           (fs->ij_regid[1] != M2A_A7XX_REG_INVALID ? (1u << 1) : 0u) |
+                           (fs->ij_regid[2] != M2A_A7XX_REG_INVALID ? (1u << 2) : 0u) |
+                           ((fs->ij_regid[3] != M2A_A7XX_REG_INVALID || need_size) ? (1u << 3) : 0u) |
+                           (fs->ij_regid[4] != M2A_A7XX_REG_INVALID ? (1u << 4) : 0u) |
+                           ((fs->ij_regid[5] != M2A_A7XX_REG_INVALID || need_size_persamp) ? (1u << 5) : 0u) |
+                           (((uint32_t)fs->fragcoord_compmask & 0xfu) << 6);
+    uint32_t gras_cntl = interp_base |
+                         (gen->caps.gras_cntl_fragface_bits && fs->frag_face ? (1u << 10) : 0u) |
+                         (gen->caps.gras_cntl_fragface_bits &&
+                                  (fs->ij_regid[6] != M2A_A7XX_REG_INVALID)
+                              ? (1u << 11)
+                              : 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_CNTL, gras_cntl);
 
-    uint32_t rb_rc0 = gras_cntl | (enable_var ? (1u << 10) : 0u);
+    uint32_t rb_rc0 = interp_base | (enable_var ? (1u << 10) : 0u);
     uint32_t fragcoord_samp_mode = per_samp ? 3u : 0u; /* FRAGCOORD_SAMPLE : FRAGCOORD_CENTER */
     uint32_t rb_rc1 = (fs->smask_in_regid != M2A_A7XX_REG_INVALID ? (1u << 0) : 0u) |
                       (fs->frag_face ? (1u << 2) : 0u) |
@@ -1108,7 +1138,9 @@ void a7xx_emit_msaa_state(struct m2a_cs *cs, uint32_t samples, bool msaa_disable
 
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_SAMPLE_CONFIG, 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_SAMPLE_CONFIG, 0u);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_TP_SAMPLE_CONFIG, 0u);
+    if (adreno_cs_gen(cs)->caps.has_sp_tp_sample_config) {
+        m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_TP_SAMPLE_CONFIG, 0u);
+    }
 
     m2a_cs_pkt4(cs, M2A_REG_A7XX_SP_TP_RAS_MSAA_CNTL, 2u);
     m2a_cs_emit(cs, samp_log2 & 0x3u);
@@ -1321,9 +1353,7 @@ static m2a_status_t emit_bindless_sets(struct a7xx_gfx_state *st, struct m2a_cs 
         a7xx_emit_bindless_base(cs, false, s, st->set_iova[s], st->set_desc_sz[s]);
     }
     /* Match Turnip tu6_emit_descriptor_sets: invalidate TPL1/HLSQ bindless cache after updating SP_BINDLESS_BASE. */
-    if (m2a_cs_reserve(cs, 2u)) {
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_INVALIDATE_CMD, (0xffu << 17));
-    }
+    adreno_cs_gen(cs)->emit_gfx_bindless_inval(cs);
     return M2A_OK;
 }
 

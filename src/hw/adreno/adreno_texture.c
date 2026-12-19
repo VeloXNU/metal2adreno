@@ -1,4 +1,4 @@
-#include "hw/a7xx/a7xx_texture.h"
+#include "hw/adreno/adreno_texture.h"
 
 #include <string.h>
 
@@ -721,12 +721,13 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
     bool shader_write = (desc->usage_flags & M2A_TEX_USAGE_SHADER_WRITE) != 0u;
     bool ubwc_req = (desc->usage_flags & M2A_TEX_USAGE_ALLOW_UBWC) != 0u;
 
+    const struct adreno_gen_ops *gen = adreno_gen_ops_for_chip(chip);
     /* Depth/stencil hardware requires tiled layout; linear is disallowed for DS. */
     if (is_ds) {
         out->tile_mode = A7XX_TILE_3;
         out->tile_all = true;
     } else if (linear_req || is_comp || desc->width < 16u || desc->height < 4u ||
-               desc->type == A7XX_TEX_TYPE_1D || desc->explicit_pitch != 0u) {
+        desc->type == A7XX_TEX_TYPE_1D || desc->explicit_pitch != 0u) {
         out->tile_mode = A7XX_TILE_LINEAR;
     } else {
         out->tile_mode = A7XX_TILE_3;
@@ -742,7 +743,7 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
      * - FD750 sets has_ubwc_linear_mipmap_fallback = true: keep tile_all = false
      *   on color UBWC textures so mips with width < 16 fall back to TILE_LINEAR.
      */
-    bool chip_ubwc = chip ? (chip->ubwc_version > 0u) : false;
+    bool chip_ubwc = (chip && gen->caps.has_ubwc) ? (chip->ubwc_version > 0u) : false;
     bool is_r8g8 = (desc->format == M2A_FMT_RG8_UNORM && samples <= 1u);
     bool is_8bpp = (fi->cpp == 1u);
     uint32_t ubwc_bw = 0u, ubwc_bh = 0u;
@@ -866,6 +867,7 @@ m2a_status_t a7xx_tex_layout_init(struct a7xx_tex_layout *out,
         out->total_size += align_u64(slayout.total_size, 4096ULL);
     }
 
+    out->gen = gen;
     return M2A_OK;
 }
 
@@ -1004,76 +1006,70 @@ static m2a_status_t pack_tex_or_storage_const64(uint32_t out_dwords[16],
                                     : view->swiz[c];
         out_swiz[c] = (us <= A7XX_TEX_SWIZ_W) ? format_swiz[us] : us;
     }
-    uint32_t swiz0 = (uint32_t)out_swiz[0];
-    uint32_t swiz1 = (uint32_t)out_swiz[1];
-    uint32_t swiz2 = (uint32_t)out_swiz[2];
-    uint32_t swiz3 = (uint32_t)out_swiz[3];
-    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
+    uint32_t eff_swap = a7xx_effective_swap(fi, l->tile_mode, l->is_mutable);
 
     memset(out_dwords, 0, 16u * sizeof(uint32_t));
 
-    out_dwords[0] = ((uint32_t)tm & 0x3u) |
-                    (fi->is_srgb ? (1u << 2) : 0u) |
-                    ((swiz0 & 0x7u) << 4) |
-                    ((swiz1 & 0x7u) << 7) |
-                    ((swiz2 & 0x7u) << 10) |
-                    ((swiz3 & 0x7u) << 13) |
-                    (mip_lvls_enc << 16) |
-                    ((samples_log2 & 0x3u) << 20) |
-                    ((hw_fmt & 0xffu) << 22) |
-                    (eff_swap << 30);
-
-    out_dwords[1] = (w & 0x7fffu) |
-                    ((h & 0x7fffu) << 15) |
-                    (is_mutable ? (1u << 31) : 0u);
-
+    const struct adreno_gen_ops *gen = l->gen ? l->gen : m2a_a7xx_gen_ops();
+    bool mip_ubwc = l->ubwc_enabled && (tm != A7XX_TILE_LINEAR);
     uint32_t pitchalign_val = (!is_storage && l->pitchalign >= 6u)
                                   ? (uint32_t)(l->pitchalign - 6u)
                                   : 0u;
-    out_dwords[2] = (pitchalign_val & 0xfu) |
-                    ((pitch & 0x3fffffu) << 7) |
-                    (((uint32_t)hw_type & 0x7u) << 29);
-
-    bool mip_ubwc = l->ubwc_enabled && (tm != A7XX_TILE_LINEAR);
-    uint32_t array_pitch_4k = (uint32_t)((l->layer_size >> 12) & 0x7fffffULL);
-    out_dwords[3] = array_pitch_4k |
-                    (l->tile_all ? (1u << 27) : 0u) |
-                    (mip_ubwc ? (1u << 28) : 0u);
-    if (l->type == A7XX_TEX_TYPE_3D) {
-        uint32_t min_ls = (l->slices[l->mip_levels - 1u].size0 >> 12) & 0xfu;
-        out_dwords[3] |= (min_ls << 23);
+    uint64_t ubwc_addr = 0ULL;
+    uint32_t ubwc_pitch = 0u;
+    uint32_t logw = 0u;
+    uint32_t logh = 0u;
+    if (mip_ubwc) {
+        uint32_t ubwc_bw = 0u, ubwc_bh = 0u;
+        ubwc_block_dims(l->cpp, l->samples, fmt, &ubwc_bw, &ubwc_bh);
+        ubwc_addr = view->base_iova + a7xx_tex_ubwc_offset(l, view->base_mip, view->base_layer);
+        ubwc_pitch = align_u32(minify_u32(l->ubwc_width0, view->base_mip), 64u);
+        logw = ubwc_bw ? log2_ceil_u32((w + ubwc_bw - 1u) / ubwc_bw) : 0u;
+        logh = ubwc_bh ? log2_ceil_u32((h + ubwc_bh - 1u) / ubwc_bh) : 0u;
     }
-
-    out_dwords[4] = (uint32_t)(base_addr & 0xffffffffULL);
-    out_dwords[5] = (uint32_t)((base_addr >> 32) & 0x1ffffULL) |
-                    ((depth & 0x1fffu) << 17);
-
+    float clamp = 0.0f;
     if (!is_storage) {
-        float clamp = view->min_lod_clamp - (float)view->base_mip;
+        clamp = view->min_lod_clamp - (float)view->base_mip;
         if (clamp < 0.0f) {
             clamp = 0.0f;
         }
         if (clamp > 15.996f) {
             clamp = 15.996f;
         }
-        out_dwords[6] = ((uint32_t)(clamp * 256.0f)) & 0xfffu;
     }
 
-    if (mip_ubwc) {
-        uint32_t ubwc_bw = 0u, ubwc_bh = 0u;
-        ubwc_block_dims(l->cpp, l->samples, fmt, &ubwc_bw, &ubwc_bh);
-        uint64_t ubwc_addr = view->base_iova + a7xx_tex_ubwc_offset(l, view->base_mip, view->base_layer);
-        uint32_t ubwc_pitch = align_u32(minify_u32(l->ubwc_width0, view->base_mip), 64u);
-        uint32_t logw = ubwc_bw ? log2_ceil_u32((w + ubwc_bw - 1u) / ubwc_bw) : 0u;
-        uint32_t logh = ubwc_bh ? log2_ceil_u32((h + ubwc_bh - 1u) / ubwc_bh) : 0u;
-
-        out_dwords[7] = (uint32_t)(ubwc_addr & 0xffffffffULL);
-        out_dwords[8] = (uint32_t)((ubwc_addr >> 32) & 0x1ffffULL);
-        out_dwords[9] = (uint32_t)((l->ubwc_layer_size >> 4) & 0x1ffffULL);
-        out_dwords[10] = ((ubwc_pitch >> 6) & 0x7fu) |
-                         ((logw & 0xfu) << 8) |
-                         ((logh & 0xfu) << 12);
-    }
+    struct adreno_tex_pack_params tp = {
+        .base_addr       = base_addr,
+        .width           = w,
+        .height          = h,
+        .depth           = depth,
+        .pitch           = pitch,
+        .pitchalign_val  = pitchalign_val,
+        .hw_fmt          = hw_fmt,
+        .hw_type         = (uint32_t)hw_type,
+        .tile_mode       = (uint32_t)tm,
+        .eff_swap        = eff_swap,
+        .swiz            = { (uint32_t)out_swiz[0], (uint32_t)out_swiz[1],
+                             (uint32_t)out_swiz[2], (uint32_t)out_swiz[3] },
+        .samples_log2    = samples_log2,
+        .mip_levels      = l->mip_levels,
+        .mip_lvls_enc    = mip_lvls_enc,
+        .layer_size      = l->layer_size,
+        .min_level_size0 = (l->mip_levels > 0u) ? l->slices[l->mip_levels - 1u].size0 : 0u,
+        .is_3d           = (l->type == A7XX_TEX_TYPE_3D),
+        .is_srgb         = fi->is_srgb,
+        .is_mutable      = is_mutable,
+        .tile_all        = l->tile_all,
+        .is_storage      = is_storage,
+        .has_ubwc        = mip_ubwc,
+        .ubwc_addr       = ubwc_addr,
+        .ubwc_pitch      = ubwc_pitch,
+        .ubwc_layer_size = l->ubwc_layer_size,
+        .ubwc_logw       = logw,
+        .ubwc_logh       = logh,
+        .lod_clamp       = clamp,
+    };
+    gen->pack_tex_memobj(out_dwords, &tp);
 
     return M2A_OK;
 }
@@ -1127,7 +1123,6 @@ void a7xx_pack_tex_samp16(uint32_t out_dwords[4],
     }
     int32_t bias_fx = (int32_t)(bias * 256.0f);
 
-    bool miplinear = (samp->mip_filter == A7XX_MIPFILTER_LINEAR);
     uint32_t min_lod = clamp_ufixed_8_4(samp->min_lod);
     uint32_t max_lod = clamp_ufixed_8_4(samp->max_lod);
     if (samp->mip_filter == A7XX_MIPFILTER_NONE) {
@@ -1135,22 +1130,24 @@ void a7xx_pack_tex_samp16(uint32_t out_dwords[4],
         max_lod = 0u;
     }
 
-    out_dwords[0] = (miplinear ? 1u : 0u) |
-                    (((uint32_t)samp->mag_filter & 0x3u) << 1) |
-                    (((uint32_t)samp->min_filter & 0x3u) << 3) |
-                    (((uint32_t)samp->wrap_s & 0x7u) << 5) |
-                    (((uint32_t)samp->wrap_t & 0x7u) << 8) |
-                    (((uint32_t)samp->wrap_r & 0x7u) << 11) |
-                    ((aniso & 0x7u) << 14) |
-                    (((uint32_t)bias_fx & 0x1fffu) << 19);
-
-    out_dwords[1] = (samp->compare_enable ? (((uint32_t)samp->compare_op & 0x7u) << 1) : 0u) |
-                    (samp->unnormalized_coords ? (1u << 5) : 0u) |
-                    (max_lod << 8) |
-                    (min_lod << 20);
-
-    out_dwords[2] = (samp->border_color_idx << 7);
-    out_dwords[3] = 0u;
+    const struct adreno_gen_ops *gen = samp->gen ? samp->gen : m2a_a7xx_gen_ops();
+    struct adreno_samp_pack_params sp = {
+        .mag_filter          = (uint32_t)samp->mag_filter,
+        .min_filter          = (uint32_t)samp->min_filter,
+        .mip_filter          = (uint32_t)samp->mip_filter,
+        .wrap_s              = (uint32_t)samp->wrap_s,
+        .wrap_t              = (uint32_t)samp->wrap_t,
+        .wrap_r              = (uint32_t)samp->wrap_r,
+        .aniso               = aniso,
+        .bias_fx             = bias_fx,
+        .min_lod             = min_lod,
+        .max_lod             = max_lod,
+        .compare_enable      = samp->compare_enable,
+        .compare_op          = (uint32_t)samp->compare_op,
+        .unnormalized_coords = samp->unnormalized_coords,
+        .border_color_idx    = samp->border_color_idx,
+    };
+    gen->pack_tex_samp16(out_dwords, &sp);
 }
 
 uint32_t a7xx_samples_log2(uint32_t samples) {
@@ -1172,7 +1169,8 @@ uint32_t a7xx_encode_rb_mrt_buf_info(const struct a7xx_tex_layout *layout,
     enum a7xx_tile_mode tm = layout ? a7xx_tex_mip_tile_mode(layout, level) : A7XX_TILE_LINEAR;
     bool ubwc = layout ? (layout->ubwc_enabled && tm != A7XX_TILE_LINEAR) : false;
     bool is_mutable = layout ? (layout->is_mutable && tm == A7XX_TILE_3) : false;
-    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
+    uint32_t eff_swap = a7xx_effective_swap(fi, layout ? layout->tile_mode : A7XX_TILE_LINEAR,
+                                            layout ? layout->is_mutable : false);
     return ((uint32_t)fi->rb_fmt & 0xffu) |
            (((uint32_t)tm & 0x3u) << 8) |
            (ubwc ? (1u << 11) : 0u) |
@@ -1194,7 +1192,8 @@ uint32_t a7xx_encode_rb_blit_dst_info(const struct a7xx_tex_layout *layout,
     enum a7xx_tile_mode tm = layout ? a7xx_tex_mip_tile_mode(layout, level) : A7XX_TILE_LINEAR;
     bool ubwc = layout ? (layout->ubwc_enabled && tm != A7XX_TILE_LINEAR) : false;
     bool is_mutable = (tm == A7XX_TILE_3) && (mutable_en || (layout && layout->is_mutable));
-    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
+    uint32_t eff_swap = a7xx_effective_swap(fi, layout ? layout->tile_mode : A7XX_TILE_LINEAR,
+                                            mutable_en || (layout && layout->is_mutable));
     uint32_t samples_log2 = a7xx_samples_log2(layout ? layout->samples : 1u);
     return ((uint32_t)tm & 0x3u) |
            (ubwc ? (1u << 2) : 0u) |
@@ -1210,7 +1209,8 @@ uint32_t a7xx_encode_rb_2d_dst_info(const struct a7xx_tex_layout *layout,
     enum a7xx_tile_mode tm = layout ? a7xx_tex_mip_tile_mode(layout, level) : A7XX_TILE_LINEAR;
     bool ubwc = layout ? (layout->ubwc_enabled && tm != A7XX_TILE_LINEAR) : false;
     bool is_mutable = layout ? (layout->is_mutable && tm == A7XX_TILE_3) : false;
-    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
+    uint32_t eff_swap = a7xx_effective_swap(fi, layout ? layout->tile_mode : A7XX_TILE_LINEAR,
+                                            layout ? layout->is_mutable : false);
     uint32_t samples_log2 = a7xx_samples_log2(layout ? layout->samples : 1u);
     return ((uint32_t)fi->rb_fmt & 0xffu) |
            (((uint32_t)tm & 0x3u) << 8) |
@@ -1228,7 +1228,8 @@ uint32_t a7xx_encode_sp_ps_2d_src_info(const struct a7xx_tex_layout *layout,
     enum a7xx_tile_mode tm = layout ? a7xx_tex_mip_tile_mode(layout, level) : A7XX_TILE_LINEAR;
     bool ubwc = layout ? (layout->ubwc_enabled && tm != A7XX_TILE_LINEAR) : false;
     bool is_mutable = layout ? (layout->is_mutable && tm == A7XX_TILE_3) : false;
-    uint32_t eff_swap = a7xx_effective_swap(fi, tm, is_mutable);
+    uint32_t eff_swap = a7xx_effective_swap(fi, layout ? layout->tile_mode : A7XX_TILE_LINEAR,
+                                            layout ? layout->is_mutable : false);
     uint32_t samples_log2 = a7xx_samples_log2(layout ? layout->samples : 1u);
     return ((uint32_t)fi->tex_fmt & 0xffu) |
            (((uint32_t)tm & 0x3u) << 8) |

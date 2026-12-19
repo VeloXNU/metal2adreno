@@ -1,4 +1,4 @@
-#include "hw/a7xx/a7xx_pm4.h"
+#include "hw/adreno/adreno_pm4.h"
 
 #include <string.h>
 
@@ -22,6 +22,8 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
                                         M2A_FLUSH_CCU_DEPTH | M2A_INVAL_CCU_DEPTH |
                                         M2A_FLUSH_LRZ | M2A_FLUSH_BLIT_CACHE | M2A_FLUSH_UCHE);
     const uint32_t top_inval_bits = mask & (M2A_INVAL_TPL1_DESC | M2A_INVAL_UCHE | M2A_INVAL_CCHE);
+    const bool gen_needs_clean_wfi = adreno_cs_gen(cs)->caps.need_wfi_after_gmem_ccu_clean;
+    const bool ccu_inval_bits = (mask & (M2A_INVAL_CCU_COLOR | M2A_INVAL_CCU_DEPTH)) != 0u;
 
     /* Clean CCU before invalidating so dirty cachelines are written back to DRAM. */
     if (mask & (M2A_FLUSH_CCU_COLOR | M2A_INVAL_CCU_COLOR)) {
@@ -39,6 +41,14 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
     if (mask & M2A_FLUSH_UCHE) {
         a7xx_emit_event_write7(cs, M2A_VGT_CACHE_FLUSH7, 0u, 0u, 0u);
     }
+
+    /* A840 CCU clean and invalidate must be serialized so CCU lines write back before discard. */
+    const bool did_pre_ccu_inval_wait = (gen_needs_clean_wfi && clean_bits != 0u && ccu_inval_bits);
+    if (did_pre_ccu_inval_wait) {
+        a7xx_emit_wait_for_idle(cs);
+        a7xx_emit_wait_mem_writes(cs);
+    }
+
     if (mask & M2A_INVAL_CCU_COLOR) {
         a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_COLOR, 0u, 0u, 0u);
     }
@@ -52,18 +62,17 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
      * requested (e.g. async SYSMEM->GMEM clean, blit/2D->3D, VB/compute, CB-end) or when
      * invalidating bindless descriptors via Type4 HLSQ_INVALIDATE_CMD. */
     const bool did_pre_inval_mem_wait =
+        !did_pre_ccu_inval_wait &&
         (((mask & M2A_WAIT_MEM_WRITES) != 0u && top_inval_bits != 0u) ||
          (clean_bits != 0u && (mask & M2A_INVAL_TPL1_DESC) != 0u));
     if (did_pre_inval_mem_wait) {
         a7xx_emit_wait_for_idle(cs);
         a7xx_emit_wait_mem_writes(cs);
     }
+    const bool did_any_mem_wait = did_pre_ccu_inval_wait || did_pre_inval_mem_wait;
 
     if (mask & M2A_INVAL_TPL1_DESC) {
-        if (m2a_cs_reserve(cs, 2u)) {
-            uint32_t inv_bindless = (0xffu << 9) | (0xffu << 17);
-            m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_INVALIDATE_CMD, inv_bindless);
-        }
+        adreno_cs_gen(cs)->emit_inval_tpl1_bindless(cs);
     }
     if (mask & (M2A_INVAL_UCHE | M2A_INVAL_TPL1_DESC)) {
         a7xx_emit_event_write7(cs, M2A_VGT_CACHE_INVALIDATE7, 0u, 0u, 0u);
@@ -71,7 +80,7 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
         a7xx_emit_cche_invalidate(cs);
     }
 
-    if ((mask & M2A_WAIT_MEM_WRITES) && !did_pre_inval_mem_wait) {
+    if ((mask & M2A_WAIT_MEM_WRITES) && !did_any_mem_wait) {
         a7xx_emit_wait_mem_writes(cs);
     }
     const bool did_post_wfi = ((mask & M2A_WAIT_FOR_IDLE) != 0u || top_inval_bits != 0u);
@@ -85,7 +94,7 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
         const uint32_t async_mem_clean_bits =
             clean_bits & (M2A_FLUSH_UCHE | M2A_FLUSH_BLIT_CACHE);
         const bool async_clean =
-            (async_mem_clean_bits != 0u && !did_pre_inval_mem_wait && !did_post_wfi &&
+            (async_mem_clean_bits != 0u && !did_any_mem_wait && !did_post_wfi &&
              (mask & M2A_WAIT_MEM_WRITES) == 0u);
         if (async_clean && st->hazard_write_union != 0u) {
             for (struct m2a_hazard_entry *e = st->hazards; e; e = e->next) {
@@ -95,7 +104,7 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
             }
             st->hazard_write_union |= M2A_WAIT_MEM_WRITES;
         }
-        if (did_pre_inval_mem_wait || did_post_wfi) {
+        if (did_any_mem_wait || did_post_wfi) {
             st->gpu_busy_no_wfi = false;
         }
         uint32_t cleared_mask = mask;
@@ -111,10 +120,10 @@ void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t 
         if (mask & M2A_INVAL_UCHE) {
             cleared_mask |= M2A_INVAL_CCHE;
         }
-        if (did_pre_inval_mem_wait || did_post_wfi) {
+        if (did_any_mem_wait || did_post_wfi) {
             cleared_mask |= M2A_WAIT_FOR_IDLE;
         }
-        if (did_pre_inval_mem_wait) {
+        if (did_any_mem_wait) {
             cleared_mask |= M2A_WAIT_MEM_WRITES;
         }
         m2a_flush_mark_emitted(st, cleared_mask);
@@ -150,6 +159,8 @@ static m2a_status_t a7xx_cb_end_flush_hook(struct m2a_cmdbuf *cb, void *user_ctx
     if (rc != M2A_OK) {
         return rc;
     }
+    const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
+    adreno_cs_bind_chip(&cs, chip);
 
     if (!st->rp_static_emitted) {
         a7xx_emit_thread_control_ex(&cs, M2A_CP_SET_THREAD_BR, false, true);

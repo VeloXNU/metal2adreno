@@ -452,11 +452,36 @@ fc_kind_of(const struct air_module *mod, unsigned idx, unsigned *bits, unsigned 
     return M2A_MFC_UINT;
 }
 
+static void
+resolve_compile_target(uint32_t *out_gpu_id, uint32_t *out_chip_id)
+{
+    uint32_t gpu_id = M2A_DEFAULT_GPU_ID;
+    uint32_t chip_id = M2A_DEFAULT_CHIP_ID;
+    const char *env_gpu = getenv("M2A_COMPILE_GPU_ID");
+    if (env_gpu && env_gpu[0]) {
+        uint32_t v = (uint32_t)strtoul(env_gpu, NULL, 0);
+        if (v > 0u) {
+            gpu_id = v;
+            if (v >= 840u)      chip_id = 0x44050a31u;
+            else if (v >= 800u) chip_id = 0x44050000u;
+        }
+    }
+    const char *env_chip = getenv("M2A_COMPILE_CHIP_ID");
+    if (env_chip && env_chip[0]) {
+        uint32_t c = (uint32_t)strtoul(env_chip, NULL, 0);
+        if (c > 0u) chip_id = c;
+    }
+    *out_gpu_id = gpu_id;
+    *out_chip_id = chip_id;
+}
+
 static int
 cmd_inspect(const char *lib_path, const char *out_path)
 {
+    uint32_t gpu_id = M2A_DEFAULT_GPU_ID, chip_id = M2A_DEFAULT_CHIP_ID;
+    resolve_compile_target(&gpu_id, &chip_id);
     struct m2a_compiler_ctx *cc = NULL;
-    if (m2a_compiler_create(M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID, NULL, &cc) != M2A_OK)
+    if (m2a_compiler_create(gpu_id, chip_id, NULL, &cc) != M2A_OK)
         return 1;
     struct loaded_lib lib;
     if (!open_metallib_file(lib_path, &lib)) {
@@ -848,8 +873,10 @@ cmd_compile_manifest(const char *manifest_path, const char *out_bin_path, const 
         return 1;
     }
 
+    uint32_t gpu_id = M2A_DEFAULT_GPU_ID, chip_id = M2A_DEFAULT_CHIP_ID;
+    resolve_compile_target(&gpu_id, &chip_id);
     struct m2a_compiler_ctx *cc = NULL;
-    if (m2a_compiler_create(M2A_DEFAULT_GPU_ID, M2A_DEFAULT_CHIP_ID, NULL, &cc) != M2A_OK) {
+    if (m2a_compiler_create(gpu_id, chip_id, NULL, &cc) != M2A_OK) {
         free(items);
         return 1;
     }

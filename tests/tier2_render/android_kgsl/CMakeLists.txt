@@ -1,6 +1,7 @@
 add_executable(m2a_kgsl_runner
     m2a_kgsl_runner.c
     m2a_kgsl_pack.c
+    m2a_kgsl_tiled_test.c
 )
 target_include_directories(m2a_kgsl_runner
     PRIVATE
@@ -12,7 +13,7 @@ target_include_directories(m2a_kgsl_runner
 target_link_libraries(m2a_kgsl_runner
     PRIVATE
         m2a_core
-        m2a_hw_a7xx
+        m2a_hw_dispatch
         m2a_transport_kgsl
         m2a_test_common
 )
@@ -31,7 +32,7 @@ target_link_libraries(m2a_cb_replay_kgsl
     PRIVATE
         m2a_core
         m2a_hw_common
-        m2a_hw_a7xx
+        m2a_hw_dispatch
         m2a_transport_kgsl
         Threads::Threads
         m

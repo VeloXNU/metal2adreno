@@ -1,7 +1,7 @@
 #ifndef M2A_A7XX_TEXTURE_H
 #define M2A_A7XX_TEXTURE_H
 
-#include "hw/a7xx/a7xx_pm4.h"
+#include "hw/adreno/adreno_pm4.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -230,6 +230,7 @@ struct a7xx_tex_layout {
     bool                   tile_all;
     bool                   ubwc_enabled;
     bool                   is_mutable;
+    const struct adreno_gen_ops *gen;
     uint32_t               pitch0;
     uint32_t               ubwc_width0;
     uint64_t               layer_size;
@@ -271,6 +272,7 @@ struct a7xx_sampler_desc {
     enum a7xx_compare_op    compare_op;
     bool                    unnormalized_coords;
     uint32_t                border_color_idx;
+    const struct adreno_gen_ops *gen;
 };
 
 /* Returns A7xx hardware format encoding metadata for the given pixel format. */

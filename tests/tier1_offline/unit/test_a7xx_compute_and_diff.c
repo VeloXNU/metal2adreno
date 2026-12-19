@@ -1,8 +1,8 @@
 #include "m2a_test_harness.h"
 #include "test_suites.h"
 
-#include "hw/a7xx/a7xx_bindless.h"
-#include "hw/a7xx/a7xx_pm4.h"
+#include "hw/adreno/adreno_bindless.h"
+#include "hw/adreno/adreno_pm4.h"
 #include "m2a/m2a.h"
 #include "m2a/m2a_transport.h"
 #include "m2a_pixel_diff.h"

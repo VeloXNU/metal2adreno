@@ -1,5 +1,7 @@
 #include "M2APlugin.h"
 
+_Atomic bool g_m2a_icon_post_stitch = false;
+
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -895,6 +897,53 @@ bool m2a_plugin_alloc_pso_state(id<MTLDevice> dev, const uint32_t *words, uint32
     return ok;
 }
 
+static bool alloc_cso_state_locked(struct m2a_plugin_device_state *st,
+                                   const uint32_t *words, uint32_t dwords,
+                                   struct m2a_bo **outBO, uint64_t *outIOVA,
+                                   uint32_t *outDwords) {
+    if (outDwords) {
+        *outDwords = 0u;
+    }
+    if (!st || !st->core_dev || !words || dwords == 0u) {
+        return false;
+    }
+    uint32_t xlat[1024];
+    const struct m2a_chip_info *chip = m2a_device_chip_info(st->core_dev);
+    uint32_t nwords = adreno_translate_cso_blob(
+        chip, words, dwords, xlat, (uint32_t)(sizeof(xlat) / sizeof(xlat[0])));
+    if (nwords == 0u) {
+        return false;
+    }
+    if (!alloc_pso_state_locked(st, xlat, nwords, outBO, outIOVA)) {
+        return false;
+    }
+    if (outDwords) {
+        *outDwords = nwords;
+    }
+    return true;
+}
+
+bool m2a_plugin_alloc_cso_state(id<MTLDevice> dev, const uint32_t *words, uint32_t dwords,
+                                struct m2a_bo **outBO, uint64_t *outIOVA, uint32_t *outDwords) {
+    if (outBO) {
+        *outBO = NULL;
+    }
+    if (outIOVA) {
+        *outIOVA = 0ULL;
+    }
+    if (outDwords) {
+        *outDwords = 0u;
+    }
+    struct m2a_plugin_device_state *st = m2a_plugin_device_state_for(dev);
+    if (!st) {
+        return false;
+    }
+    pthread_mutex_lock(&st->pso_slab_lock);
+    bool ok = alloc_cso_state_locked(st, words, dwords, outBO, outIOVA, outDwords);
+    pthread_mutex_unlock(&st->pso_slab_lock);
+    return ok;
+}
+
 void m2a_plugin_ensure_default_csos(id<MTLDevice> dev, struct m2a_plugin_device_state *st) {
     if (!st) {
         st = m2a_plugin_device_state_for(dev);
@@ -936,31 +985,35 @@ void m2a_plugin_ensure_default_csos(id<MTLDevice> dev, struct m2a_plugin_device_
     if (!atomic_load_explicit(&st->default_csos_ready, memory_order_relaxed)) {
         st->default_ds_cso = dsCSO;
         if (st->default_ds_cso.pm4_dwords > 0u) {
-            (void)alloc_pso_state_locked(st, st->default_ds_cso.pm4_blob,
+            (void)alloc_cso_state_locked(st, st->default_ds_cso.pm4_blob,
                                          st->default_ds_cso.pm4_dwords,
                                          &st->default_ds_cso.state_bo,
-                                         &st->default_ds_cso.state_iova);
+                                         &st->default_ds_cso.state_iova,
+                                         &st->default_ds_cso.state_dwords);
         }
         st->default_blend_cso = blendCSO;
         if (st->default_blend_cso.pm4_dwords > 0u) {
-            (void)alloc_pso_state_locked(st, st->default_blend_cso.pm4_blob,
+            (void)alloc_cso_state_locked(st, st->default_blend_cso.pm4_blob,
                                          st->default_blend_cso.pm4_dwords,
                                          &st->default_blend_cso.state_bo,
-                                         &st->default_blend_cso.state_iova);
+                                         &st->default_blend_cso.state_iova,
+                                         &st->default_blend_cso.state_dwords);
         }
         st->default_vi_cso = viCSO;
         if (st->default_vi_cso.pm4_dwords > 0u) {
-            (void)alloc_pso_state_locked(st, st->default_vi_cso.pm4_blob,
+            (void)alloc_cso_state_locked(st, st->default_vi_cso.pm4_blob,
                                          st->default_vi_cso.pm4_dwords,
                                          &st->default_vi_cso.state_bo,
-                                         &st->default_vi_cso.state_iova);
+                                         &st->default_vi_cso.state_iova,
+                                         &st->default_vi_cso.state_dwords);
         }
         st->default_rast_cso = rastCSO;
         if (st->default_rast_cso.pm4_dwords > 0u) {
-            (void)alloc_pso_state_locked(st, st->default_rast_cso.pm4_blob,
+            (void)alloc_cso_state_locked(st, st->default_rast_cso.pm4_blob,
                                          st->default_rast_cso.pm4_dwords,
                                          &st->default_rast_cso.state_bo,
-                                         &st->default_rast_cso.state_iova);
+                                         &st->default_rast_cso.state_iova,
+                                         &st->default_rast_cso.state_dwords);
         }
         atomic_store_explicit(&st->default_csos_ready, true, memory_order_release);
     }
@@ -1003,7 +1056,7 @@ m2a_status_t m2a_plugin_import_iosurface_cached(id<MTLDevice> dev, IOSurfaceRef 
                     e->last_used = ++st->surface_cache_tick;
                     e->last_used_ns = m2a_dev_now_ns();
                     struct m2a_bo *hitBo = m2a_bo_retain(e->bo);
-                    bool needSync = (e->writable || reqWrite) && (allocBytes <= (16ULL * 1024ULL * 1024ULL));
+                    bool needSync = (e->writable || reqWrite) && (allocBytes <= (12ULL * 1024ULL * 1024ULL));
                     atomic_fetch_add_explicit(&st->surface_cache_hits, 1u, memory_order_relaxed);
                     pthread_mutex_unlock(&st->surface_cache_lock);
                     if (needSync && hitBo && hitBo->alloc_size > 0ULL) {
@@ -2059,6 +2112,7 @@ static void m2a_apply_ca_triple_buffer(void) {
     unsigned idx0 = ~0u;
     unsigned idx1 = ~0u;
     unsigned matched = 0u;
+    unsigned match_mask = 0u;
     unsigned count = 0u;
     for (unsigned i = 0u; optionName && i < 1024u; i++) {
         const char *name = optionName(i);
@@ -2066,9 +2120,16 @@ static void m2a_apply_ca_triple_buffer(void) {
             break;
         }
         count++;
-        if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0 ||
-            strcmp(name, "CA_FORCE_TRIPLE_BUFFERING") == 0 ||
-            strcmp(name, "CA_FORCE_120HZ") == 0) {
+        unsigned bit = 0u;
+        if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) {
+            bit = 1u;
+        } else if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERING") == 0) {
+            bit = 2u;
+        } else if (strcmp(name, "CA_FORCE_120HZ") == 0) {
+            bit = 4u;
+        }
+        if (bit != 0u) {
+            match_mask |= bit;
             if (setOption) {
                 setOption(i, true);
             }
@@ -2087,8 +2148,8 @@ static void m2a_apply_ca_triple_buffer(void) {
         atomic_store_explicit(&g_m2a_ca_opt_applied, true, memory_order_release);
     }
     snprintf(g_m2a_ca_opt_info, sizeof(g_m2a_ca_opt_info),
-             "M2A_CA_OPT set=%d n=%u idx=%u/%u total=%u fn=%d/%d prog=%s",
-             set, matched, idx0, idx1, count,
+             "M2A_CA_OPT set=%d n=%u mask=0x%x idx=%u/%u total=%u fn=%d/%d prog=%s",
+             set, matched, match_mask, idx0, idx1, count,
              setOption != NULL ? 1 : 0, optionName != NULL ? 1 : 0, prog);
 }
 
@@ -2125,33 +2186,43 @@ static void m2a_apply_compositor_bgra_quirks(struct m2a_device *core_dev) {
         if (sysctlbyname("kern.osversion", buildver, &buildlen, NULL, 0u) != 0) {
             buildver[0] = '\0';
         }
-        BOOL is_24b156 = (strcmp(buildver, "24B156") == 0) ||
-                         (osver.majorVersion == 27 && osver.minorVersion >= 2);
-        uintptr_t qc_start_va = is_24b156 ? (uintptr_t)0x1845ce544ULL : (uintptr_t)0x1846dce88ULL;
-        uintptr_t qc_edr_headroom_va = is_24b156 ? (uintptr_t)0x1edf3a474ULL : (uintptr_t)0x1e7021014ULL;
-        uintptr_t qc_fp16_min_va = is_24b156 ? (uintptr_t)0x1edf3a564ULL : (uintptr_t)0x1e7021104ULL;
-        uintptr_t qc_edr_mirror_va = is_24b156 ? (uintptr_t)0x1edf3a66bULL : (uintptr_t)(0x1e702116cULL + 156ULL);
-        uintptr_t qc_fb_branch_va = is_24b156 ? (uintptr_t)0x18434d0e4ULL : (uintptr_t)0x184461928ULL;
-        qc_prof = is_24b156 ? "24B156" : "24A446";
+        /* A port may pair an older kernel build string with newer user space.
+         * Only apply a QuartzCore address profile when both versions agree. */
+        const BOOL is_24b156 = strcmp(buildver, "24B156") == 0 &&
+                               osver.majorVersion == 27 && osver.minorVersion == 2 &&
+                               osver.patchVersion == 1;
+        const BOOL is_24a446 = strcmp(buildver, "24A446") == 0 &&
+                               osver.majorVersion == 27 && osver.minorVersion == 0 &&
+                               osver.patchVersion == 1;
+        if (!is_24b156 && !is_24a446) {
+            qc_prof = "unsupported";
+        } else {
+            uintptr_t qc_start_va = is_24b156 ? (uintptr_t)0x1845ce544ULL : (uintptr_t)0x1846dce88ULL;
+            uintptr_t qc_edr_headroom_va = is_24b156 ? (uintptr_t)0x1edf3a474ULL : (uintptr_t)0x1e7021014ULL;
+            uintptr_t qc_fp16_min_va = is_24b156 ? (uintptr_t)0x1edf3a564ULL : (uintptr_t)0x1e7021104ULL;
+            uintptr_t qc_edr_mirror_va = is_24b156 ? (uintptr_t)0x1edf3a66bULL : (uintptr_t)(0x1e702116cULL + 156ULL);
+            uintptr_t qc_fb_branch_va = is_24b156 ? (uintptr_t)0x18434d0e4ULL : (uintptr_t)0x184461928ULL;
+            qc_prof = is_24b156 ? "24B156" : "24A446";
 
-        uintptr_t slide = stripped - qc_start_va;
-        float one = 1.0f;
-        float never = 1e30f;
-        uint8_t off = 0u;
-        if (vm_write(mach_task_self(), (vm_address_t)(qc_edr_headroom_va + slide),
-                     (vm_offset_t)&one, sizeof(one)) == KERN_SUCCESS) {
-            wbits |= 1u;
-        }
-        if (vm_write(mach_task_self(), (vm_address_t)(qc_fp16_min_va + slide),
-                     (vm_offset_t)&never, sizeof(never)) == KERN_SUCCESS) {
-            wbits |= 2u;
-        }
-        if (vm_write(mach_task_self(), (vm_address_t)(qc_edr_mirror_va + slide),
-                     (vm_offset_t)&off, sizeof(off)) == KERN_SUCCESS) {
-            wbits |= 4u;
-        }
-        if (m2a_boot_arg_set("fb-bgra=1")) {
-            pstat = m2a_patch_qc_fb_branch(qc_fb_branch_va + slide);
+            uintptr_t slide = stripped - qc_start_va;
+            float one = 1.0f;
+            float never = 1e30f;
+            uint8_t off = 0u;
+            if (vm_write(mach_task_self(), (vm_address_t)(qc_edr_headroom_va + slide),
+                         (vm_offset_t)&one, sizeof(one)) == KERN_SUCCESS) {
+                wbits |= 1u;
+            }
+            if (vm_write(mach_task_self(), (vm_address_t)(qc_fp16_min_va + slide),
+                         (vm_offset_t)&never, sizeof(never)) == KERN_SUCCESS) {
+                wbits |= 2u;
+            }
+            if (vm_write(mach_task_self(), (vm_address_t)(qc_edr_mirror_va + slide),
+                         (vm_offset_t)&off, sizeof(off)) == KERN_SUCCESS) {
+                wbits |= 4u;
+            }
+            if (m2a_boot_arg_set("fb-bgra=1")) {
+                pstat = m2a_patch_qc_fb_branch(qc_fb_branch_va + slide);
+            }
         }
     }
     m2a_apply_ca_triple_buffer();
@@ -2165,6 +2236,176 @@ static void m2a_apply_compositor_bgra_quirks(struct m2a_device *core_dev) {
             m2a_device_send_log_note(core_dev, g_m2a_ca_opt_info);
         }
     }
+}
+
+static void m2a_log_layout_diag_once(struct m2a_device *core_dev) {
+    static dispatch_once_t once;
+    if (!core_dev) {
+        return;
+    }
+    dispatch_once(&once, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5ULL * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            typedef CFTypeRef (*mg_copy_fn)(CFStringRef);
+            mg_copy_fn mgCopy = (mg_copy_fn)dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+            long sub = -1;
+            double mgScale = 0.0, mgCR = -1.0, mgPitch = -1.0;
+            char prod[32] = "-";
+            char mdl[32] = "-";
+            if (mgCopy) {
+                CFTypeRef traits = mgCopy(CFSTR("ArtworkTraits"));
+                if (traits && CFGetTypeID(traits) == CFDictionaryGetTypeID()) {
+                    NSDictionary *td = (__bridge NSDictionary *)traits;
+                    id vSub = td[@"ArtworkDeviceSubType"];
+                    id vSc = td[@"ArtworkDeviceScaleFactor"];
+                    if (vSub) sub = [vSub longValue];
+                    if (vSc) mgScale = [vSc doubleValue];
+                }
+                if (traits) CFRelease(traits);
+                CFTypeRef cr = mgCopy(CFSTR("DeviceCornerRadius"));
+                if (cr && [(__bridge id)cr respondsToSelector:@selector(doubleValue)]) {
+                    mgCR = [(__bridge id)cr doubleValue];
+                }
+                if (cr) CFRelease(cr);
+                CFTypeRef pt = mgCopy(CFSTR("MainScreenPitch"));
+                if (pt && [(__bridge id)pt respondsToSelector:@selector(doubleValue)]) {
+                    mgPitch = [(__bridge id)pt doubleValue];
+                }
+                if (pt) CFRelease(pt);
+                CFTypeRef pr = mgCopy(CFSTR("ProductType"));
+                if (pr && [(__bridge id)pr isKindOfClass:[NSString class]]) {
+                    snprintf(prod, sizeof(prod), "%s", [(__bridge NSString *)pr UTF8String]);
+                }
+                if (pr) CFRelease(pr);
+                CFTypeRef md = mgCopy(CFSTR("HWModelStr"));
+                if (md && [(__bridge id)md isKindOfClass:[NSString class]]) {
+                    snprintf(mdl, sizeof(mdl), "%s", [(__bridge NSString *)md UTF8String]);
+                }
+                if (md) CFRelease(md);
+            }
+
+            char line1[116];
+            snprintf(line1, sizeof(line1),
+                     "M2A_LAYOUT_MG sub=%ld scale=%.2f cr=%.2f pitch=%.2f",
+                     sub, mgScale, mgCR, mgPitch);
+            m2a_device_send_log_note(core_dev, line1);
+
+            struct m2a_cg_rect { double x, y, w, h; };
+            struct m2a_ui_insets { double top, left, bottom, right; };
+            Class uiScrCls = NSClassFromString(@"UIScreen");
+            if (uiScrCls) {
+                SEL mSel = sel_registerName("mainScreen");
+                if ([uiScrCls respondsToSelector:mSel]) {
+                    id scr = [uiScrCls valueForKey:@"mainScreen"];
+                    if (!scr) {
+                        scr = ((id (*)(id, SEL))objc_msgSend)(uiScrCls, mSel);
+                    }
+                    if (scr) {
+                        struct m2a_cg_rect b = {0}, nb = {0};
+                        double sc = 0.0;
+                        id vb = [scr valueForKey:@"bounds"];
+                        if ([vb isKindOfClass:[NSValue class]]) {
+                            [(NSValue *)vb getValue:&b size:sizeof(b)];
+                        }
+                        id vnb = [scr valueForKey:@"nativeBounds"];
+                        if ([vnb isKindOfClass:[NSValue class]]) {
+                            [(NSValue *)vnb getValue:&nb size:sizeof(nb)];
+                        }
+                        id vsc = [scr valueForKey:@"scale"];
+                        if ([vsc respondsToSelector:@selector(doubleValue)]) {
+                            sc = [vsc doubleValue];
+                        }
+                        double scrCR = -1.0;
+                        if ([scr respondsToSelector:sel_registerName("_displayCornerRadius")]) {
+                            id vcr = [scr valueForKey:@"_displayCornerRadius"];
+                            if ([vcr respondsToSelector:@selector(doubleValue)]) {
+                                scrCR = [vcr doubleValue];
+                            }
+                        }
+                        char line2[116];
+                        snprintf(line2, sizeof(line2),
+                                 "M2A_LAYOUT_SCR b=%.0fx%.0f nb=%.0fx%.0f sc=%.2f cr=%.1f",
+                                 b.w, b.h, nb.w, nb.h, sc, scrCR);
+                        m2a_device_send_log_note(core_dev, line2);
+
+                        struct m2a_cg_rect er = {0};
+                        if ([scr respondsToSelector:sel_registerName("_exclusionArea")]) {
+                            id excl = [scr valueForKey:@"_exclusionArea"];
+                            id vr = excl ? [excl valueForKey:@"rect"] : nil;
+                            if ([vr isKindOfClass:[NSValue class]]) {
+                                [(NSValue *)vr getValue:&er size:sizeof(er)];
+                            }
+                        }
+                        const char *vpName = "-";
+                        Class splitCls = NSClassFromString(@"STUIStatusBarVisualProvider_Split");
+                        SEL vpSel = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
+                        if (splitCls && [splitCls respondsToSelector:vpSel]) {
+                            Class subCls = ((Class (*)(id, SEL, id, id))objc_msgSend)(splitCls, vpSel, scr, nil);
+                            if (subCls) {
+                                vpName = class_getName(subCls);
+                            }
+                        }
+                        char lineEx[116];
+                        snprintf(lineEx, sizeof(lineEx),
+                                 "M2A_LAYOUT_EXCL r=(%.1f,%.1f,%.1f,%.1f) vp=%.48s",
+                                 er.x, er.y, er.w, er.h, vpName ? vpName : "-");
+                        m2a_device_send_log_note(core_dev, lineEx);
+                    }
+                }
+            }
+
+            double ha = -1.0;
+            Class edgeCls = NSClassFromString(@"UISApplicationSupportDisplayEdgeInfo");
+            if (edgeCls) {
+                SEL defSel = sel_registerName("defaultDisplayEdgeInfo");
+                if ([edgeCls respondsToSelector:defSel]) {
+                    id info = ((id (*)(id, SEL))objc_msgSend)(edgeCls, defSel);
+                    if (info) {
+                        void (^readEdge)(id, struct m2a_ui_insets *) =
+                            ^(id obj, struct m2a_ui_insets *out) {
+                            if (!obj || !out) return;
+                            if ([obj isKindOfClass:[NSValue class]]) {
+                                [(NSValue *)obj getValue:out size:sizeof(*out)];
+                                return;
+                            }
+                            id vt = [obj valueForKey:@"topInset"];
+                            id vl = [obj valueForKey:@"leftInset"];
+                            id vb = [obj valueForKey:@"bottomInset"];
+                            id vr = [obj valueForKey:@"rightInset"];
+                            if ([vt respondsToSelector:@selector(doubleValue)]) out->top = [vt doubleValue];
+                            if ([vl respondsToSelector:@selector(doubleValue)]) out->left = [vl doubleValue];
+                            if ([vb respondsToSelector:@selector(doubleValue)]) out->bottom = [vb doubleValue];
+                            if ([vr respondsToSelector:@selector(doubleValue)]) out->right = [vr doubleValue];
+                        };
+                        struct m2a_ui_insets perim = {0}, safe = {0};
+                        readEdge([info valueForKey:@"peripheryInsets"], &perim);
+                        readEdge([info valueForKey:@"safeAreaInsetsPortrait"], &safe);
+                        id vha = [info valueForKey:@"homeAffordanceOverlayAllowance"];
+                        if ([vha respondsToSelector:@selector(doubleValue)]) {
+                            ha = [vha doubleValue];
+                        }
+                        double minM = -1.0;
+                        id vmin = [info valueForKey:@"systemMinimumMargin"];
+                        if ([vmin respondsToSelector:@selector(doubleValue)]) {
+                            minM = [vmin doubleValue];
+                        }
+                        char line3[116];
+                        snprintf(line3, sizeof(line3),
+                                 "M2A_LAYOUT_EDGE p=(%.1f,%.1f,%.1f,%.1f) s=(%.1f,%.1f,%.1f,%.1f) m=%.1f",
+                                 perim.top, perim.left, perim.bottom, perim.right,
+                                 safe.top, safe.left, safe.bottom, safe.right, minM);
+                        m2a_device_send_log_note(core_dev, line3);
+                    }
+                }
+            }
+
+            char line4[116];
+            snprintf(line4, sizeof(line4),
+                     "M2A_LAYOUT_DEV prod=%.20s mdl=%.20s ha=%.1f",
+                     prod, mdl, ha);
+            m2a_device_send_log_note(core_dev, line4);
+        });
+    });
 }
 #endif
 
@@ -2249,7 +2490,8 @@ static void m2a_apply_compositor_bgra_quirks(struct m2a_device *core_dev) {
                         !is_tiny_daemon && prog &&
                         (strstr(prog, "Extension") != NULL ||
                          strstr(prog, "Widget") != NULL ||
-                         strstr(prog, "Service") != NULL));
+                         strstr(prog, "Service") != NULL ||
+                         strstr(prog, "Today") != NULL));
 #endif
         if (is_compositor) {
             dev_cfg.bo_pool_max_bytes = 768ULL * 1024ULL * 1024ULL;
@@ -2272,10 +2514,10 @@ static void m2a_apply_compositor_bgra_quirks(struct m2a_device *core_dev) {
             st->surface_cache_max_entries = 16u;
             st->nocopy_mirror_max_bytes = 64ULL * 1024ULL;
         } else if (is_extension) {
-            dev_cfg.bo_pool_max_bytes = 64ULL * 1024ULL * 1024ULL;
-            st->surface_cache_max_bytes = 32ULL * 1024ULL * 1024ULL;
-            st->surface_cache_max_entries = 64u;
-            st->nocopy_mirror_max_bytes = 256ULL * 1024ULL;
+            dev_cfg.bo_pool_max_bytes = 4ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_bytes = 2ULL * 1024ULL * 1024ULL;
+            st->surface_cache_max_entries = 16u;
+            st->nocopy_mirror_max_bytes = 64ULL * 1024ULL;
         } else {
             dev_cfg.bo_pool_max_bytes = 256ULL * 1024ULL * 1024ULL;
             st->surface_cache_max_bytes = 128ULL * 1024ULL * 1024ULL;
@@ -2578,6 +2820,8 @@ static void m2a_apply_compositor_bgra_quirks(struct m2a_device *core_dev) {
             if (pname && strcmp(pname, "backboardd") == 0) {
                 m2a_apply_compositor_bgra_quirks(st->core_dev);
                 m2a_plugin_preload_shader_cache_async((id<MTLDevice>)self);
+            } else if (pname && strcmp(pname, "SpringBoard") == 0) {
+                m2a_log_layout_diag_once(st->core_dev);
             }
         });
     }
@@ -2932,6 +3176,13 @@ static void m2a_apply_compositor_bgra_quirks(struct m2a_device *core_dev) {
 - (BOOL)supportsExtendedXR10Formats {
     return NO;
 }
+- (BOOL)supportsYCBCRFormats { return NO; }
+- (BOOL)supportsYCBCRFormats12 { return NO; }
+- (BOOL)supportsYCBCRFormatsPQ { return NO; }
+- (BOOL)supportsYCBCRFormatsXR { return NO; }
+- (BOOL)supportsYCBCRPackedFormats12 { return NO; }
+- (BOOL)supportsYCBCRPackedFormatsPQ { return NO; }
+- (BOOL)supportsYCBCRPackedFormatsXR { return NO; }
 
 - (BOOL)isRGB10A2GammaSupported {
     return YES;
@@ -3843,6 +4094,14 @@ static bool m2a_codegen_service_request(uint32_t reqType,
                          metallibData ? (size_t)[metallibData length] : 0u,
                          errBuf[0] != '\0' ? errBuf : "-");
                 m2a_plugin_diag_note((id<MTLDevice>)self, "STCH", gname, ok ? "1" : "0", sline);
+#ifdef __APPLE__
+                {
+                    const char *pn = getprogname();
+                    if (pn && strcmp(pn, "iconservicesagent") == 0) {
+                        atomic_store_explicit(&g_m2a_icon_post_stitch, true, memory_order_release);
+                    }
+                }
+#endif
             }
             if (ok && metallibData) {
                 id<MTLLibrary> lib = [[M2ALibrary alloc] initWithDevice:(id<MTLDevice>)self

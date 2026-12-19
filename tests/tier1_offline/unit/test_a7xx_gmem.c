@@ -1,10 +1,11 @@
 #include "m2a_test_harness.h"
 #include "test_suites.h"
 
-#include "hw/a7xx/a7xx_bindless.h"
-#include "hw/a7xx/a7xx_blit.h"
-#include "hw/a7xx/a7xx_gmem.h"
-#include "hw/a7xx/a7xx_render.h"
+#include "hw/adreno/adreno_bindless.h"
+#include "hw/adreno/adreno_blit.h"
+#include "hw/adreno/adreno_gmem.h"
+#include "hw/adreno/adreno_render.h"
+#include "hw/a8xx/a8xx_regs.h"
 #include "m2a/m2a.h"
 #include "m2a/m2a_compiler.h"
 #include "m2a_a750_shaders.h"
@@ -273,7 +274,7 @@ static void test_gmem_bv_br_markers_memoryless_dontcare(void) {
 
     /* 1) Inspect IB1 stream emitted with real device BOs via pass.cs */
     uint32_t *ib_words = (uint32_t *)malloc(32768u * sizeof(uint32_t));
-    struct m2a_cs inspect_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+    struct m2a_cs inspect_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
     pass.cs = &inspect_cs;
 
     struct m2a_cmdbuf *cb_inspect = NULL;
@@ -3129,7 +3130,7 @@ static void test_w30_gmem_clear_ds_scissor_and_dynamic_state(void) {
 
     uint32_t *rp_words = (uint32_t *)calloc(4096u, sizeof(uint32_t));
     M2A_ASSERT(rp_words != NULL);
-    struct m2a_cs rp_cs = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs rp_cs = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     struct m2a_render_pass pass;
     memset(&pass, 0, sizeof(pass));
     pass.width = 100u;
@@ -3168,7 +3169,7 @@ static void test_w30_gmem_clear_ds_scissor_and_dynamic_state(void) {
     f16_pass.has_ds = false;
     uint32_t *f16_words = (uint32_t *)calloc(4096u, sizeof(uint32_t));
     M2A_ASSERT(f16_words != NULL);
-    struct m2a_cs f16_cs = {f16_words, f16_words, f16_words + 4096u, NULL};
+    struct m2a_cs f16_cs = {f16_words, f16_words, f16_words + 4096u, NULL, NULL, NULL};
     f16_pass.cs = &f16_cs;
     struct a7xx_render_encoder *f16_enc = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(NULL, &f16_pass, &f16_enc) == M2A_OK);
@@ -3231,7 +3232,7 @@ static void test_w30_gmem_clear_ds_scissor_and_dynamic_state(void) {
     a8_pass.chip = &chip;
     a8_pass.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
     memset(rp_words, 0, 4096u * sizeof(uint32_t));
-    struct m2a_cs a8_cs = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs a8_cs = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     a8_pass.cs = &a8_cs;
     struct a7xx_render_encoder *a8_enc = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(NULL, &a8_pass, &a8_enc) == M2A_OK);
@@ -3245,7 +3246,7 @@ static void test_w30_gmem_clear_ds_scissor_and_dynamic_state(void) {
     a8_pass.colors[0].clear_color[0] = 0.5f;
     a8_pass.colors[0].clear_color[3] = 0.5f;
     memset(rp_words, 0, 4096u * sizeof(uint32_t));
-    struct m2a_cs srgb_cs = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs srgb_cs = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     a8_pass.cs = &srgb_cs;
     a8_enc = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(NULL, &a8_pass, &a8_enc) == M2A_OK);
@@ -3333,7 +3334,7 @@ static void test_w30_gmem_clear_ds_scissor_and_dynamic_state(void) {
     /* Verify inline pass.cs emits exact RB_BLEND_RED_F32 & RB_STENCILREF after CSOs. */
     struct m2a_render_pass ipass = rpass;
     memset(rp_words, 0, 4096u * sizeof(uint32_t));
-    struct m2a_cs dyn_cs = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs dyn_cs = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     ipass.cs = &dyn_cs;
     struct a7xx_render_encoder *ienc = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(NULL, &ipass, &ienc) == M2A_OK);
@@ -3426,7 +3427,7 @@ static void test_w31_hw_binning_and_new_formats(void) {
     p5551.colors[0].samples = 1u;
     p5551.chip = &chip;
     p5551.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
-    struct m2a_cs p5551_cs = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs p5551_cs = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     p5551.cs = &p5551_cs;
     struct a7xx_render_encoder *e5551 = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(NULL, &p5551, &e5551) == M2A_OK);
@@ -3440,7 +3441,7 @@ static void test_w31_hw_binning_and_new_formats(void) {
     p5551.colors[0].clear_color[0] = 1.0f;
     p5551.colors[0].clear_color[1] = 0.5f;
     memset(rp_words, 0, 4096u * sizeof(uint32_t));
-    struct m2a_cs rg16_cs = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs rg16_cs = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     p5551.cs = &rg16_cs;
     e5551 = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(NULL, &p5551, &e5551) == M2A_OK);
@@ -3504,7 +3505,7 @@ static void test_w31_hw_binning_and_new_formats(void) {
 
     uint32_t *bin_words = (uint32_t *)calloc(32768u, sizeof(uint32_t));
     M2A_ASSERT(bin_words != NULL);
-    struct m2a_cs bcs = {bin_words, bin_words, bin_words + 32768u, NULL};
+    struct m2a_cs bcs = {bin_words, bin_words, bin_words + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass bpass;
     memset(&bpass, 0, sizeof(bpass));
     bpass.width = 768u;
@@ -3654,7 +3655,7 @@ static void test_w32_use_visibility_and_r16_formats(void) {
     p16.colors[0].samples = 1u;
     p16.chip = &chip;
     p16.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
-    struct m2a_cs c16 = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs c16 = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     p16.cs = &c16;
     struct a7xx_render_encoder *e16 = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(NULL, &p16, &e16) == M2A_OK);
@@ -3666,7 +3667,7 @@ static void test_w32_use_visibility_and_r16_formats(void) {
     p16.colors[0].format = M2A_FMT_R16_SINT;
     p16.colors[0].clear_color[0] = -5.0f;
     memset(rp_words, 0, 4096u * sizeof(uint32_t));
-    struct m2a_cs s16 = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs s16 = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     p16.cs = &s16;
     e16 = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(NULL, &p16, &e16) == M2A_OK);
@@ -3719,7 +3720,7 @@ static void test_w32_use_visibility_and_r16_formats(void) {
     M2A_ASSERT(a7xx_vertex_input_cso_bake(&vi_cso, &vid) == M2A_OK);
 
     memset(rp_words, 0, 4096u * sizeof(uint32_t));
-    struct m2a_cs dcs = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs dcs = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     struct m2a_render_pass dp;
     memset(&dp, 0, sizeof(dp));
     dp.width = 64u;
@@ -3746,7 +3747,7 @@ static void test_w32_use_visibility_and_r16_formats(void) {
     struct m2a_bo *bin_col_bo = NULL;
     M2A_ASSERT(m2a_bo_alloc(dev, 131072ULL, M2A_BO_GPU_READ_WRITE, false, &bin_col_bo) == M2A_OK);
     memset(rp_words, 0, 4096u * sizeof(uint32_t));
-    struct m2a_cs bcs = {rp_words, rp_words, rp_words + 4096u, NULL};
+    struct m2a_cs bcs = {rp_words, rp_words, rp_words + 4096u, NULL, NULL, NULL};
     struct m2a_render_pass bp;
     memset(&bp, 0, sizeof(bp));
     bp.width = 512u;
@@ -4086,7 +4087,7 @@ static void test_w34_default_gmem_visibility_override_unless_forced(void) {
     M2A_ASSERT(words != NULL);
 
     /* 1. Default multi-bin 1800x2880 (force_hw_binning = false): no VSC BO, visibility_override=1. */
-    struct m2a_cs cs_def = {words, words, words + 32768u, NULL};
+    struct m2a_cs cs_def = {words, words, words + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass pass;
     memset(&pass, 0, sizeof(pass));
     pass.width = 1800u;
@@ -4124,7 +4125,7 @@ static void test_w34_default_gmem_visibility_override_unless_forced(void) {
 
     /* 2. Explicit force_hw_binning = true keeps VSC binning active. */
     memset(words, 0, 32768u * sizeof(uint32_t));
-    struct m2a_cs cs_bin = {words, words, words + 32768u, NULL};
+    struct m2a_cs cs_bin = {words, words, words + 32768u, NULL, NULL, NULL};
     pass.cs = &cs_bin;
     pass.force_hw_binning = true;
     struct m2a_cmdbuf *cb_bin = NULL;
@@ -5239,12 +5240,12 @@ static void test_p3_deferred_sysmem_demotion_and_oob(void) {
     m2a_fake_a750_destroy(fctx);
 }
 
-static void test_p5vis3_war_barrier_and_rgb10a2_2d_ifmt(void) {
+static void check_p5vis3_war_barrier_and_rgb10a2_2d_ifmt(bool gen8) {
     struct m2a_fake_a750_config fcfg;
     memset(&fcfg, 0, sizeof(fcfg));
     const struct m2a_transport_ops *tops = NULL;
     void *fctx = NULL;
-    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &tops, &fctx) == M2A_OK);
+    M2A_ASSERT((gen8 ? m2a_fake_a840_create : m2a_fake_a750_create)(&fcfg, &tops, &fctx) == M2A_OK);
     struct m2a_device_config dcfg = {0};
     struct m2a_device *dev = NULL;
     M2A_ASSERT(m2a_device_create(tops, fctx, &dcfg, &dev) == M2A_OK);
@@ -5359,6 +5360,31 @@ static void test_p5vis3_war_barrier_and_rgb10a2_2d_ifmt(void) {
     M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w, dw_after_d1, M2A_CP_WAIT_FOR_IDLE), 0ULL);
     M2A_ASSERT_EQ_U64(count_pkt7_op(dcs_w, dw_after_d2, M2A_CP_WAIT_FOR_IDLE), 0ULL);
     M2A_ASSERT(cs_has_set_draw_state_gid(dcs_w + dw_after_d1, dw_after_d2 - dw_after_d1, 10u, M2A_A7XX_DS_GMEM));
+    const struct adreno_gen_ops *exp_gen = gen8 ? m2a_a8xx_gen_ops() : m2a_a7xx_gen_ops();
+    M2A_ASSERT(enc->state_cs.gen == exp_gen && enc->draw_cs.gen == exp_gen);
+    {
+        uint64_t state_base = enc->state_cs_bo->iova + enc->state_cs_off;
+        uint64_t ov = enc->gmem_overlap_state_iova;
+        M2A_ASSERT(ov >= state_base && !(ov & 3u));
+        uint64_t off = (ov - state_base) / 4u;
+        M2A_ASSERT(off + 2u <= m2a_cs_dwords(&enc->state_cs));
+        uint32_t sc_reg = gen8 ? M2A_A8XX_XML_GRAS_SC_CNTL : M2A_REG_A7XX_GRAS_SC_CNTL;
+        uint32_t sc = 0;
+        M2A_ASSERT(gmem_cs_find_pkt4(enc->state_cs.start + off, 2u, sc_reg, &sc));
+        M2A_ASSERT_EQ_U64(sc, (3u << 3) | (gen8 ? 0u : 2u));
+    }
+    if (gen8) {
+        M2A_ASSERT(enc->fb_desc_bo != NULL);
+        const uint8_t *base = m2a_bo_cpu_map(enc->fb_desc_bo);
+        M2A_ASSERT(base != NULL);
+        const uint32_t *fb = (const uint32_t *)(base + enc->fb_desc_off);
+        M2A_ASSERT_EQ_U64(fb[0] | ((uint64_t)(fb[1] & 0x1ffffu) << 32),
+                          enc->gmem.attach_gmem_offsets[0]);
+        M2A_ASSERT_EQ_U64((fb[1] >> 17) & 7u, A7XX_TEX_TYPE_2D);
+        M2A_ASSERT_EQ_U64(fb[3] & 0xffu, 0x62u);
+        M2A_ASSERT_EQ_U64(fb[4] & 3u, A7XX_TILE_2);
+        M2A_ASSERT_EQ_U64(fb[6] & 0xffffffu, enc->gmem.bin_w * 8u * 8u);
+    }
     struct a7xx_rp_end_stats end_st_5366;
     M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &end_st_5366) == M2A_OK);
     M2A_ASSERT_EQ_U64(end_st_5366.fb_raw_barriers, 0ULL);
@@ -5414,6 +5440,14 @@ static void test_p5vis3_war_barrier_and_rgb10a2_2d_ifmt(void) {
     m2a_queue_destroy(q);
     m2a_device_destroy(dev);
     m2a_fake_a750_destroy(fctx);
+}
+
+static void test_p5vis3_war_barrier_and_rgb10a2_2d_ifmt(void) {
+    check_p5vis3_war_barrier_and_rgb10a2_2d_ifmt(false);
+}
+
+static void test_a840_gmem_fbfetch_overlap(void) {
+    check_p5vis3_war_barrier_and_rgb10a2_2d_ifmt(true);
 }
 
 static void test_linear_rgba16f_pitch_wrap_forces_sysmem(void) {
@@ -5787,7 +5821,7 @@ static void test_p5g_auto_hw_binning_with_dead_memless_pruning_and_cached_vsc(vo
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         if (iter == 0u) {
             rp.cs = &ext_cs;
         }
@@ -5843,7 +5877,7 @@ static void test_p5g_auto_hw_binning_with_dead_memless_pruning_and_cached_vsc(vo
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
         struct a7xx_render_encoder *enc = NULL;
         M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
@@ -5950,7 +5984,7 @@ static void test_vsc_empty_bin_cond_load_store(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6024,7 +6058,7 @@ static void test_vsc_empty_bin_cond_load_store(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6311,7 +6345,7 @@ static void test_gmem_scissor_union_tile_cull(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6363,7 +6397,7 @@ static void test_gmem_scissor_union_tile_cull(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6506,7 +6540,7 @@ static void test_gmem_p5s_fbfetch_init_sync_and_vsc_threshold(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6561,7 +6595,7 @@ static void test_gmem_p5s_fbfetch_init_sync_and_vsc_threshold(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6598,7 +6632,7 @@ static void test_gmem_p5s_fbfetch_init_sync_and_vsc_threshold(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6639,7 +6673,7 @@ static void test_gmem_p5s_fbfetch_init_sync_and_vsc_threshold(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6677,7 +6711,7 @@ static void test_gmem_p5s_fbfetch_init_sync_and_vsc_threshold(void) {
         rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
         rp.chip = &chip;
         memset(ib_words, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -6729,7 +6763,7 @@ static void test_gmem_p5s_fbfetch_init_sync_and_vsc_threshold(void) {
             rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
             rp.chip = &chip;
             memset(ib_words, 0, 32768u * sizeof(uint32_t));
-            struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL};
+            struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 32768u, NULL, NULL, NULL};
             rp.cs = &ext_cs;
 
             struct a7xx_render_encoder *enc = NULL;
@@ -6852,7 +6886,7 @@ static void test_gmem_p5t_stall_elision_and_hoisted_tile_loop(void) {
         struct m2a_cmdbuf *cb = NULL;
         M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
 
-        struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL};
+        struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL, NULL, NULL};
         struct m2a_render_pass rp1;
         memset(&rp1, 0, sizeof(rp1));
         rp1.width = 1024u; rp1.height = 1024u; rp1.color_count = 1u;
@@ -6883,7 +6917,7 @@ static void test_gmem_p5t_stall_elision_and_hoisted_tile_loop(void) {
         M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7_val(ib_w1, dw1, M2A_CP_SET_VISIBILITY_OVERRIDE, 0xffffffffu, 0u), 1ULL);
         M2A_ASSERT_EQ_U64(gmem_cs_count_pkt4_reg(ib_w1, dw1, M2A_REG_A7XX_RB_BLIT_SCISSOR_TL), 1ULL);
 
-        struct m2a_cs cs2 = {ib_w2, ib_w2, ib_w2 + 32768u, NULL};
+        struct m2a_cs cs2 = {ib_w2, ib_w2, ib_w2 + 32768u, NULL, NULL, NULL};
         struct m2a_render_pass rp2 = rp1;
         rp2.colors[0].bo = rt1_bo; rp2.colors[0].layout = &rt1_l;
         rp2.cs = &cs2;
@@ -6913,7 +6947,7 @@ static void test_gmem_p5t_stall_elision_and_hoisted_tile_loop(void) {
         M2A_ASSERT(ib_w3 != NULL);
         struct m2a_chip_info chip_half = chip;
         chip_half.gmem_bytes = 0x200000u;
-        struct m2a_cs cs3 = {ib_w3, ib_w3, ib_w3 + 32768u, NULL};
+        struct m2a_cs cs3 = {ib_w3, ib_w3, ib_w3 + 32768u, NULL, NULL, NULL};
         struct m2a_render_pass rp3 = rp1;
         rp3.colors[0].bo = rt0_bo; rp3.colors[0].layout = &rt0_l;
         rp3.chip = &chip_half;
@@ -6969,7 +7003,7 @@ static void test_gmem_p5t_stall_elision_and_hoisted_tile_loop(void) {
         struct m2a_cmdbuf *cb = NULL;
         M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
         memset(ib_w1, 0, 32768u * sizeof(uint32_t));
-        struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL};
+        struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL, NULL, NULL};
         struct m2a_render_pass rp;
         memset(&rp, 0, sizeof(rp));
         rp.width = 1024u; rp.height = 1024u; rp.color_count = 1u;
@@ -7088,7 +7122,7 @@ static void test_p6e_sysmem_to_gmem_zero_begin_wfi_and_gmem_reuse(void) {
     M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
 
     /* Pass 1: SYSMEM pass writing rt_a -> sets ccu_mode = 1u. */
-    struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL};
+    struct m2a_cs cs1 = {ib_w1, ib_w1, ib_w1 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp1;
     memset(&rp1, 0, sizeof(rp1));
     rp1.width = 1024u; rp1.height = 1024u; rp1.color_count = 1u;
@@ -7111,7 +7145,7 @@ static void test_p6e_sysmem_to_gmem_zero_begin_wfi_and_gmem_reuse(void) {
     M2A_ASSERT(!st1.used_gmem);
 
     /* Pass 2: GMEM non-binned pass writing rt_b (SYSMEM -> GMEM pipelined transition). */
-    struct m2a_cs cs2 = {ib_w2, ib_w2, ib_w2 + 32768u, NULL};
+    struct m2a_cs cs2 = {ib_w2, ib_w2, ib_w2 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp2;
     memset(&rp2, 0, sizeof(rp2));
     rp2.width = 1024u; rp2.height = 1024u; rp2.color_count = 1u;
@@ -7144,7 +7178,7 @@ static void test_p6e_sysmem_to_gmem_zero_begin_wfi_and_gmem_reuse(void) {
     M2A_ASSERT_EQ_U64(gmem_cs_count_pkt7(ib_w2, dw2, M2A_CP_WAIT_FOR_IDLE), 1ULL);
 
     /* Pass 3: GMEM non-binned pass reusing rt_b (which Pass 2 wrote) -> 1 begin WFI, 0 end WFI. */
-    struct m2a_cs cs3 = {ib_w3, ib_w3, ib_w3 + 32768u, NULL};
+    struct m2a_cs cs3 = {ib_w3, ib_w3, ib_w3 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp3 = rp2;
     rp3.colors[0].load_op = A7XX_LOAD_LOAD;
     rp3.cs = &cs3;
@@ -7692,7 +7726,7 @@ static void test_r41_clear3d_pipelined_and_fallbacks(void) {
     M2A_ASSERT(rp_words != NULL);
 
     /* RP1 + RP2: independent SYSMEM LOAD_CLEAR passes on RGBA8 + BGRA8_sRGB -> pipelined clear3d */
-    struct m2a_cs cs1 = { rp_words, rp_words, rp_words + 8192u, NULL };
+    struct m2a_cs cs1 = { rp_words, rp_words, rp_words + 8192u, NULL, NULL, NULL };
     struct m2a_render_pass rp1;
     memset(&rp1, 0, sizeof(rp1));
     rp1.width = 256u; rp1.height = 256u; rp1.color_count = 1u;
@@ -7707,7 +7741,7 @@ static void test_r41_clear3d_pipelined_and_fallbacks(void) {
     M2A_ASSERT(a7xx_render_pass_end_with_stats(enc, &st) == M2A_OK);
     M2A_ASSERT(st.used_clear3d);
 
-    struct m2a_cs cs2 = { rp_words, rp_words, rp_words + 8192u, NULL };
+    struct m2a_cs cs2 = { rp_words, rp_words, rp_words + 8192u, NULL, NULL, NULL };
     struct m2a_render_pass rp2 = rp1;
     rp2.colors[0].bo = bo2; rp2.colors[0].layout = &l_srgb;
     rp2.colors[0].format = M2A_FMT_BGRA8_SRGB;
@@ -7724,7 +7758,7 @@ static void test_r41_clear3d_pipelined_and_fallbacks(void) {
     M2A_ASSERT_EQ_U64(count_pkt7_op(rp_words, dw2, M2A_CP_DRAW_INDX_OFFSET), 1ULL);
 
     /* Non-eligible fallbacks must keep 2D CP_BLIT clear */
-    struct m2a_cs cs_fb = { rp_words, rp_words, rp_words + 8192u, NULL };
+    struct m2a_cs cs_fb = { rp_words, rp_words, rp_words + 8192u, NULL, NULL, NULL };
     struct m2a_render_pass rp_a8 = rp1;
     rp_a8.colors[0].bo = bo3; rp_a8.colors[0].layout = &l_a8;
     rp_a8.colors[0].format = M2A_FMT_A8_UNORM;
@@ -8130,7 +8164,7 @@ static void test_r75_gmem_unaligned_dont_care_edge_tiles_only(void) {
         struct m2a_cmdbuf *cb_pm4 = NULL;
         M2A_ASSERT(m2a_cmdbuf_begin(q, &cb_pm4) == M2A_OK);
         memset(ib_words, 0, 65536u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
 
         struct a7xx_render_encoder *enc = NULL;
@@ -8205,7 +8239,7 @@ static void test_r75_gmem_unaligned_dont_care_edge_tiles_only(void) {
         struct m2a_cmdbuf *cb = NULL;
         M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
         memset(ib_words, 0, 65536u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL, NULL, NULL};
         struct m2a_render_pass rp;
         memset(&rp, 0, sizeof(rp));
         rp.width = 100u; rp.height = 50u; rp.color_count = 1u;
@@ -8328,7 +8362,7 @@ static void test_r77_gmem_deferred_end_wfi_and_vsc_guard(void) {
     M2A_ASSERT(w1 && w2 && w3 && w4);
 
     /* RP1: hw_bin GMEM writing bo_a -> ends with VGT_CCU_RESOLVE_CLEAN only (0 end WFI / WAIT_MEM_WRITES). */
-    struct m2a_cs cs1 = {w1, w1, w1 + 32768u, NULL};
+    struct m2a_cs cs1 = {w1, w1, w1 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp;
     memset(&rp, 0, sizeof(rp));
     rp.width = 512u; rp.height = 512u; rp.color_count = 1u;
@@ -8358,7 +8392,7 @@ static void test_r77_gmem_deferred_end_wfi_and_vsc_guard(void) {
     M2A_ASSERT_EQ_U64(count_pkt7_op(w1, dw1, M2A_CP_WAIT_MEM_WRITES), 1ULL);
 
     /* RP2: independent hw_bin GMEM writing bo_b -> VSC guard emits 1 WFI before CP_SET_PSEUDO_REG. */
-    struct m2a_cs cs2 = {w2, w2, w2 + 32768u, NULL};
+    struct m2a_cs cs2 = {w2, w2, w2 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp2 = rp;
     rp2.colors[0].bo = bo_b;
     rp2.cs = &cs2;
@@ -8379,7 +8413,7 @@ static void test_r77_gmem_deferred_end_wfi_and_vsc_guard(void) {
 
     /* RP3: independent SYSMEM writing fresh bo_c -> drains GMEM RB_BLIT resolve (1 WFI) and
      * piggybacks CACHE_INVALIDATE7 onto that mandatory WFI (0 WAIT_MEM_WRITES). */
-    struct m2a_cs cs3 = {w3, w3, w3 + 32768u, NULL};
+    struct m2a_cs cs3 = {w3, w3, w3 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp3 = rp;
     rp3.colors[0].bo = bo_c;
     rp3.colors[0].load_op = A7XX_LOAD_DONT_CARE;
@@ -8404,7 +8438,7 @@ static void test_r77_gmem_deferred_end_wfi_and_vsc_guard(void) {
     M2A_ASSERT_EQ_U64(count_pkt7_op(w3, dw3, M2A_CP_WAIT_MEM_WRITES), 0ULL);
 
     /* RP4: pipelined SYSMEM reusing bo_a (written by GMEM RP1) -> RP3 already invalidated CCU + UCHE! */
-    struct m2a_cs cs4 = {w4, w4, w4 + 32768u, NULL};
+    struct m2a_cs cs4 = {w4, w4, w4 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp4 = rp3;
     rp4.colors[0].bo = bo_a;
     rp4.colors[0].load_op = A7XX_LOAD_LOAD;
@@ -8571,7 +8605,7 @@ static void test_t6_2584x4056_and_1800x2880_multirt_gmem_pruning_and_hazards(voi
         struct m2a_cmdbuf *cb = NULL;
         M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
         memset(ib_words, 0, 65536u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
         struct a7xx_render_encoder *enc = NULL;
         M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
@@ -8731,7 +8765,7 @@ static void test_t6_2584x4056_and_1800x2880_multirt_gmem_pruning_and_hazards(voi
         /* RP2: reuses rt_lg0_bo + ds_lg_bo with LOAD_CLEAR + STORE_STORE, and binds a dirty VB. */
         m2a_flush_record_write(fst, vb_bo, M2A_FLUSH_UCHE | M2A_INVAL_UCHE);
         memset(ib_words, 0, 65536u * sizeof(uint32_t));
-        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL};
+        struct m2a_cs ext_cs = {ib_words, ib_words, ib_words + 65536u, NULL, NULL, NULL};
         rp.cs = &ext_cs;
         M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
         a7xx_render_bind_pipeline(enc, &pipe_w0);
@@ -8756,7 +8790,7 @@ static void test_t6_2584x4056_and_1800x2880_multirt_gmem_pruning_and_hazards(voi
 
         /* RP3: reuses rt_lg0_bo + ds_lg_bo with LOAD_CLEAR + STORE_STORE and NO dirty VB -> 0 CACHE_INVALIDATE7. */
         memset(ib_words, 0, 65536u * sizeof(uint32_t));
-        struct m2a_cs ext_cs3 = {ib_words, ib_words, ib_words + 65536u, NULL};
+        struct m2a_cs ext_cs3 = {ib_words, ib_words, ib_words + 65536u, NULL, NULL, NULL};
         rp.cs = &ext_cs3;
         M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
         a7xx_render_bind_pipeline(enc, &pipe_w0);
@@ -8816,6 +8850,7 @@ void run_a7xx_gmem_tests(void) {
     M2A_RUN_TEST(test_p3_bo_pool_lru_and_large_best_fit);
     M2A_RUN_TEST(test_p3_deferred_sysmem_demotion_and_oob);
     M2A_RUN_TEST(test_p5vis3_war_barrier_and_rgb10a2_2d_ifmt);
+    M2A_RUN_TEST(test_a840_gmem_fbfetch_overlap);
     M2A_RUN_TEST(test_linear_rgba16f_pitch_wrap_forces_sysmem);
     M2A_RUN_TEST(test_p5e_fbfetch_mrt_mask_per_mrt_barriers);
     M2A_RUN_TEST(test_p5g_auto_hw_binning_with_dead_memless_pruning_and_cached_vsc);

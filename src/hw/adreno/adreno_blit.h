@@ -1,7 +1,7 @@
 #ifndef M2A_A7XX_BLIT_H
 #define M2A_A7XX_BLIT_H
 
-#include "hw/a7xx/a7xx_texture.h"
+#include "hw/adreno/adreno_texture.h"
 
 #ifdef __cplusplus
 extern "C" {

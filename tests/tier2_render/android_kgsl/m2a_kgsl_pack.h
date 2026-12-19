@@ -11,6 +11,8 @@ int m2a_kgsl_run_pack(struct m2a_device *dev, void *kgsl,
                       const char *pack_path, const char *out_path,
                       int verbose);
 
+int m2a_kgsl_run_tiled_self_test(struct m2a_device *dev);
+
 #ifdef __cplusplus
 }
 #endif

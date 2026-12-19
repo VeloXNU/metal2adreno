@@ -2,7 +2,7 @@
 #ifndef M2A_SHADERS_GEN_H
 #define M2A_SHADERS_GEN_H
 
-#include "hw/a7xx/a7xx_pipeline.h"
+#include "hw/adreno/adreno_pipeline.h"
 #include <string.h>
 
 static const uint32_t vs_pos_col_bin[32] = {

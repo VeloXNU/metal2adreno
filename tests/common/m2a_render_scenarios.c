@@ -1,7 +1,7 @@
 #include "m2a_scenario_runner.h"
 #include "m2a_a750_shaders.h"
 #include "m2a_pixel_diff.h"
-#include "hw/a7xx/a7xx_render.h"
+#include "hw/adreno/adreno_render.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -98,13 +98,14 @@ static m2a_status_t env_init(struct render_env *env, struct m2a_device *dev) {
     memset(env->ts_map, 0, 64u);
     m2a_bo_sync_cache(env->ts_bo, 0ULL, 64ULL, M2A_CACHE_CLEAN);
 
-    /* Emit static A7xx HW init once on the render queue. */
+    /* Emit static HW init once on the render queue (dispatch Gen7 vs Gen8 via chip). */
+    const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
     struct m2a_bo *init_bo = NULL;
     struct m2a_cmdbuf *init_cb = NULL;
     if (m2a_bo_alloc(dev, 4096ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &init_bo) == M2A_OK) {
         struct m2a_cs ics;
         if (m2a_cs_init(&ics, init_bo) == M2A_OK && m2a_cmdbuf_begin(env->q, &init_cb) == M2A_OK) {
-            m2a_a7xx_hw_ops()->emit_init_hw(&ics, m2a_device_chip_info(dev));
+            m2a_hw_ops_for_chip(chip)->emit_init_hw(&ics, chip);
             m2a_bo_sync_cache(init_bo, 0ULL, (uint64_t)m2a_cs_dwords(&ics) * 4ULL, M2A_CACHE_CLEAN);
             (void)m2a_cmdbuf_add_ib(init_cb, init_bo, m2a_cs_dwords(&ics));
             uint64_t ep = 0ULL;
@@ -624,12 +625,16 @@ static m2a_status_t run_c03(struct render_env *env, struct m2a_scenario_result *
     struct a7xx_tex_view_desc tv = {.layout = &src_l, .base_iova = src_bo->iova, .mip_count = 1u, .layer_count = 1u};
     (void)a7xx_pack_tex_const64(tconst, &tv);
 
+    const struct m2a_chip_info *chip = m2a_device_chip_info(env->dev);
+    const struct adreno_gen_ops *gen = adreno_gen_ops_for_chip(chip);
     struct a7xx_sampler_desc sd0 = {.mag_filter = A7XX_TEX_FILTER_NEAREST, .min_filter = A7XX_TEX_FILTER_NEAREST,
                                     .mip_filter = A7XX_MIPFILTER_NONE, .wrap_s = A7XX_TEX_WRAP_REPEAT,
-                                    .wrap_t = A7XX_TEX_WRAP_REPEAT, .wrap_r = A7XX_TEX_WRAP_REPEAT};
+                                    .wrap_t = A7XX_TEX_WRAP_REPEAT, .wrap_r = A7XX_TEX_WRAP_REPEAT,
+                                    .gen = gen};
     struct a7xx_sampler_desc sd1 = {.mag_filter = A7XX_TEX_FILTER_LINEAR, .min_filter = A7XX_TEX_FILTER_LINEAR,
                                     .mip_filter = A7XX_MIPFILTER_NONE, .wrap_s = A7XX_TEX_WRAP_CLAMP_TO_EDGE,
-                                    .wrap_t = A7XX_TEX_WRAP_CLAMP_TO_EDGE, .wrap_r = A7XX_TEX_WRAP_CLAMP_TO_EDGE};
+                                    .wrap_t = A7XX_TEX_WRAP_CLAMP_TO_EDGE, .wrap_r = A7XX_TEX_WRAP_CLAMP_TO_EDGE,
+                                    .gen = gen};
     a7xx_pack_tex_samp16(samp0, &sd0);
     a7xx_pack_tex_samp16(samp1, &sd1);
 
@@ -1242,10 +1247,12 @@ static m2a_status_t run_c08(struct render_env *env, struct m2a_scenario_result *
     uint32_t tconst[16], samp[4];
     struct a7xx_tex_view_desc tv = {.layout = &src_l, .base_iova = src_bo->iova, .mip_count = 3u, .layer_count = 1u};
     (void)a7xx_pack_tex_const64(tconst, &tv);
+    const struct m2a_chip_info *chip = m2a_device_chip_info(env->dev);
     struct a7xx_sampler_desc sd = {.mag_filter = A7XX_TEX_FILTER_NEAREST, .min_filter = A7XX_TEX_FILTER_NEAREST,
                                    .mip_filter = A7XX_MIPFILTER_NEAREST, .wrap_s = A7XX_TEX_WRAP_CLAMP_TO_EDGE,
                                    .wrap_t = A7XX_TEX_WRAP_CLAMP_TO_EDGE, .wrap_r = A7XX_TEX_WRAP_CLAMP_TO_EDGE,
-                                   .max_lod = 3.0f};
+                                   .max_lod = 3.0f,
+                                   .gen = adreno_gen_ops_for_chip(chip)};
     a7xx_pack_tex_samp16(samp, &sd);
 
     struct m2a_bo *td_bo = NULL, *sd_bo = NULL, *vb = NULL;
@@ -1721,11 +1728,13 @@ static m2a_status_t run_c09(struct render_env *env, struct m2a_scenario_result *
     struct m2a_bo *vb = NULL;
     upload_new_bo(env->dev, sizeof(quad), M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, quad, &vb);
 
+    const struct m2a_chip_info *chip = m2a_device_chip_info(env->dev);
     uint32_t samp_dw[4];
     struct a7xx_sampler_desc sd = {
         A7XX_TEX_FILTER_LINEAR, A7XX_TEX_FILTER_LINEAR, A7XX_MIPFILTER_NEAREST,
         A7XX_TEX_WRAP_CLAMP_TO_EDGE, A7XX_TEX_WRAP_CLAMP_TO_EDGE, A7XX_TEX_WRAP_CLAMP_TO_EDGE,
-        0u, 0.0f, 0.0f, 0.0f, false, A7XX_CMP_ALWAYS, false, 0u
+        0u, 0.0f, 0.0f, 0.0f, false, A7XX_CMP_ALWAYS, false, 0u,
+        adreno_gen_ops_for_chip(chip)
     };
     a7xx_pack_tex_samp16(samp_dw, &sd);
     struct m2a_bo *sd_bo = NULL;
@@ -2066,15 +2075,17 @@ static m2a_status_t run_c12(struct render_env *env, struct m2a_scenario_result *
     memcpy(htex + (size_t)slot_texB * 64u, tcB, 64u);
     m2a_bo_sync_cache(heap_tex_bo, 0ULL, 1024ULL, M2A_CACHE_CLEAN);
 
+    const struct m2a_chip_info *chip = m2a_device_chip_info(env->dev);
+    const struct adreno_gen_ops *gen = adreno_gen_ops_for_chip(chip);
     struct a7xx_sampler_desc sdA = {
         A7XX_TEX_FILTER_NEAREST, A7XX_TEX_FILTER_NEAREST, A7XX_MIPFILTER_NEAREST,
         A7XX_TEX_WRAP_CLAMP_TO_EDGE, A7XX_TEX_WRAP_CLAMP_TO_EDGE, A7XX_TEX_WRAP_CLAMP_TO_EDGE,
-        0u, 0.0f, 0.0f, 0.0f, false, A7XX_CMP_ALWAYS, false, 0u
+        0u, 0.0f, 0.0f, 0.0f, false, A7XX_CMP_ALWAYS, false, 0u, gen
     };
     struct a7xx_sampler_desc sdB = {
         A7XX_TEX_FILTER_LINEAR, A7XX_TEX_FILTER_LINEAR, A7XX_MIPFILTER_NEAREST,
         A7XX_TEX_WRAP_REPEAT, A7XX_TEX_WRAP_REPEAT, A7XX_TEX_WRAP_REPEAT,
-        0u, 0.0f, 0.0f, 0.0f, false, A7XX_CMP_ALWAYS, false, 0u
+        0u, 0.0f, 0.0f, 0.0f, false, A7XX_CMP_ALWAYS, false, 0u, gen
     };
     a7xx_pack_tex_samp16(spA, &sdA);
     a7xx_pack_tex_samp16(spB, &sdB);

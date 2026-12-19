@@ -1329,6 +1329,12 @@ static int32_t apple_service_matching_open(void *uctx, const char *service_name,
 #endif
     io_service_t svc = IOServiceGetMatchingService(main_port, matching);
     if (svc == IO_OBJECT_NULL) {
+        CFMutableDictionaryRef by_name = IOServiceNameMatching(service_name);
+        if (by_name) {
+            svc = IOServiceGetMatchingService(main_port, by_name);
+        }
+    }
+    if (svc == IO_OBJECT_NULL) {
         return -2;
     }
     io_connect_t conn = IO_OBJECT_NULL;
@@ -1882,6 +1888,9 @@ static uint32_t ios_v2_derive_gpu_id(uint32_t chip_id) {
     if (chip_id == 0x43051401u || (chip_id >> 24u) == 0x43u) {
         return 750u;
     }
+    if ((chip_id >> 16u) == 0x4405u) {
+        return 840u;
+    }
     if ((chip_id >> 24u) == 0x44u) {
         return 830u;
     }
@@ -2131,7 +2140,8 @@ static m2a_status_t ios_bo_vma_map(void *vctx, struct m2a_bo *bo, uint64_t bo_of
         memset(&req, 0, sizeof(req));
         req.handle = bo->handle;
         req.iova = iova;
-        req.permissions = 1u | ((prot_flags & M2A_PROT_WRITE) ? 2u : 0u);
+        bool map_ro = ((bo->flags & M2A_BO_IMMUTABLE_RO) != 0u);
+        req.permissions = 1u | ((!map_ro && (prot_flags & M2A_PROT_WRITE)) ? 2u : 0u);
         req.writeback = 0u;
         req.shareability = 2u;
         struct m2a_ios_v2_abi_bo_map_out resp = { .iova = 0u };
@@ -2747,6 +2757,11 @@ static m2a_status_t ios_submit_v2(struct m2a_ios_ctx *ctx, uint64_t qid,
     }
 
     struct m2a_ios_v2_abi_submit_out resp = { .fence = 0u };
+#if defined(__aarch64__)
+    /* Publish WC IBs and descriptors once per submission, including inline commits. */
+    if (ctx->caps.gpu_id >= 800u)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
     int32_t kr = v2_call(ctx, M2A_IOS_V2_SEL_SUBMIT, &req, sizeof(req), &resp, sizeof(resp));
     if (kr != 0 || resp.fence == 0u) {
         return M2A_ERR_GPU_FAULT;
@@ -3312,19 +3327,32 @@ static bool ios_open_service_with_fallback(struct m2a_ios_ctx *ctx, bool use_moc
     if (ctx->service_explicit || use_mock) {
         return false;
     }
-    static const char *const k_fallback_services[] = {
-        "IOAcceleratorES",
-        "M2AAdrenoDriver",
+    static const struct {
+        const char *name;
+        uint32_t    open_type;
+        uint32_t    tunnel_magic;
+    } k_fallback_services[] = {
+        { "NativeAdrenoGpu",  0x4147u, 0x4e544e4cu },
+        { "IOAcceleratorES",  0u,      0u          },
+        { "M2AAdrenoDriver",  0u,      0u          },
     };
     for (size_t i = 0u; i < M2A_ARRAY_SIZE(k_fallback_services); i++) {
-        if (strcmp(ctx->service_name, k_fallback_services[i]) == 0) {
+        const char *svc_name = k_fallback_services[i].name;
+        uint32_t try_open = (k_fallback_services[i].open_type != 0u)
+                                ? k_fallback_services[i].open_type
+                                : ctx->open_type;
+        if (strcmp(ctx->service_name, svc_name) == 0 && try_open == ctx->open_type) {
             continue;
         }
         uint64_t conn = 0u;
-        if (ctx->vt->service_matching_open(ctx->vt_ctx, k_fallback_services[i],
-                                           ctx->open_type, &conn) == 0 &&
+        if (ctx->vt->service_matching_open(ctx->vt_ctx, svc_name,
+                                           try_open, &conn) == 0 &&
             conn != 0u) {
-            snprintf(ctx->service_name, sizeof(ctx->service_name), "%s", k_fallback_services[i]);
+            snprintf(ctx->service_name, sizeof(ctx->service_name), "%s", svc_name);
+            ctx->open_type = try_open;
+            if (ctx->tunnel_magic == 0u && k_fallback_services[i].tunnel_magic != 0u) {
+                ctx->tunnel_magic = k_fallback_services[i].tunnel_magic;
+            }
             ctx->conn = conn;
             return true;
         }

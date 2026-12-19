@@ -29,7 +29,7 @@ target_link_libraries(Metal2Adreno
     PRIVATE
         m2a_core
         m2a_hw_common
-        m2a_hw_a7xx
+        m2a_hw_dispatch
         m2a_transport_ios
         "-framework Metal"
         "-framework Foundation"

@@ -576,6 +576,10 @@ struct m2a_prof_ts_agg {
     struct m2a_prof_rp_meta max_cb_g8_meta[6];
     uint32_t               max_cb_sm_draws[2];
     uint32_t               max_cb_sm_rp_us[2];
+    uint32_t               max_cb_sm_w[2];
+    uint32_t               max_cb_sm_h[2];
+    uint32_t               max_cb_sm_flushes[2];
+    struct m2a_prof_rp_meta max_cb_sm_meta[2];
     uint32_t               g24_max_rp_us;
     uint32_t               g24_max_rp_draws;
     struct m2a_prof_rp_meta g24_max_rp_meta;
@@ -729,6 +733,15 @@ bool         m2a_prof_ts_global_snapshot_and_format_v3(char *rp_out, size_t rp_c
                                                         char *cb_g8_out, size_t cb_g8_cap,
                                                         char *g24_meta_out, size_t g24_meta_cap,
                                                         char *g8_meta_out, size_t g8_meta_cap);
+bool         m2a_prof_ts_global_snapshot_and_format_v4(char *rp_out, size_t rp_cap,
+                                                        char *g24_out, size_t g24_cap,
+                                                        char *g8_out, size_t g8_cap,
+                                                        char *split_out, size_t split_cap,
+                                                        char *cb_g24_out, size_t cb_g24_cap,
+                                                        char *cb_g8_out, size_t cb_g8_cap,
+                                                        char *g24_meta_out, size_t g24_meta_cap,
+                                                        char *g8_meta_out, size_t g8_meta_cap,
+                                                        char *cb_sm_out, size_t cb_sm_cap);
 
 void         a7xx_emit_prof_timestamp_no_wfi(struct m2a_cs *cs, uint64_t dst_iova);
 void         a7xx_prof_emit_cb_start(struct m2a_cmdbuf *cb);

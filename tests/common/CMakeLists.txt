@@ -13,7 +13,7 @@ target_include_directories(m2a_test_common
 target_link_libraries(m2a_test_common
     PUBLIC
         m2a_core
-        m2a_hw_a7xx
+        m2a_hw_dispatch
         m
 )
 m2a_apply_c11_flags(m2a_test_common)

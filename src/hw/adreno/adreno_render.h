@@ -1,9 +1,9 @@
 #ifndef M2A_A7XX_RENDER_H
 #define M2A_A7XX_RENDER_H
 
-#include "hw/a7xx/a7xx_blit.h"
-#include "hw/a7xx/a7xx_gmem.h"
-#include "hw/a7xx/a7xx_pipeline.h"
+#include "hw/adreno/adreno_blit.h"
+#include "hw/adreno/adreno_gmem.h"
+#include "hw/adreno/adreno_pipeline.h"
 
 #ifdef __cplusplus
 extern "C" {

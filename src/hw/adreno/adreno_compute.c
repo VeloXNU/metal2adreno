@@ -1,4 +1,4 @@
-#include "hw/a7xx/a7xx_bindless.h"
+#include "hw/adreno/adreno_bindless.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +58,12 @@ static void emit_compute_packets(struct m2a_cs *cs,
 
     uint32_t full_regs = disp->full_regs ? disp->full_regs : 1u;
     uint32_t half_regs = disp->half_regs;
-    uint32_t thrsz = disp->double_threadsize ? M2A_A7XX_THREAD128 : M2A_A7XX_THREAD64;
+    /* Turnip tu_shader.cc:2309 / tu_cmd_buffer.cc:10236: A8xx (supports_double_threadsize=False)
+     * always programs THREAD128 in SP_CS_CNTL_0, SP_CS_WGE_CNTL, and SP_CS_WIE_CNTL_1. */
+    const struct adreno_gen_ops *gen = adreno_cs_gen(cs);
+    uint32_t thrsz = (gen->caps.force_thread128_compute || disp->double_threadsize)
+                         ? M2A_A7XX_THREAD128
+                         : M2A_A7XX_THREAD64;
     uint32_t instrlen = (disp->shader_bytes + 127u) / 128u;
     if (instrlen == 0u) {
         instrlen = 1u;
@@ -91,9 +96,7 @@ static void emit_compute_packets(struct m2a_cs *cs,
 
     a7xx_emit_set_marker(cs, M2A_A7XX_RM_COMPUTE);
 
-    uint32_t inval_cmd = (1u << 5) | /* CS_STATE */
-                         (1u << 6);  /* CS_IBO */
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_INVALIDATE_CMD, inval_cmd);
+    gen->emit_cs_inval_state(cs);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_MODE_CONTROL, 0x5u);
     if (border_color_iova != 0ULL) {
         a7xx_hw_emit_border_color_base(cs, border_color_iova);
@@ -208,8 +211,7 @@ static void emit_compute_packets(struct m2a_cs *cs,
 
     a7xx_emit_cs_bindless_bases(cs, set_iova, active_sets);
     if (active_sets != 0u) {
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_INVALIDATE_CMD,
-                           (active_sets & 0xffu) << 9);
+        gen->emit_cs_bindless_inval(cs, active_sets);
     }
 
     uint32_t nd0 = 3u |

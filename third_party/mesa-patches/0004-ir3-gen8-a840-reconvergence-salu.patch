@@ -1,0 +1,160 @@
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -720,6 +720,8 @@ struct ir3_block {
+ 
+    bool reconvergence_point;
+ 
++   bool wave_reconvergence_point;
++
+    bool in_early_preamble;
+ 
+    /* Track instructions which do not write a register but other-
+--- a/src/freedreno/ir3/ir3_reconvergence.c
++++ b/src/freedreno/ir3/ir3_reconvergence.c
+@@ -84,8 +84,8 @@
+    unsigned divergence_count;
+ };
+ 
+-void
+-ir3_calc_reconvergence(struct ir3_shader_variant *so)
++static void
++calc_reconvergence(struct ir3_shader_variant *so, bool wave_pair_divergence)
+ {
+    void *mem_ctx = ralloc_context(NULL);
+ 
+@@ -125,7 +125,8 @@
+       blocks[block->index].first_processed_divergent_pred = UINT_MAX;
+       for (unsigned i = 0; i < ARRAY_SIZE(block->successors); i++) {
+          if (block->successors[i]) {
+-            ir3_block_link_physical(block, block->successors[i]);
++            if (!wave_pair_divergence)
++               ir3_block_link_physical(block, block->successors[i]);
+ 
+             if (block->successors[i]->index > block->index + 1) {
+                edges[edge] = (struct logical_edge) {
+@@ -154,7 +155,7 @@
+ 
+                uinterval_tree_insert(&backward_edges, &edges[edge++].node);
+             }
+-         } else {
++         } else if (!wave_pair_divergence) {
+             struct ir3_instruction *terminator =
+                ir3_block_get_terminator(block);
+ 
+@@ -208,7 +209,7 @@
+       if (terminator->opc == OPC_PREDT || terminator->opc == OPC_PREDF)
+          continue;
+       if (block->successors[0] && block->successors[1] &&
+-          block->divergent_condition) {
++          (block->divergent_condition || wave_pair_divergence)) {
+          struct ir3_block *reconv_points[2];
+          unsigned num_reconv_points;
+          struct ir3_instruction *prev_instr = NULL;
+@@ -314,7 +315,7 @@
+             u_worklist_push_tail(&worklist, edge->end_block, index);
+          }
+ 
+-         if (!prev || prev->start_block != edge->start_block) {
++         if ((!prev || prev->start_block != edge->start_block) && !wave_pair_divergence) {
+             /* We should only process this edge + block combination once, and
+              * we use the fact that edges are sorted by start point to avoid
+              * adding redundant physical edges in case multiple edges have the
+@@ -348,8 +349,10 @@
+       }
+    }
+ 
++   if (so->branchstack)
++      goto out;
++
+    unsigned rc_level = 0;
+-   so->branchstack = 0;
+    foreach_block (block, &so->ir->block_list) {
+       if (block->reconvergence_point)
+          rc_level--;
+@@ -377,6 +380,27 @@
+    }
+    assert(rc_level == 0);
+ 
++out:
+    ralloc_free(mem_ctx);
++}
++
++void
++ir3_calc_reconvergence(struct ir3_shader_variant *so)
++{
++   so->branchstack = 0;
++   foreach_block (block, &so->ir->block_list) {
++      block->wave_reconvergence_point = false;
++   }
++
++   if (so->compiler->branchstack_size >= 512 &&
++       (so->type == MESA_SHADER_COMPUTE || so->type == MESA_SHADER_KERNEL ||
++        so->type == MESA_SHADER_FRAGMENT)) {
++      calc_reconvergence(so, true);
++      foreach_block (block, &so->ir->block_list) {
++         block->wave_reconvergence_point = block->reconvergence_point;
++      }
++   }
++
++   calc_reconvergence(so, false);
+ }
+ 
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1122,7 +1122,7 @@ static void
+ mark_xvergence_points(struct ir3 *ir)
+ {
+    foreach_block (block, &ir->block_list) {
+-      if (block->reconvergence_point)
++      if (block->reconvergence_point || block->wave_reconvergence_point)
+          mark_jp(block);
+    }
+ }
+--- a/src/freedreno/ir3/ir3_cp.c
++++ b/src/freedreno/ir3/ir3_cp.c
+@@ -308,6 +308,15 @@ reg_cp(struct ir3_cp_ctx *ctx, struct ir3_instruction *instr,
+       struct ir3_register *src_reg = src->srcs[0];
+       unsigned new_flags = reg->flags;
+ 
++      if (ctx->shader->compiler->branchstack_size >= 512 &&
++          (instr->opc == OPC_MOV) &&
++          (instr->cat1.dst_type != instr->cat1.src_type) &&
++          (type_size(instr->cat1.dst_type) < type_size(instr->cat1.src_type)) &&
++          !type_float(instr->cat1.dst_type) &&
++          (instr->dsts[0]->flags & IR3_REG_SHARED) &&
++          !(src->srcs[0]->flags & (IR3_REG_SHARED | IR3_REG_CONST)))
++         return false;
++
+       combine_flags(&new_flags, src);
+ 
+       if (ir3_valid_flags(instr, n, new_flags)) {
+--- a/src/freedreno/ir3/ir3_shared_ra.c
++++ b/src/freedreno/ir3/ir3_shared_ra.c
+@@ -784,6 +784,15 @@ can_demote_src(struct ir3_instruction *instr)
+    case OPC_META_COLLECT:
+       return false;
+    case OPC_MOV:
++      if (instr->block->shader->compiler->branchstack_size >= 512) {
++         if ((instr->cat1.dst_type != instr->cat1.src_type) &&
++             (type_size(instr->cat1.dst_type) <
++              type_size(instr->cat1.src_type)) &&
++             !type_float(instr->cat1.dst_type) &&
++             (instr->dsts[0]->flags & IR3_REG_SHARED)) {
++            return false;
++         }
++      }
+       /* non-shared -> shared floating-point conversions and
+        * 8-bit sign extension don't work.
+        */
+--- a/src/freedreno/ir3/ir3_lower_parallelcopy.c
++++ b/src/freedreno/ir3/ir3_lower_parallelcopy.c
+@@ -557,7 +557,8 @@
+              * components of the normal src and its even neighbor and then
+              * unswap afterwords to make it work for everything.
+              */
+-            if ((instr->dsts[0]->flags & IR3_REG_SHARED) &&
++            if (v->compiler->branchstack_size < 512 &&
++                (instr->dsts[0]->flags & IR3_REG_SHARED) &&
+                 (instr->dsts[0]->flags & IR3_REG_HALF) &&
+                 !(instr->srcs[0]->flags & (IR3_REG_SHARED | IR3_REG_IMMED |
+                                            IR3_REG_CONST)) &&

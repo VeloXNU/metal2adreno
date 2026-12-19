@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
     const char *scenario = "all";
     const char *pack_path = NULL;
     const char *out_path = NULL;
+    int self_test_tiled = 0;
     int verbose = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -50,6 +51,8 @@ int main(int argc, char **argv) {
             pack_path = argv[++i];
         } else if (strcmp(argv[i], "--out") == 0 && (i + 1) < argc) {
             out_path = argv[++i];
+        } else if (strcmp(argv[i], "--self-test-tiled") == 0) {
+            self_test_tiled = 1;
         } else if (strcmp(argv[i], "--verbose") == 0) {
             verbose = 1;
         }
@@ -84,6 +87,13 @@ int main(int argc, char **argv) {
            chip->chip_id, chip->gpu_id, (int)chip->gen, chip->gmem_bytes,
            chip->highest_bank_bit, chip->ubwc_version,
            chip->va_start, chip->va_size, chip->kernel_protected_regs ? 1 : 0);
+
+    if (self_test_tiled) {
+        int rc = m2a_kgsl_run_tiled_self_test(dev);
+        m2a_device_destroy(dev);
+        m2a_android_kgsl_destroy(kgsl);
+        return rc;
+    }
 
     if (pack_path) {
         int rc = m2a_kgsl_run_pack(dev, kgsl, pack_path,

@@ -588,6 +588,20 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else
          r = lo ? nir_umin(&c->b, nir_umin(&c->b, a[0], a[1]), a[2])
                 : nir_umax(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") || !strcmp(op, "median3")) {
+      if (is_float) {
+         nir_def *lo = nir_fmin(&c->b, a[0], a[1]);
+         nir_def *hi = nir_fmax(&c->b, a[0], a[1]);
+         r = nir_fmax(&c->b, lo, nir_fmin(&c->b, hi, a[2]));
+      } else if (is_signed) {
+         nir_def *lo = nir_imin(&c->b, a[0], a[1]);
+         nir_def *hi = nir_imax(&c->b, a[0], a[1]);
+         r = nir_imax(&c->b, lo, nir_imin(&c->b, hi, a[2]));
+      } else {
+         nir_def *lo = nir_umin(&c->b, a[0], a[1]);
+         nir_def *hi = nir_umax(&c->b, a[0], a[1]);
+         r = nir_umax(&c->b, lo, nir_umin(&c->b, hi, a[2]));
+      }
    } else if (!strcmp(op, "fast_clamp") || !strcmp(op, "clamp")) {
       if (is_float)
          r = nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]);

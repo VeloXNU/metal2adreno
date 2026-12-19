@@ -1,4 +1,4 @@
-#include "hw/a7xx/a7xx_blit.h"
+#include "hw/adreno/adreno_blit.h"
 
 #include <math.h>
 #include <string.h>
@@ -251,7 +251,8 @@ m2a_status_t a7xx_blit_emit_cs(struct m2a_cs *cs,
             if (flush_st->ccu_mode == 2u) {
                 a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_COLOR, 0u, 0u, 0u);
                 a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_DEPTH, 0u, 0u, 0u);
-                if (flush_st->gpu_busy_no_wfi) {
+                if (flush_st->gpu_busy_no_wfi ||
+                    adreno_cs_gen(cs)->caps.need_wfi_after_gmem_ccu_clean) {
                     a7xx_emit_wait_for_idle(cs);
                     flush_st->gpu_busy_no_wfi = false;
                 }
@@ -260,7 +261,7 @@ m2a_status_t a7xx_blit_emit_cs(struct m2a_cs *cs,
                                    M2A_FLUSH_CCU_COLOR | M2A_FLUSH_CCU_DEPTH |
                                    M2A_INVAL_CCU_COLOR | M2A_INVAL_CCU_DEPTH);
             }
-            a7xx_emit_sysmem_ccu_cntl(cs, op->chip);
+            adreno_emit_sysmem_ccu_cntl(cs, op->chip);
             flush_st->ccu_mode = 1u;
         }
     }
@@ -330,10 +331,9 @@ m2a_status_t a7xx_blit_emit_cs(struct m2a_cs *cs,
 
         uint32_t src_cntl = ((uint32_t)A7XX_TEX_TYPE_2D & 0x7u) << 29;
         if (!op->src_layout && (((aligned_src_iova & 0x3fULL) != 0ULL) || ((src_pitch & 0x3fU) != 0U))) {
-            uint32_t off_texels = (uint32_t)((aligned_src_iova & 0x3fULL) / src_fi->cpp);
-            aligned_src_iova &= ~0x3fULL;
-            src_cntl = ((off_texels & 0x3fu) << 16) |
-                       (((uint32_t)A7XX_TEX_TYPE_IMG_BUFFER & 0x7u) << 29);
+            adreno_cs_gen(cs)->encode_a2d_unaligned_src(aligned_src_iova, src_fi->cpp,
+                                                        (uint32_t)A7XX_TEX_TYPE_IMG_BUFFER,
+                                                        &aligned_src_iova, &src_cntl, NULL);
         }
         m2a_cs_write_reg32(cs, M2A_REG_A7XX_TPL1_2D_SRC_CNTL, src_cntl);
 
@@ -393,17 +393,20 @@ m2a_status_t a7xx_blit_emit_cs(struct m2a_cs *cs,
                                     : 0u;
 
         for (uint32_t row = 0u; row < op->height; row++) {
+            uint32_t row_src_x_off = 0u;
             if (unaligned_src) {
                 uint64_t row_src_va = src_iova +
                                       (uint64_t)(op->src_y + row) * (uint64_t)src_pitch +
                                       (uint64_t)op->src_x * (uint64_t)src_fi->cpp;
-                uint32_t off_texels = (uint32_t)((row_src_va & 0x3fULL) / src_fi->cpp);
-                uint64_t aligned_src_va = row_src_va & ~0x3fULL;
-                uint32_t src_cntl = ((off_texels & 0x3fu) << 16) |
-                                    (((uint32_t)A7XX_TEX_TYPE_IMG_BUFFER & 0x7u) << 29);
+                uint64_t aligned_src_va = row_src_va;
+                uint32_t src_cntl = 0u;
+                adreno_cs_gen(cs)->encode_a2d_unaligned_src(row_src_va, src_fi->cpp,
+                                                            (uint32_t)A7XX_TEX_TYPE_IMG_BUFFER,
+                                                            &aligned_src_va, &src_cntl,
+                                                            &row_src_x_off);
                 m2a_cs_write_reg32(cs, M2A_REG_A7XX_TPL1_2D_SRC_CNTL, src_cntl);
 
-                uint32_t row_src_size = (sw & 0x7fffu) | (1u << 15);
+                uint32_t row_src_size = ((row_src_x_off + sw) & 0x7fffu) | (1u << 15);
                 m2a_cs_pkt4(cs, M2A_REG_A7XX_SP_PS_2D_SRC_INFO, 5u);
                 m2a_cs_emit(cs, row_src_info);
                 m2a_cs_emit(cs, row_src_size);
@@ -449,8 +452,8 @@ m2a_status_t a7xx_blit_emit_cs(struct m2a_cs *cs,
             if (!is_clear) {
                 if (unaligned_src) {
                     m2a_cs_pkt4(cs, M2A_REG_A7XX_GRAS_2D_SRC_TL_X, 4u);
-                    m2a_cs_emit(cs, 0u);
-                    m2a_cs_emit(cs, ((sw - 1u) << 8) & 0x01ffff00u);
+                    m2a_cs_emit(cs, (row_src_x_off << 8) & 0x01ffff00u);
+                    m2a_cs_emit(cs, ((row_src_x_off + sw - 1u) << 8) & 0x01ffff00u);
                     m2a_cs_emit(cs, 0u);
                     m2a_cs_emit(cs, 0u);
                 } else {

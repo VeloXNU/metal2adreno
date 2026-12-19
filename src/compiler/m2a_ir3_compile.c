@@ -49,6 +49,9 @@ _Static_assert((uint32_t)M2A_NIR_FRAG_RESULT_DATA0 == (uint32_t)FRAG_RESULT_DATA
 
 struct m2a_compiler_ctx {
     struct fd_dev_id              dev_id;
+    /* ir3_compiler retains this pointer for its entire lifetime. */
+    struct fd_dev_id              ir3_dev_id;
+    struct fd_dev_info            dev_info_copy;
     const struct fd_dev_info     *dev_info;
     struct ir3_compiler          *compiler;
     struct m2a_lower_a7xx_options lower_opts;
@@ -92,7 +95,24 @@ m2a_compiler_create(uint32_t gpu_id,
 
     ctx->dev_id.gpu_id = gpu_id != 0u ? gpu_id : M2A_DEFAULT_GPU_ID;
     ctx->dev_id.chip_id = chip_id != 0u ? (uint64_t)chip_id : (uint64_t)M2A_DEFAULT_CHIP_ID;
-    ctx->dev_info = fd_dev_info_raw(&ctx->dev_id);
+    ctx->ir3_dev_id = ctx->dev_id;
+    ctx->dev_info = fd_dev_info_raw(&ctx->ir3_dev_id);
+    if (!ctx->dev_info && ctx->dev_id.gpu_id >= 800u) {
+        /* Older Mesa 25.0.7 dev_info table lacks Gen 8 entries; start from A750
+         * and apply Adreno 840 (a8xx_base + a8xx_gen2) props from Mesa freedreno_devices.py. */
+        ctx->ir3_dev_id.gpu_id = M2A_DEFAULT_GPU_ID;
+        ctx->ir3_dev_id.chip_id = (uint64_t)M2A_DEFAULT_CHIP_ID;
+        const struct fd_dev_info *base_info = fd_dev_info_raw(&ctx->ir3_dev_id);
+        if (base_info) {
+            ctx->dev_info_copy = *base_info;
+            ctx->dev_info_copy.a6xx.reg_size_vec4 = 128u;
+            ctx->dev_info_copy.a6xx.has_dp2acc = false;
+            ctx->dev_info_copy.a6xx.supports_double_threadsize = false;
+            ctx->dev_info_copy.a6xx.has_fs_tex_prefetch = false;
+            ctx->dev_info_copy.a6xx.has_early_preamble = false;
+            ctx->dev_info = &ctx->dev_info_copy;
+        }
+    }
     if (!ctx->dev_info) {
         free(ctx);
         return M2A_ERR_UNSUPPORTED;
@@ -138,11 +158,33 @@ m2a_compiler_create(uint32_t gpu_id,
         .shared_push_consts          = false,
     };
 
-    ctx->compiler = ir3_compiler_create(NULL, &ctx->dev_id, ctx->dev_info, &c_opts);
+    ctx->compiler = ir3_compiler_create(NULL, &ctx->ir3_dev_id, ctx->dev_info, &c_opts);
     if (!ctx->compiler) {
         glsl_type_singleton_decref();
         free(ctx);
         return M2A_ERR_UNSUPPORTED;
+    }
+    /* metal2adreno does not emit SP_PS_OUTPUT_CONST_CNTL/MASK; disable alias.rt
+     * so constant fragment outputs are written through normal registers. */
+    ctx->compiler->has_alias_rt = false;
+    if (ctx->dev_id.gpu_id >= 800u) {
+        /* Adreno 840 (a8xx_gen2):
+         * - no FS tex prefetch (freedreno_devices.py)
+         * - lower fquantize2f16 (ir3_compiler.c gen>=8)
+         * - disable early_preamble (keep normal preamble!) because Gen7 ir3_legalize
+         *   omits the Gen8 OPC_SHPE (sy) uGPR barrier before early_preamble ends.
+         * - Upstream Mesa ir3_compiler.c:328 only reduces delay_slots for gen == 7
+         *   (2/5/1); Gen 8 (Adreno 840) requires 3/6. Also set cat3_src2_read = 0
+         *   because Mesa 25.0.7 ir3_delay.c:43 treats all cat3 ops (including sel)
+         *   as reading src2 late when gen >= 7, whereas upstream restricts that to
+         *   mad/madsh only. */
+        ctx->compiler->has_fs_tex_prefetch = false;
+        ctx->compiler->has_early_preamble = false;
+        ctx->compiler->nir_options.lower_fquantize2f16 = true;
+        ctx->compiler->branchstack_size = 512u;
+        ctx->compiler->delay_slots.alu_to_alu = 3u;
+        ctx->compiler->delay_slots.non_alu = 6u;
+        ctx->compiler->delay_slots.cat3_src2_read = 0u;
     }
 
     *out_ctx = ctx;
@@ -268,6 +310,289 @@ lower_half_deriv_cb(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
     nir_def_rewrite_uses(&intr->def, nir_f2f16(b, &d->def));
     nir_instr_remove(&intr->instr);
     return true;
+}
+
+static bool
+is_near_subnormal_fp16_const(const nir_load_const_instr *lc)
+{
+    if (lc->def.bit_size != 16) {
+        return false;
+    }
+    for (unsigned c = 0u; c < lc->def.num_components; c++) {
+        uint16_t mag = lc->value[c].u16 & 0x7fffu;
+        if (mag != 0u && mag < 0x1400u) { /* 0 < |half| < 2^-10 (~0.000977) */
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
+is_fp16_float_alu_op(nir_op op)
+{
+    switch (op) {
+    case nir_op_fadd:
+    case nir_op_fsub:
+    case nir_op_fmul:
+    case nir_op_ffma:
+    case nir_op_fdiv:
+    case nir_op_frcp:
+    case nir_op_fneg:
+    case nir_op_fabs:
+    case nir_op_fmin:
+    case nir_op_fmax:
+    case nir_op_fsat:
+    case nir_op_fsqrt:
+    case nir_op_frsq:
+    case nir_op_fdot2:
+    case nir_op_fdot3:
+    case nir_op_fdot4:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool
+is_fp16_cmp_op(nir_op op)
+{
+    switch (op) {
+    case nir_op_flt:
+    case nir_op_fge:
+    case nir_op_feq:
+    case nir_op_fneu:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool
+is_used_as_fp16_float(const nir_def *def, unsigned depth)
+{
+    if (depth > 3u) {
+        return false;
+    }
+    nir_foreach_use(use, def) {
+        nir_instr *u = nir_src_parent_instr(use);
+        if (u->type != nir_instr_type_alu) {
+            continue;
+        }
+        nir_alu_instr *alu = nir_instr_as_alu(u);
+        if (is_fp16_float_alu_op(alu->op) || is_fp16_cmp_op(alu->op) ||
+            alu->op == nir_op_f2f32) {
+            return true;
+        }
+        if ((alu->op == nir_op_bcsel && use != &alu->src[0].src) ||
+            alu->op == nir_op_mov || alu->op == nir_op_vec2 ||
+            alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
+            if (is_used_as_fp16_float(&alu->def, depth + 1u)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static nir_def *
+swizzle_wide_src(nir_builder *b, nir_def *w, const uint8_t *swiz8, unsigned ncomp)
+{
+    unsigned swiz[NIR_MAX_VEC_COMPONENTS] = {0u};
+    for (unsigned c = 0u; c < ncomp && c < NIR_MAX_VEC_COMPONENTS; c++) {
+        swiz[c] = (unsigned)swiz8[c];
+    }
+    return nir_swizzle(b, w, swiz, ncomp);
+}
+
+/* Promote FP16 near-subnormal constant chains to FP32 so Adreno FTZ cannot flush
+ * intermediate subnormals to 0.0h and invert signs / blow up denominators. */
+static bool
+promote_fp16_subnormal_chains(nir_shader *nir)
+{
+    bool progress = false;
+
+    nir_foreach_function_impl(impl, nir) {
+        bool has_candidate = false;
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type == nir_instr_type_load_const) {
+                    nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+                    if (is_near_subnormal_fp16_const(lc) &&
+                        is_used_as_fp16_float(&lc->def, 0u)) {
+                        has_candidate = true;
+                        break;
+                    }
+                }
+            }
+            if (has_candidate) {
+                break;
+            }
+        }
+        if (!has_candidate) {
+            continue;
+        }
+
+        nir_index_ssa_defs(impl);
+        unsigned nssa = impl->ssa_alloc;
+        if (nssa == 0u) {
+            continue;
+        }
+
+        nir_def **wide = calloc(nssa, sizeof(nir_def *));
+        nir_alu_instr **orig_alu = calloc(nssa, sizeof(nir_alu_instr *));
+        bool *replaced = calloc(nssa, sizeof(bool));
+        if (!wide || !orig_alu || !replaced) {
+            free(wide);
+            free(orig_alu);
+            free(replaced);
+            continue;
+        }
+
+        nir_builder b = nir_builder_create(impl);
+        bool impl_progress = false;
+
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type == nir_instr_type_load_const) {
+                    nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+                    if (lc->def.index < nssa &&
+                        is_near_subnormal_fp16_const(lc) &&
+                        is_used_as_fp16_float(&lc->def, 0u)) {
+                        nir_const_value vals[NIR_MAX_VEC_COMPONENTS];
+                        memset(vals, 0, sizeof(vals));
+                        for (unsigned c = 0u; c < lc->def.num_components; c++) {
+                            vals[c].f32 = (float)nir_const_value_as_float(lc->value[c], 16u);
+                        }
+                        b.cursor = nir_before_instr(instr);
+                        wide[lc->def.index] = nir_build_imm(&b, lc->def.num_components, 32u, vals);
+                        impl_progress = true;
+                    }
+                    continue;
+                }
+                if (instr->type != nir_instr_type_alu) {
+                    continue;
+                }
+                nir_alu_instr *alu = nir_instr_as_alu(instr);
+                if (alu->def.index >= nssa) {
+                    continue;
+                }
+                unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
+                bool any_wide = false;
+                for (unsigned i = 0u; i < num_srcs; i++) {
+                    if (alu->op == nir_op_bcsel && i == 0u) {
+                        continue;
+                    }
+                    unsigned sidx = alu->src[i].src.ssa->index;
+                    if (sidx < nssa && wide[sidx] != NULL) {
+                        any_wide = true;
+                        break;
+                    }
+                }
+                if (!any_wide) {
+                    continue;
+                }
+
+                if (alu->op == nir_op_f2f32) {
+                    nir_def *w = wide[alu->src[0].src.ssa->index];
+                    b.cursor = nir_before_instr(instr);
+                    nir_def *sw = swizzle_wide_src(&b, w, alu->src[0].swizzle,
+                                                   alu->def.num_components);
+                    nir_def_rewrite_uses(&alu->def, sw);
+                    replaced[alu->def.index] = true;
+                    impl_progress = true;
+                } else if (is_fp16_cmp_op(alu->op)) {
+                    nir_def *srcs32[NIR_MAX_VEC_COMPONENTS] = {NULL};
+                    for (unsigned i = 0u; i < num_srcs; i++) {
+                        unsigned sidx = alu->src[i].src.ssa->index;
+                        unsigned ncomp = nir_ssa_alu_instr_src_components(alu, i);
+                        b.cursor = nir_before_instr(instr);
+                        if (sidx < nssa && wide[sidx] != NULL) {
+                            srcs32[i] = swizzle_wide_src(&b, wide[sidx],
+                                                         alu->src[i].swizzle, ncomp);
+                        } else {
+                            srcs32[i] = nir_f2f32(&b, nir_ssa_for_alu_src(&b, alu, i));
+                        }
+                    }
+                    b.cursor = nir_before_instr(instr);
+                    bool prev_exact = b.exact;
+                    b.exact = alu->exact;
+                    nir_def *cmp32 = nir_build_alu_src_arr(&b, alu->op, srcs32);
+                    b.exact = prev_exact;
+                    nir_def_rewrite_uses(&alu->def, cmp32);
+                    replaced[alu->def.index] = true;
+                    impl_progress = true;
+                } else if (alu->def.bit_size == 16u &&
+                           (is_fp16_float_alu_op(alu->op) ||
+                            alu->op == nir_op_bcsel ||
+                            alu->op == nir_op_mov ||
+                            alu->op == nir_op_vec2 ||
+                            alu->op == nir_op_vec3 ||
+                            alu->op == nir_op_vec4)) {
+                    nir_def *srcs32[NIR_MAX_VEC_COMPONENTS] = {NULL};
+                    for (unsigned i = 0u; i < num_srcs; i++) {
+                        b.cursor = nir_before_instr(instr);
+                        if (alu->op == nir_op_bcsel && i == 0u) {
+                            srcs32[0] = nir_ssa_for_alu_src(&b, alu, 0u);
+                            continue;
+                        }
+                        unsigned sidx = alu->src[i].src.ssa->index;
+                        unsigned ncomp = nir_ssa_alu_instr_src_components(alu, i);
+                        if (sidx < nssa && wide[sidx] != NULL) {
+                            srcs32[i] = swizzle_wide_src(&b, wide[sidx],
+                                                         alu->src[i].swizzle, ncomp);
+                        } else {
+                            srcs32[i] = nir_f2f32(&b, nir_ssa_for_alu_src(&b, alu, i));
+                        }
+                    }
+                    b.cursor = nir_before_instr(instr);
+                    bool prev_exact = b.exact;
+                    b.exact = alu->exact;
+                    nir_def *w32 = nir_build_alu_src_arr(&b, alu->op, srcs32);
+                    b.exact = prev_exact;
+                    wide[alu->def.index] = w32;
+                    orig_alu[alu->def.index] = alu;
+                    replaced[alu->def.index] = true;
+                    impl_progress = true;
+                }
+            }
+        }
+
+        if (impl_progress) {
+            for (unsigned idx = 0u; idx < nssa; idx++) {
+                if (!orig_alu[idx] || !wide[idx]) {
+                    continue;
+                }
+                nir_def *orig_def = &orig_alu[idx]->def;
+                nir_def *narrow16 = NULL;
+                nir_foreach_use_safe(use, orig_def) {
+                    nir_instr *parent = nir_src_parent_instr(use);
+                    if (parent->type == nir_instr_type_alu) {
+                        nir_alu_instr *palu = nir_instr_as_alu(parent);
+                        if (palu->def.index < nssa && replaced[palu->def.index]) {
+                            continue;
+                        }
+                    }
+                    if (!narrow16) {
+                        b.cursor = nir_after_instr(wide[idx]->parent_instr);
+                        narrow16 = nir_f2f16(&b, wide[idx]);
+                    }
+                    nir_src_rewrite(use, narrow16);
+                }
+            }
+            nir_metadata_preserve(impl, nir_metadata_control_flow);
+            progress = true;
+        }
+
+        free(wide);
+        free(orig_alu);
+        free(replaced);
+    }
+
+    if (progress) {
+        (void)nir_opt_dce(nir);
+        nir_validate_shader(nir, "promote_fp16_subnormal_chains");
+    }
+    return progress;
 }
 
 static bool
@@ -743,6 +1068,7 @@ compile_variant_internal(struct m2a_compiler_ctx *ctx,
         set_err(err_buf, err_cap, "shader exceeds pre-finalize ir3 spill matrix budget");
         return M2A_ERR_UNSUPPORTED;
     }
+    (void)promote_fp16_subnormal_chains(nir);
     ir3_finalize_nir(ctx->compiler, &s_opts.nir_options, nir);
 
     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -822,6 +1148,26 @@ compile_variant_internal(struct m2a_compiler_ctx *ctx,
         }
         set_err(err_buf, err_cap, "ir3_shader_assemble failed");
         return M2A_ERR_UNSUPPORTED;
+    }
+    if (ctx->dev_id.gpu_id >= 800u) {
+        /* Upstream Mesa ir3-cat6.xml ("ir3: Fix gen8 ldc encoding"):
+         * On Gen8 (gpu_id >= 800), bit 21 of #cat6-ldc-common (ldc / ldc.k) is SP
+         * (1 = full 32-bit GPR SRC1, 0 = half 16-bit hr[SRC1]). */
+        uint32_t instr_cnt = v->info.size / 8u;
+        for (uint32_t i = 0u; i < instr_cnt; i++) {
+            uint64_t q = (uint64_t)assembled[i * 2u] |
+                         ((uint64_t)assembled[i * 2u + 1u] << 32);
+            if (((q >> 61) & 0x7ULL) == 6ULL &&
+                ((q >> 54) & 0x1fULL) == 0ULL &&
+                ((q >> 52) & 0x2ULL) == 2ULL &&
+                ((q >> 49) & 0x3ULL) == 3ULL &&
+                ((q >> 40) & 0x1ULL) == 0ULL &&
+                ((q >> 22) & 0x1ULL) == 1ULL &&
+                ((q >> 14) & 0x3fULL) == 0x1eULL &&
+                ((q >> 4) & 0x3ULL) == 0ULL) {
+                assembled[i * 2u] |= (1u << 21);
+            }
+        }
     }
     v->bin = assembled;
     *out_variant = v;

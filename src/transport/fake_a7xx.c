@@ -1,6 +1,7 @@
 #include "m2a/m2a_transport.h"
 #include "hw/common/m2a_cs.h"
 #include "hw/a7xx/a7xx_regs.gen.h"
+#include "hw/a8xx/a8xx_regs.gen.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -331,7 +332,14 @@ static bool check_reg_write_effects(struct fake_a750_ctx *ctx,
         }
     }
 
-    if (reg == M2A_REG_A7XX_HLSQ_INVALIDATE_CMD) {
+    bool gen8 = ctx->caps.gpu_id / 100u == 8u;
+    /* On Gen8 SP_UPDATE_CNTL covers only per-stage state. Bindless
+     * caches have separate invalidate registers, one per domain. */
+    if (gen8 && reg == 0xab08u && (val & 1u)) {
+        ctx->gfx_bindless_dirty_mask = 0u;
+    } else if (gen8 && reg == 0xa9c0u && (val & 1u)) {
+        ctx->cs_bindless_dirty_mask = 0u;
+    } else if (reg == M2A_REG_A7XX_HLSQ_INVALIDATE_CMD && !gen8) {
         if ((val & ((1u << 0) | (1u << 4))) == ((1u << 0) | (1u << 4)) &&
             (val & (0xffu << 9)) != 0u &&
             (val & (0xffu << 17)) == 0u) {
@@ -393,7 +401,9 @@ static bool validate_cp_blit_state(struct fake_a750_ctx *ctx,
         return false;
     }
     uint32_t rb_cntl = ctx->regs[M2A_REG_A7XX_RB_2D_BLIT_CNTL];
-    uint32_t gras_cntl = ctx->regs[M2A_REG_A7XX_GRAS_2D_BLIT_CNTL];
+    uint32_t gras_cntl = ctx->regs[ctx->caps.gpu_id / 100u == 8u
+                                       ? M2A_A8XX_XML_GRAS_A2D_BLT_CNTL
+                                       : M2A_REG_A7XX_GRAS_2D_BLIT_CNTL];
     if (rb_cntl != gras_cntl) {
         record_fault(ctx, M2A_FAKE_FAULT_DRAW_STATE, rb_cntl, gras_cntl, 0u,
                      M2A_REG_A7XX_RB_2D_BLIT_CNTL, ib_idx, dw_idx,
@@ -501,15 +511,17 @@ static bool validate_draw_state(struct fake_a750_ctx *ctx, bool is_indexed,
         }
     }
 
-    uint32_t vpc_stride = ctx->regs[M2A_REG_A7XX_VPC_VS_PACK] & 0xffu;
-    uint32_t vpc_pos_loc = (ctx->regs[M2A_REG_A7XX_VPC_VS_PACK] >> 8) & 0xffu;
-    uint32_t pc_stride = ctx->regs[M2A_REG_A7XX_PC_VS_OUT_CNTL] & 0xffu;
-    uint32_t num_nonpos = ctx->regs[M2A_REG_A7XX_VPC_CNTL_0] & 0xffu;
+    bool gen8 = ctx->caps.gpu_id / 100u == 8u;
+    uint32_t vs_pack_reg = gen8 ? M2A_A8XX_XML_VPC_VS_CNTL : M2A_REG_A7XX_VPC_VS_PACK;
+    uint32_t vpc_stride = ctx->regs[vs_pack_reg] & 0xffu;
+    uint32_t vpc_pos_loc = (ctx->regs[vs_pack_reg] >> 8) & 0xffu;
+    uint32_t pc_stride = ctx->regs[gen8 ? M2A_A8XX_XML_PC_VS_CNTL : M2A_REG_A7XX_PC_VS_OUT_CNTL] & 0xffu;
+    uint32_t num_nonpos = ctx->regs[gen8 ? M2A_A8XX_XML_VPC_PS_CNTL : M2A_REG_A7XX_VPC_CNTL_0] & 0xffu;
     uint32_t prim_cntl = ctx->regs[M2A_REG_A7XX_SP_VS_PRIMITIVE_CNTL] & 0x3fu;
     if (vpc_stride == 0u || vpc_stride != pc_stride || num_nonpos > vpc_stride ||
         vpc_pos_loc + 4u > vpc_stride || prim_cntl == 0u) {
         record_fault(ctx, M2A_FAKE_FAULT_DRAW_STATE, 0u, 0u, 0u,
-                     M2A_REG_A7XX_VPC_VS_PACK, ib_idx, dw_idx,
+                     vs_pack_reg, ib_idx, dw_idx,
                      "VPC/PC/SP linkage stride mismatch or invalid POS_LOC / SP_VS_PRIMITIVE_CNTL");
         return false;
     }
@@ -580,8 +592,8 @@ static bool validate_draw_state(struct fake_a750_ctx *ctx, bool is_indexed,
     }
 
     uint32_t rb_zmode = ctx->regs[M2A_REG_A7XX_RB_DEPTH_PLANE_CNTL] & 0x3u;
-    uint32_t su_zmode = ctx->regs[M2A_REG_A7XX_GRAS_SU_DEPTH_PLANE_CNTL] & 0x3u;
-    uint32_t gras_lrz = ctx->regs[M2A_REG_A7XX_GRAS_LRZ_CNTL];
+    uint32_t su_zmode = ctx->regs[gen8 ? M2A_A8XX_XML_GRAS_SU_DEPTH_PLANE_CNTL : M2A_REG_A7XX_GRAS_SU_DEPTH_PLANE_CNTL] & 0x3u;
+    uint32_t gras_lrz = ctx->regs[gen8 ? M2A_A8XX_XML_GRAS_LRZ_CNTL : M2A_REG_A7XX_GRAS_LRZ_CNTL];
     if (rb_zmode != su_zmode || rb_zmode == 3u) {
         record_fault(ctx, M2A_FAKE_FAULT_DRAW_STATE, rb_zmode, su_zmode, 0u,
                      M2A_REG_A7XX_RB_DEPTH_PLANE_CNTL, ib_idx, dw_idx,

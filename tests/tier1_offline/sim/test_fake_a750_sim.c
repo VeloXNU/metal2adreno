@@ -1,5 +1,5 @@
 #include "m2a/m2a.h"
-#include "hw/a7xx/a7xx_pm4.h"
+#include "hw/adreno/adreno_pm4.h"
 #include "m2a_scenario_runner.h"
 #include "m2a_test_harness.h"
 

@@ -226,6 +226,41 @@ static inline bool m2a_is_wallpaper(void) {
     return s_wp != 0;
 }
 static atomic_uint_fast32_t g_m2a_wp_ts_logged = 0u;
+static atomic_uint_fast32_t g_m2a_wp_sched_cnt = 0u;
+static atomic_uint_fast32_t g_m2a_wp_pres_cnt = 0u;
+static atomic_uint_fast32_t g_m2a_wp_sig_cnt = 0u;
+static atomic_uint_fast32_t g_m2a_wp_wus_cnt = 0u;
+static atomic_uint_fast32_t g_m2a_wp_xreg_cnt = 0u;
+static atomic_uint_fast32_t g_m2a_wp_comp_cnt = 0u;
+static atomic_bool          g_m2a_wp_sync_logged = false;
+
+#ifdef __APPLE__
+static inline void m2a_scan_bo_dwords(struct m2a_bo *bo, uint64_t bytes,
+                                      uint32_t *out_nz, uint32_t *out_tot,
+                                      uint32_t *out_px0, uint32_t *out_pxm) {
+    uint32_t nz = 0u, px0 = 0u, pxm = 0u;
+    uint32_t sampled = 0u;
+    uint64_t total_dw = bytes / 4ULL;
+    const uint32_t *p = (bo && total_dw > 0ULL) ? (const uint32_t *)m2a_bo_cpu_map(bo) : NULL;
+    if (p) {
+        uint64_t step = (total_dw > 4096ULL) ? (total_dw / 4096ULL) : 1ULL;
+        for (uint64_t idx = 0ULL; idx < total_dw && sampled < 4096u; idx += step, sampled++) {
+            uint32_t v = p[idx];
+            if (v != 0u) {
+                if (nz == 0u) {
+                    px0 = v;
+                }
+                nz++;
+            }
+        }
+        pxm = p[total_dw / 2ULL];
+    }
+    *out_nz = nz;
+    *out_tot = sampled;
+    *out_px0 = px0;
+    *out_pxm = pxm;
+}
+#endif
 
 static inline void m2a_prof_record_set_ticks(uint64_t t0);
 
@@ -500,7 +535,7 @@ static inline bool m2a_bo_needs_host_dcache_sync(const struct m2a_bo *bo) {
         return false;
     }
     if ((bo->flags & M2A_BO_IOSURFACE) != 0u &&
-        bo->logical_size > (16ULL * 1024ULL * 1024ULL)) {
+        bo->logical_size > (12ULL * 1024ULL * 1024ULL)) {
         return false;
     }
     return true;
@@ -607,7 +642,9 @@ void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t s
             }
             e->dpu_ubwc_attempted = NO;
             e->dpu_ubwc_tries = 0u;
+            e->last_dpu_try_ns = 0ULL;
             e->xproc_ubwc_attempted = NO;
+            e->xproc_ubwc_pending_reg = NO;
             e->xproc_registered_seed = 0u;
             e->render_count = 0u;
             e->linear_stale = NO;
@@ -653,6 +690,10 @@ static void m2a_bb_shadow_finish_evict(struct m2a_device *coreDev,
     }
 }
 
+static inline BOOL m2a_is_display_swapchain_dims(uint32_t w, uint32_t h) {
+    return ((w >= 1000u && h >= 2000u) || (w >= 2000u && h >= 1000u));
+}
+
 static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
                                      M2ATexture *tex,
                                      BOOL isBB,
@@ -677,7 +718,7 @@ static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
     uint32_t w = (uint32_t)tex->_width;
     uint32_t h = (uint32_t)tex->_height;
     if (isBB && !(baseFmt == M2A_FMT_BGRA8_UNORM &&
-                  ((w == 1800u && h == 2880u) || (w == 2880u && h == 1800u)))) {
+                  m2a_is_display_swapchain_dims(w, h))) {
         return NO;
     }
 
@@ -847,18 +888,28 @@ static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
     if (isBB) {
         if (!entry->dpu_ubwc_registered && entry->render_count >= 2u &&
             entry->dpu_ubwc_tries < 5u && baseFmt == M2A_FMT_BGRA8_UNORM &&
-            ((w == 1800u && h == 2880u) || (w == 2880u && h == 1800u)) &&
+            m2a_is_display_swapchain_dims(w, h) &&
             entry->shadow_layout.tile_mode == A7XX_TILE_3 &&
             entry->shadow_layout.ubwc_enabled) {
-            entry->dpu_ubwc_tries++;
-            entry->dpu_ubwc_attempted = YES;
-            needRegDpuUbwc = YES;
+            struct timespec dts;
+            clock_gettime(CLOCK_MONOTONIC, &dts);
+            uint64_t nowNs = (uint64_t)dts.tv_sec * 1000000000ULL + (uint64_t)dts.tv_nsec;
+            if (entry->last_dpu_try_ns == 0ULL ||
+                (nowNs > entry->last_dpu_try_ns &&
+                 (nowNs - entry->last_dpu_try_ns) >= 50000000ULL)) {
+                entry->last_dpu_try_ns = nowNs;
+                entry->dpu_ubwc_tries++;
+                entry->dpu_ubwc_attempted = YES;
+                needRegDpuUbwc = YES;
+            }
         }
     } else {
-        if (!entry->xproc_ubwc_attempted && entry->render_count >= 2u &&
+        if (!entry->xproc_ubwc_attempted && !entry->xproc_ubwc_registered &&
+            !entry->xproc_ubwc_pending_reg && entry->render_count >= 2u &&
             entry->shadow_layout.tile_mode == A7XX_TILE_3 &&
             entry->shadow_layout.ubwc_enabled) {
             entry->xproc_ubwc_attempted = YES;
+            entry->xproc_ubwc_pending_reg = YES;
             needRegXproc = YES;
         } else if (entry->xproc_ubwc_registered &&
                    entry->xproc_registered_seed != curSeed &&
@@ -898,30 +949,24 @@ static BOOL m2a_bb_shadow_prepare_rt(struct m2a_plugin_device_state *st,
         }
     }
     if (needRegXproc && *outBO) {
+        /* Defer 0x7104 kernel registration until GPU completion of this CB so
+         * cross-process consumers never import an unrendered or half-written UBWC shadow. */
         uint64_t linVa = m2a_iosurf_linear_va(tex->_iosurface);
-        if (linVa != 0ULL &&
-            m2a_device_xproc_ubwc_register(st->core_dev,
-                                           linVa,
-                                           (*outBO)->handle,
-                                           baseFmt,
-                                           regLayout.slices[0].offset,
-                                           regLayout.slices[0].pitch,
-                                           regLayout.ubwc_slices[0].offset,
-                                           regLayout.ubwc_slices[0].pitch,
-                                           w, h, curSeed, NULL) == M2A_OK) {
-            pthread_mutex_lock(&st->bb_shadow_lock);
-            uint32_t curCnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
-            for (uint32_t i = 0u; i < curCnt && i < M2A_BB_SHADOW_MAX; i++) {
-                struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
-                if (e->sid == sid && e->shadow_bo == *outBO) {
-                    e->xproc_ubwc_registered = YES;
-                    e->xproc_registered_seed = curSeed;
+        pthread_mutex_lock(&st->bb_shadow_lock);
+        uint32_t curCnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+        for (uint32_t i = 0u; i < curCnt && i < M2A_BB_SHADOW_MAX; i++) {
+            struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
+            if (e->sid == sid && e->shadow_bo == *outBO) {
+                if (linVa != 0ULL) {
                     e->linear_va = linVa;
-                    break;
+                    e->xproc_registered_seed = curSeed;
+                } else {
+                    e->xproc_ubwc_pending_reg = NO;
                 }
+                break;
             }
-            pthread_mutex_unlock(&st->bb_shadow_lock);
         }
+        pthread_mutex_unlock(&st->bb_shadow_lock);
     } else if (needUpdateXprocSeed && updXprocVa != 0ULL) {
         if (m2a_device_xproc_ubwc_update_seed(st->core_dev, updXprocVa,
                                               curSeed, NULL) == M2A_OK) {
@@ -993,7 +1038,7 @@ static BOOL m2a_xproc_shadow_lookup_tex(struct m2a_plugin_device_state *st,
             uint64_t seqDelta = sameSeqWin ? (cbSeq - e->last_validated_cb_seq) : UINT64_MAX;
             if (e->valid && e->shadow_bo != NULL &&
                 e->width == w && e->height == h && e->base_fmt == baseFmt &&
-                e->last_seed == curSeed && sameSeqWin && seqDelta < 16ULL) {
+                e->last_seed == curSeed && sameSeqWin && seqDelta < 4ULL) {
                 e->last_used = atomic_fetch_add_explicit(&st->xproc_shadow_seq, 1ULL, memory_order_relaxed) + 1ULL;
                 if (outBO) {
                     *outBO = e->shadow_bo;
@@ -1542,6 +1587,7 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
         char cbG8Line[128];
         char g24MetaLine[128];
         char g8MetaLine[128];
+        char cbSmLine[128];
         g24TsLine[0] = '\0';
         g8TsLine[0] = '\0';
         splitLine[0] = '\0';
@@ -1549,14 +1595,16 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
         cbG8Line[0] = '\0';
         g24MetaLine[0] = '\0';
         g8MetaLine[0] = '\0';
-        if (m2a_prof_ts_global_snapshot_and_format_v3(rpTsLine, sizeof(rpTsLine),
+        cbSmLine[0] = '\0';
+        if (m2a_prof_ts_global_snapshot_and_format_v4(rpTsLine, sizeof(rpTsLine),
                                                        g24TsLine, sizeof(g24TsLine),
                                                        g8TsLine, sizeof(g8TsLine),
                                                        splitLine, sizeof(splitLine),
                                                        cbG24Line, sizeof(cbG24Line),
                                                        cbG8Line, sizeof(cbG8Line),
                                                        g24MetaLine, sizeof(g24MetaLine),
-                                                       g8MetaLine, sizeof(g8MetaLine))) {
+                                                       g8MetaLine, sizeof(g8MetaLine),
+                                                       cbSmLine, sizeof(cbSmLine))) {
             uint32_t rpTsSeq = (uint32_t)atomic_fetch_add_explicit(
                 &g_m2a_cb_prof.rp_ts_seq, 1u, memory_order_relaxed);
             char rpTsKey[16];
@@ -1583,6 +1631,9 @@ static void m2a_cb_prof_maybe_log(id<MTLDevice> dev, uint64_t now_ns) {
         }
         if (g8MetaLine[0]) {
             if (g8MetaLine[0]) [profLines addObject:[NSString stringWithUTF8String:g8MetaLine]];
+        }
+        if (cbSmLine[0]) {
+            [profLines addObject:[NSString stringWithUTF8String:cbSmLine]];
         }
         char g24Line[304];
         if (g24Snap.ltx_w > 0u) {
@@ -2092,7 +2143,7 @@ static void m2a_init_border_color_table(void *dst) {
                                  YES, &initBo) == M2A_OK && initBo) {
                     struct m2a_cs initCs;
                     if (m2a_cs_init(&initCs, initBo) == M2A_OK) {
-                        a7xx_hw_emit_init_hw(&initCs, chip);
+                        m2a_hw_ops_for_chip(chip)->emit_init_hw(&initCs, chip);
                         if (st->border_color_bo) {
                             (void)m2a_cmdbuf_attach_bo(initCb, st->border_color_bo);
                             a7xx_hw_emit_border_color_base(&initCs, st->border_color_bo->iova);
@@ -2400,8 +2451,12 @@ static void m2a_init_border_color_table(void *dst) {
         _usedResidencySets = nil;
         _usedResidencySet = NO;
         _completionGroup = dispatch_group_create();
+        _commitSubmitted = NO;
         _scheduledDelivered = NO;
         _schedRunning = NO;
+        _wroteCrossProcIOSurface = NO;
+        _deferSchedToComplete = NO;
+        _xprocPendingRegCount = 0u;
         _schedThread = (pthread_t)0;
         pthread_mutex_init(&_stateLock, NULL);
         pthread_mutex_init(&_schedLock, NULL);
@@ -2568,6 +2623,10 @@ static void m2a_init_border_color_table(void *dst) {
     _hasGpuWork = YES;
 }
 
+- (void)markWroteCrossProcIOSurface {
+    _wroteCrossProcIOSurface = YES;
+}
+
 - (void)_markM2aEncStart {
     if (_bbProf && _m2aEncOpenNs == 0ULL) {
         _m2aEncOpenNs = m2a_now_ns();
@@ -2707,7 +2766,7 @@ static void m2a_bb_blit_snap_items(struct m2a_plugin_device_state *dSt,
                                  true, &initBo) == M2A_OK && initBo) {
                     struct m2a_cs initCs;
                     if (m2a_cs_init(&initCs, initBo) == M2A_OK) {
-                        a7xx_hw_emit_init_hw(&initCs, dChip);
+                        m2a_hw_ops_for_chip(dChip)->emit_init_hw(&initCs, dChip);
                         uint32_t dw = m2a_cs_dwords(&initCs);
                         if (dw > 0u) {
                             m2a_bo_sync_cache(initBo, 0ULL,
@@ -2855,6 +2914,78 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     });
 }
 
+static void m2a_xproc_complete_pending_regs(struct m2a_plugin_device_state *st,
+                                            const uint32_t *sids,
+                                            uint32_t count,
+                                            BOOL commitOk) {
+    if (!st || !st->core_dev || !sids || count == 0u) {
+        return;
+    }
+    for (uint32_t si = 0u; si < count; si++) {
+        uint32_t sid = sids[si];
+        if (sid == 0u) {
+            continue;
+        }
+        struct m2a_bo *shBO = NULL;
+        struct a7xx_tex_layout shLayout;
+        uint64_t linVa = 0ULL;
+        uint32_t baseFmt = 0u;
+        uint32_t w = 0u, h = 0u, seed = 0u;
+        pthread_mutex_lock(&st->bb_shadow_lock);
+        uint32_t cnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+        for (uint32_t i = 0u; i < cnt && i < M2A_BB_SHADOW_MAX; i++) {
+            struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
+            if (e->sid == sid && e->xproc_ubwc_pending_reg && !e->xproc_ubwc_registered) {
+                if (commitOk && e->shadow_bo && e->linear_va != 0ULL) {
+                    shBO = m2a_bo_retain(e->shadow_bo);
+                    shLayout = e->shadow_layout;
+                    linVa = e->linear_va;
+                    baseFmt = e->base_fmt;
+                    w = e->width;
+                    h = e->height;
+                    seed = e->xproc_registered_seed;
+                } else {
+                    e->xproc_ubwc_pending_reg = NO;
+                    e->xproc_ubwc_attempted = NO;
+                }
+                break;
+            }
+        }
+        pthread_mutex_unlock(&st->bb_shadow_lock);
+
+        if (!shBO || linVa == 0ULL) {
+            if (shBO) {
+                m2a_bo_release(shBO);
+            }
+            continue;
+        }
+        m2a_status_t regSt = m2a_device_xproc_ubwc_register(
+            st->core_dev, linVa, shBO->handle, baseFmt,
+            shLayout.slices[0].offset, shLayout.slices[0].pitch,
+            shLayout.ubwc_slices[0].offset, shLayout.ubwc_slices[0].pitch,
+            w, h, seed, NULL);
+        pthread_mutex_lock(&st->bb_shadow_lock);
+        cnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
+        for (uint32_t i = 0u; i < cnt && i < M2A_BB_SHADOW_MAX; i++) {
+            struct m2a_bb_ubwc_shadow *e = &st->bb_shadows[i];
+            if (e->sid == sid && e->shadow_bo == shBO) {
+                e->xproc_ubwc_pending_reg = NO;
+                if (regSt == M2A_OK) {
+                    e->xproc_ubwc_registered = YES;
+                } else {
+                    e->xproc_ubwc_attempted = NO;
+                }
+                break;
+            }
+        }
+        pthread_mutex_unlock(&st->bb_shadow_lock);
+        m2a_bo_release(shBO);
+        if (regSt == M2A_OK && m2a_is_wallpaper()) {
+            (void)atomic_fetch_add_explicit(&g_m2a_wp_xreg_cnt, 1u, memory_order_relaxed);
+        }
+    }
+}
+
 - (void)resolveBbDirtyShadowsForCommit:(BOOL)deferDpuUbwc {
     if (_bbDirtyShadowCount == 0u) {
         return;
@@ -2876,6 +3007,7 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
             uint64_t idleSeq = 0ULL;
             struct m2a_bo *oldLinBO = NULL;
             uint32_t sid = d->sid;
+            BOOL isPendingXproc = NO;
             pthread_mutex_lock(&st->bb_shadow_lock);
             uint32_t cnt = atomic_load_explicit(&st->bb_shadow_count, memory_order_relaxed);
             for (uint32_t si = 0u; si < cnt && si < M2A_BB_SHADOW_MAX; si++) {
@@ -2891,9 +3023,25 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
                     matched = YES;
                     matchedXproc = (!_isBB && e->xproc_ubwc_registered);
                     break;
+                } else if (!_isBB && e->sid == sid && e->shadow_bo == d->shadow_bo &&
+                           !e->xproc_ubwc_registered && e->xproc_ubwc_pending_reg) {
+                    isPendingXproc = YES;
+                    break;
                 }
             }
             pthread_mutex_unlock(&st->bb_shadow_lock);
+            if (!matched && isPendingXproc) {
+                BOOL pdup = NO;
+                for (uint32_t pi = 0u; pi < _xprocPendingRegCount; pi++) {
+                    if (_xprocPendingRegSids[pi] == sid) {
+                        pdup = YES;
+                        break;
+                    }
+                }
+                if (!pdup && _xprocPendingRegCount < M2A_BB_SHADOW_MAX) {
+                    _xprocPendingRegSids[_xprocPendingRegCount++] = sid;
+                }
+            }
             if (oldLinBO) {
                 m2a_bo_release(oldLinBO);
             }
@@ -3260,6 +3408,9 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     if (!block) {
         return;
     }
+    if (!_isBB && m2a_is_wallpaper()) {
+        (void)atomic_fetch_add_explicit(&g_m2a_wp_sched_cnt, 1u, memory_order_relaxed);
+    }
     id copied = [block copy];
     bool alreadyDelivered = false;
     pthread_mutex_lock(&_stateLock);
@@ -3311,7 +3462,11 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
 
 - (void)_deliverHandlersWithStatus:(m2a_status_t)status gpuEndTime:(double)gpuEndTime {
     pthread_mutex_lock(&_schedLock);
-    while (!_scheduledDelivered) {
+    while (!_commitSubmitted) {
+        pthread_cond_wait(&_schedCond, &_schedLock);
+    }
+    BOOL needDeferSched = _deferSchedToComplete;
+    while (!needDeferSched && !_scheduledDelivered) {
         pthread_cond_wait(&_schedCond, &_schedLock);
     }
     pthread_mutex_unlock(&_schedLock);
@@ -3322,6 +3477,8 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     NSArray *readbacks = nil;
     NSArray *dirtyHostBOs = nil;
     NSArray *unalignedWrites = nil;
+    uint32_t pendingRegs[M2A_BB_SHADOW_MAX];
+    uint32_t pendingRegCnt = 0u;
     pthread_mutex_lock(&_stateLock);
     if (_traceRec) {
         if (status != M2A_OK && m2a_trace_get_mode() == M2A_TRACE_OUT_LOG_ON_ERR) {
@@ -3345,6 +3502,14 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
         _error = [[NSError errorWithDomain:@"com.metal2adreno.cmdbuf"
                                      code:(NSInteger)status
                                  userInfo:nil] retain];
+    }
+    if (_xprocPendingRegCount > 0u) {
+        pendingRegCnt = _xprocPendingRegCount;
+        if (pendingRegCnt > M2A_BB_SHADOW_MAX) {
+            pendingRegCnt = M2A_BB_SHADOW_MAX;
+        }
+        memcpy(pendingRegs, _xprocPendingRegSids, pendingRegCnt * sizeof(uint32_t));
+        _xprocPendingRegCount = 0u;
     }
     if ([_scheduledHandlers count] > 0u) {
         sched = [_scheduledHandlers copy];
@@ -3387,6 +3552,40 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
                 uint64_t syncBytes = dbo->alloc_size > 0ULL ? dbo->alloc_size : dbo->logical_size;
                 if (status == M2A_OK && syncBytes > 0ULL) {
                     m2a_bo_sync_cache(dbo, 0ULL, syncBytes, M2A_CACHE_INVALIDATE);
+#ifdef __APPLE__
+                    {
+                        const char *pn = getprogname();
+                        if (pn && strcmp(pn, "iconservicesagent") == 0) {
+                            if (syncBytes <= 65536ULL) {
+                                static atomic_uint s_icon_done_logs = 0u;
+                                uint32_t didx = atomic_fetch_add_explicit(&s_icon_done_logs, 1u, memory_order_relaxed);
+                                if (didx < 12u) {
+                                    uint32_t nz = 0u, tot = 0u, px0 = 0u, pxm = 0u;
+                                    m2a_scan_bo_dwords(dbo, syncBytes, &nz, &tot, &px0, &pxm);
+                                    char dlog[118];
+                                    snprintf(dlog, sizeof(dlog),
+                                             "M2A_ICON_DONE#%u sz=%llu nz=%u/%u px0=0x%x pxm=0x%x",
+                                             didx, (unsigned long long)syncBytes, nz, tot, px0, pxm);
+                                    m2a_plugin_send_log_note_async(_device, dlog);
+                                }
+                            }
+                            if (atomic_load_explicit(&g_m2a_icon_post_stitch, memory_order_acquire) &&
+                                syncBytes <= 512ULL * 1024ULL) {
+                                static atomic_uint s_icon_post_done = 0u;
+                                uint32_t pidx = atomic_fetch_add_explicit(&s_icon_post_done, 1u, memory_order_relaxed);
+                                if (pidx < 16u) {
+                                    uint32_t nz = 0u, tot = 0u, px0 = 0u, pxm = 0u;
+                                    m2a_scan_bo_dwords(dbo, syncBytes, &nz, &tot, &px0, &pxm);
+                                    char pdlog[118];
+                                    snprintf(pdlog, sizeof(pdlog),
+                                             "M2A_ICON_POST_DONE#%u sz=%llu nz=%u/%u px0=0x%x pxm=0x%x",
+                                             pidx, (unsigned long long)syncBytes, nz, tot, px0, pxm);
+                                    m2a_plugin_send_log_note_async(_device, pdlog);
+                                }
+                            }
+                        }
+                    }
+#endif
                 }
                 m2a_bo_release(dbo);
             }
@@ -3406,6 +3605,23 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     }
     if (unalignedWrites) {
         NSUInteger uwc = [unalignedWrites count];
+#ifdef __APPLE__
+        if (uwc > 0u &&
+            atomic_load_explicit(&g_m2a_icon_post_stitch, memory_order_acquire)) {
+            const char *pn = getprogname();
+            if (pn && strcmp(pn, "iconservicesagent") == 0) {
+                static atomic_uint s_icon_unalign_post = 0u;
+                uint32_t upidx = atomic_fetch_add_explicit(&s_icon_unalign_post, 1u, memory_order_relaxed);
+                if (upidx < 8u) {
+                    char ulog[118];
+                    snprintf(ulog, sizeof(ulog),
+                             "M2A_ICON_UNALIGN_POST#%u cnt=%lu",
+                             upidx, (unsigned long)uwc);
+                    m2a_plugin_send_log_note_async(_device, ulog);
+                }
+            }
+        }
+#endif
         for (NSUInteger uwi = 0u; uwi < uwc; uwi++) {
             M2ATexture *ut = (M2ATexture *)[unalignedWrites objectAtIndex:uwi];
             if (status == M2A_OK) {
@@ -3416,6 +3632,19 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
         [unalignedWrites release];
     }
 
+    if (pendingRegCnt > 0u) {
+        struct m2a_plugin_device_state *regSt =
+            _devState ? _devState : m2a_plugin_device_state_for(_device);
+        m2a_xproc_complete_pending_regs(regSt, pendingRegs, pendingRegCnt, (status == M2A_OK));
+    }
+
+    if (needDeferSched) {
+        pthread_mutex_lock(&_schedLock);
+        _schedRunning = YES;
+        _schedThread = pthread_self();
+        pthread_mutex_unlock(&_schedLock);
+    }
+
     if (sched) {
         NSUInteger sc = [sched count];
         for (NSUInteger i = 0u; i < sc; i++) {
@@ -3424,6 +3653,15 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
         }
         [sched release];
     }
+
+    if (needDeferSched) {
+        pthread_mutex_lock(&_schedLock);
+        _schedRunning = NO;
+        _scheduledDelivered = YES;
+        pthread_cond_broadcast(&_schedCond);
+        pthread_mutex_unlock(&_schedLock);
+    }
+
     if (comp) {
         NSUInteger cc = [comp count];
         for (NSUInteger i = 0u; i < cc; i++) {
@@ -3433,6 +3671,21 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
         [comp release];
     }
     [retained release];
+
+    if (!_isBB && m2a_is_wallpaper()) {
+        uint32_t wc = (uint32_t)atomic_fetch_add_explicit(&g_m2a_wp_comp_cnt, 1u, memory_order_relaxed) + 1u;
+        if (wc == 8u && !atomic_exchange_explicit(&g_m2a_wp_sync_logged, true, memory_order_acq_rel)) {
+            char wline[160];
+            snprintf(wline, sizeof(wline),
+                     "M2A_WP_SYNC sched=%u pres=%u sig=%u wus=%u xreg=%u",
+                     (unsigned)atomic_load_explicit(&g_m2a_wp_sched_cnt, memory_order_relaxed),
+                     (unsigned)atomic_load_explicit(&g_m2a_wp_pres_cnt, memory_order_relaxed),
+                     (unsigned)atomic_load_explicit(&g_m2a_wp_sig_cnt, memory_order_relaxed),
+                     (unsigned)atomic_load_explicit(&g_m2a_wp_wus_cnt, memory_order_relaxed),
+                     (unsigned)atomic_load_explicit(&g_m2a_wp_xreg_cnt, memory_order_relaxed));
+            m2a_plugin_send_log_note_async(_device, wline);
+        }
+    }
 
     if (_completionGroup) {
         dispatch_group_leave(_completionGroup);
@@ -3616,6 +3869,33 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     m2a_plugin_maybe_log_perf(_device);
     m2a_plugin_maybe_log_bo_stat(_device);
 
+#ifdef __APPLE__
+    {
+        const char *pn = getprogname();
+        if (pn && strcmp(pn, "iconservicesagent") == 0 &&
+            atomic_load_explicit(&g_m2a_icon_post_stitch, memory_order_acquire)) {
+            static atomic_uint s_icon_cb_post = 0u;
+            uint32_t cbIdx = atomic_fetch_add_explicit(&s_icon_cb_post, 1u, memory_order_relaxed);
+            if (cbIdx < 16u || cbIdx == 20u || cbIdx == 30u || cbIdx == 40u ||
+                cbIdx == 60u || cbIdx == 80u || cbIdx == 100u) {
+                char cblog[118];
+                snprintf(cblog, sizeof(cblog),
+                         "M2A_ICON_CB_POST#%u rp=%u cs=%u bl=%u %ux%u gpu=%d",
+                         cbIdx, _iconPostRpCnt, _iconPostCsCnt, _iconPostBlitCnt,
+                         _iconPostW, _iconPostH, _hasGpuWork ? 1 : 0);
+                m2a_plugin_send_log_note_async(_device, cblog);
+                id<MTLDevice> cbDev = _device;
+                [self addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
+                    char dlog[118];
+                    snprintf(dlog, sizeof(dlog), "M2A_ICON_CB_POST_DONE#%u st=%ld",
+                             cbIdx, (long)[doneCb status]);
+                    m2a_plugin_send_log_note_async(cbDev, dlog);
+                }];
+            }
+        }
+    }
+#endif
+
     uint64_t t_before_sub = 0ULL;
     if (bbProf) {
         t_before_sub = m2a_now_ns();
@@ -3742,12 +4022,15 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     }
 
     NSArray *sched = nil;
+    BOOL deferSched = NO;
     pthread_mutex_lock(&_stateLock);
     _kernelStartTime = t_kernel_start;
     _kernelEndTime = t_kernel_end;
     _gpuStartTime = t_kernel_start;
     _status = (st == M2A_OK) ? MTLCommandBufferStatusScheduled : MTLCommandBufferStatusError;
-    if ([_scheduledHandlers count] > 0u) {
+    deferSched = (!isBB && _wroteCrossProcIOSurface && st == M2A_OK);
+    _deferSchedToComplete = deferSched;
+    if (!deferSched && [_scheduledHandlers count] > 0u) {
         sched = [_scheduledHandlers copy];
         [_scheduledHandlers removeAllObjects];
     }
@@ -3763,24 +4046,31 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     pthread_mutex_unlock(&_stateLock);
 
     pthread_mutex_lock(&_schedLock);
-    _schedRunning = YES;
-    _schedThread = pthread_self();
-    pthread_mutex_unlock(&_schedLock);
-
-    if (sched) {
-        NSUInteger sc = [sched count];
-        for (NSUInteger i = 0u; i < sc; i++) {
-            M2ACommandBufferHandler h = (M2ACommandBufferHandler)[sched objectAtIndex:i];
-            h((id<MTLCommandBuffer>)self);
-        }
-        [sched release];
+    _commitSubmitted = YES;
+    if (!deferSched) {
+        _schedRunning = YES;
+        _schedThread = pthread_self();
+    } else {
+        pthread_cond_broadcast(&_schedCond);
     }
-
-    pthread_mutex_lock(&_schedLock);
-    _schedRunning = NO;
-    _scheduledDelivered = YES;
-    pthread_cond_broadcast(&_schedCond);
     pthread_mutex_unlock(&_schedLock);
+
+    if (!deferSched) {
+        if (sched) {
+            NSUInteger sc = [sched count];
+            for (NSUInteger i = 0u; i < sc; i++) {
+                M2ACommandBufferHandler h = (M2ACommandBufferHandler)[sched objectAtIndex:i];
+                h((id<MTLCommandBuffer>)self);
+            }
+            [sched release];
+        }
+
+        pthread_mutex_lock(&_schedLock);
+        _schedRunning = NO;
+        _scheduledDelivered = YES;
+        pthread_cond_broadcast(&_schedCond);
+        pthread_mutex_unlock(&_schedLock);
+    }
 }
 
 - (void)commit {
@@ -3857,11 +4147,19 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
         }
     }
 
-    dispatch_queue_t subQ = (!canInline) ? [_queue submitQueue] : NULL;
+    dispatch_queue_t subQ = NULL;
     if (subQ) {
         if (isBB) {
             m2a_bb_note_commit_enter(_device);
         }
+#if defined(__aarch64__)
+        /* Finish WC stores on the recording CPU before a different core takes over. */
+        struct m2a_plugin_device_state *pubState = m2a_plugin_device_state_for(_device);
+        const struct m2a_chip_info *pubChip = pubState && pubState->core_dev
+            ? m2a_device_chip_info(pubState->core_dev) : NULL;
+        if (pubChip && pubChip->gen == M2A_GEN_8XX)
+            __asm__ volatile("dsb sy" ::: "memory");
+#endif
         [_queue incrementPendingAsyncCommits];
         [self retain];
         dispatch_async(subQ, ^{
@@ -3878,10 +4176,13 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
         return;
     }
 
+    if (isBB) {
+        m2a_bb_note_commit_enter(_device);
+    }
     [self _executeCommitWithPendingWaits:pendingWaits
                           commitEntryNs:t_commit_entry
                                    isBB:isBB
-                          trackAsyncSeq:NO];
+                          trackAsyncSeq:(isBB ? YES : NO)];
     [pendingWaits release];
 }
 
@@ -3895,6 +4196,9 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
 }
 
 - (void)waitUntilScheduled {
+    if (!_isBB && m2a_is_wallpaper()) {
+        (void)atomic_fetch_add_explicit(&g_m2a_wp_wus_cnt, 1u, memory_order_relaxed);
+    }
     pthread_mutex_lock(&_stateLock);
     BOOL isCommitted = _committed;
     pthread_mutex_unlock(&_stateLock);
@@ -3916,7 +4220,12 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     if (!isCommitted || !_coreCmdBuf) {
         return;
     }
-    [self waitUntilScheduled];
+    pthread_mutex_lock(&_schedLock);
+    while (!_commitSubmitted &&
+           !(_schedRunning && pthread_equal(_schedThread, pthread_self()))) {
+        pthread_cond_wait(&_schedCond, &_schedLock);
+    }
+    pthread_mutex_unlock(&_schedLock);
     (void)m2a_cmdbuf_wait_completed(_coreCmdBuf, UINT64_MAX);
     bool inOwnSchedHandler = false;
     pthread_mutex_lock(&_schedLock);
@@ -3943,6 +4252,9 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
                       ([event respondsToSelector:@selector(signaledValue)] &&
                        [event respondsToSelector:@selector(setSignaledValue:)]);
     if (isSharedEv) {
+        if (!_isBB && m2a_is_wallpaper()) {
+            (void)atomic_fetch_add_explicit(&g_m2a_wp_sig_cnt, 1u, memory_order_relaxed);
+        }
         id<MTLSharedEvent> sharedEv = (id<MTLSharedEvent>)event;
         [self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             (void)cb;
@@ -3978,6 +4290,9 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
     if (!drawable) {
         return;
     }
+    if (!_isBB && m2a_is_wallpaper()) {
+        (void)atomic_fetch_add_explicit(&g_m2a_wp_pres_cnt, 1u, memory_order_relaxed);
+    }
     [self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         (void)cb;
         if (mode == 1 && [drawable respondsToSelector:@selector(presentAtTime:)]) {
@@ -4007,6 +4322,14 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
 }
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+#ifdef __APPLE__
+    if (atomic_load_explicit(&g_m2a_icon_post_stitch, memory_order_acquire)) {
+        const char *pn = getprogname();
+        if (pn && strcmp(pn, "iconservicesagent") == 0) {
+            _iconPostCsCnt++;
+        }
+    }
+#endif
     return [[[M2AComputeCommandEncoder alloc] initWithCommandBuffer:self
                                                         dispatchType:dispatchType] autorelease];
 }
@@ -4050,6 +4373,14 @@ static void m2a_bb_ensure_ubwc_snap_thread(id device, struct m2a_plugin_device_s
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+#ifdef __APPLE__
+    if (atomic_load_explicit(&g_m2a_icon_post_stitch, memory_order_acquire)) {
+        const char *pn = getprogname();
+        if (pn && strcmp(pn, "iconservicesagent") == 0) {
+            _iconPostBlitCnt++;
+        }
+    }
+#endif
     return [[[M2ABlitCommandEncoder alloc] initWithCommandBuffer:self] autorelease];
 }
 
@@ -4823,6 +5154,90 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
                                 (uint64_t)cImgMask);
         }
     }
+#ifdef __APPLE__
+    {
+        const char *pn = getprogname();
+        if (pn && strcmp(pn, "iconservicesagent") == 0) {
+            static atomic_uint s_icon_cs_large = 0u;
+            static atomic_uint s_icon_cs_small = 0u;
+            M2ATexture *t0 = _boundTextures[0], *t1 = _boundTextures[1], *t2 = _boundTextures[2];
+            bool isSmall = (t0 != nil && [t0 width] <= 200u);
+            uint32_t idx = isSmall
+                ? atomic_fetch_add_explicit(&s_icon_cs_small, 1u, memory_order_relaxed)
+                : atomic_fetch_add_explicit(&s_icon_cs_large, 1u, memory_order_relaxed);
+            bool wantLog = isSmall ? (idx < 4u) : (idx < 2u);
+            if (wantLog) {
+                char tag = isSmall ? 'S' : 'L';
+                M2AFunction *fnObj = [_pipeline computeFunction];
+                const char *fnName = (fnObj && [fnObj name]) ? [[fnObj name] UTF8String] : "-";
+                uint32_t in_nz = 0u, in_tot = 0u, in_px0 = 0u, in_pxm = 0u;
+                if (t1 != nil) {
+                    struct m2a_bo *ibo = [t1 coreBO];
+                    if (ibo && ibo->alloc_size > 0ULL) {
+                        m2a_bo_sync_cache(ibo, 0ULL, ibo->alloc_size, M2A_CACHE_INVALIDATE);
+                        m2a_scan_bo_dwords(ibo, ibo->alloc_size, &in_nz, &in_tot, &in_px0, &in_pxm);
+                    }
+                }
+                char ilog[118];
+                snprintf(ilog, sizeof(ilog),
+                         "M2A_ICON_CS_%c#%u fn=%.16s g=%ux%ux%u l=%ux%ux%u dp=%u/%u m=0x%x",
+                         tag, idx, fnName ? fnName : "-",
+                         disp.workgroups[0], disp.workgroups[1], disp.workgroups[2],
+                         disp.local_size[0], disp.local_size[1], disp.local_size[2],
+                         disp.has_driver_params_ubo ? 1u : 0u,
+                         disp.driver_params_dword_count, cImgMask);
+                m2a_plugin_send_log_note_async(_device, ilog);
+                if (t0 || t1) {
+                    char tlog[118];
+                    snprintf(tlog, sizeof(tlog),
+                             "M2A_ICON_T_%c#%u s0=%ux%u:%u:%u:%u s1=%ux%u:%u:%u in=%u/%u:0x%x",
+                             tag, idx,
+                             t0 ? (unsigned)[t0 width] : 0u, t0 ? (unsigned)[t0 height] : 0u,
+                             t0 ? (unsigned)[t0 bufferBytesPerRow] : 0u,
+                             (t0 && t0->_unalignedIosShadow) ? 1u : 0u,
+                             t0 ? (unsigned)[t0 pixelFormat] : 0u,
+                             t1 ? (unsigned)[t1 width] : 0u, t1 ? (unsigned)[t1 height] : 0u,
+                             (t1 && t1->_unalignedIosShadow) ? 1u : 0u,
+                             t1 ? (unsigned)[t1 pixelFormat] : 0u,
+                             in_nz, in_tot, in_px0);
+                    m2a_plugin_send_log_note_async(_device, tlog);
+                }
+                if (t2) {
+                    char tlog2[118];
+                    snprintf(tlog2, sizeof(tlog2),
+                             "M2A_ICON_T2_%c#%u s2=%ux%u:%u:%u:%u:%u",
+                             tag, idx,
+                             (unsigned)[t2 width], (unsigned)[t2 height],
+                             (unsigned)[t2 bufferBytesPerRow],
+                             t2->_unalignedIosShadow ? 1u : 0u,
+                             [t2 hwLayout] ? (unsigned)[t2 hwLayout]->tile_mode : 9u,
+                             (unsigned)[t2 pixelFormat]);
+                    m2a_plugin_send_log_note_async(_device, tlog2);
+                }
+                if (t0 != nil && _commandBuffer) {
+                    M2ATexture *outTex = t0;
+                    id<MTLDevice> outDev = _device;
+                    [_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                        (void)cb;
+                        struct m2a_bo *obo = [outTex coreBO];
+                        if (!obo || obo->alloc_size == 0ULL) {
+                            return;
+                        }
+                        m2a_bo_sync_cache(obo, 0ULL, obo->alloc_size, M2A_CACHE_INVALIDATE);
+                        uint32_t nz = 0u, tot = 0u, px0 = 0u, pxm = 0u;
+                        m2a_scan_bo_dwords(obo, obo->alloc_size, &nz, &tot, &px0, &pxm);
+                        char olog[118];
+                        snprintf(olog, sizeof(olog),
+                                 "M2A_ICON_CS_OUT_%c#%u %ux%u f=%u nz=%u/%u px0=0x%x pxm=0x%x",
+                                 tag, idx, (unsigned)[outTex width], (unsigned)[outTex height],
+                                 (unsigned)[outTex pixelFormat], nz, tot, px0, pxm);
+                        m2a_plugin_send_log_note_async(outDev, olog);
+                    }];
+                }
+            }
+        }
+    }
+#endif
     if (bcount > 0u) {
         disp.bindings = bindings;
         disp.binding_count = bcount;
@@ -4884,7 +5299,7 @@ static BOOL m2a_alloc_transient_or_bo(struct m2a_cmdbuf *coreCB,
             for (uint32_t k = 0u; k < cInlineCnt; k++) {
                 if (cInlineSamps[k].slot <= maxSlot) {
                     uint32_t desc[4];
-                    m2a_plugin_pack_inline_sampler(&cInlineSamps[k], desc);
+                    m2a_plugin_pack_inline_sampler(st ? st->core_dev : NULL, &cInlineSamps[k], desc);
                     memcpy(map + (size_t)cInlineSamps[k].slot * 16u, desc, sizeof(desc));
                 }
             }
@@ -5426,12 +5841,12 @@ static void m2a_pre_begin_consume_read_bo(struct m2a_flush_state *fst,
         !_hwEnc) {
         return NO;
     }
-    _g24Track = (_passDesc.width == 1800u && _passDesc.height == 2880u && m2a_is_backboardd());
+    _g24Track = (m2a_is_display_swapchain_dims(_passDesc.width, _passDesc.height) && m2a_is_backboardd());
     _shHistActive = _g24Track;
-    _wpTrack = (!_g24Track && m2a_is_wallpaper() && coreCB && m2a_cmdbuf_prof_is_enabled(coreCB));
+    _wpTrack = (!_g24Track && (m2a_is_wallpaper() || m2a_is_backboardd()) && coreCB && m2a_cmdbuf_prof_is_enabled(coreCB));
     _wpMaxCode = 0u;
     _wpTopFn[0] = '\0';
-    if (_color0IosId != 0u && _passDesc.width == 1800u && _passDesc.height == 2880u &&
+    if (_color0IosId != 0u && m2a_is_display_swapchain_dims(_passDesc.width, _passDesc.height) &&
         m2a_is_backboardd()) {
         m2a_bb_record_sid(_color0IosId);
     }
@@ -5578,6 +5993,9 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
                     }
                     if (tex->_iosurface != NULL) {
                         _colorIosMask |= (uint8_t)(1u << i);
+                        if (!isBB) {
+                            [commandBuffer markWroteCrossProcIOSurface];
+                        }
                         if (i == 0u && isBB) {
                             uint32_t sid = (uint32_t)IOSurfaceGetID(tex->_iosurface);
                             _color0IosId = (sid != 0u) ? sid : 0xffffu;
@@ -5686,6 +6104,9 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
                         }
                         if (rtex->_iosurface != NULL) {
                             _colorIosMask |= (uint8_t)(1u << i);
+                            if (!isBB) {
+                                [commandBuffer markWroteCrossProcIOSurface];
+                            }
                             if (i == 0u && _color0IosId == 0u && isBB) {
                                 uint32_t rsid = (uint32_t)IOSurfaceGetID(rtex->_iosurface);
                                 _color0IosId = (rsid != 0u) ? rsid : 0xffffu;
@@ -5894,6 +6315,77 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
                     ts->color_ubwc, ts->ds_ubwc ? true : false, NULL, false);
                 ts->has_rp = (ts->rp_idx != UINT32_MAX);
             }
+#ifdef __APPLE__
+            {
+                const char *pn = getprogname();
+                if (pn && strcmp(pn, "iconservicesagent") == 0 &&
+                    atomic_load_explicit(&g_m2a_icon_post_stitch, memory_order_acquire)) {
+                    commandBuffer->_iconPostRpCnt++;
+                    if (commandBuffer->_iconPostW == 0u) {
+                        commandBuffer->_iconPostW = rtW;
+                        commandBuffer->_iconPostH = rtH;
+                    }
+                    static atomic_uint s_icon_rp_post = 0u;
+                    uint32_t pidx = atomic_fetch_add_explicit(&s_icon_rp_post, 1u, memory_order_relaxed);
+                    if (pidx < 8u) {
+                        const struct a7xx_color_attachment *ca0 = (_passDesc.color_count > 0u) ? &_passDesc.colors[0] : NULL;
+                        char rlog[118];
+                        snprintf(rlog, sizeof(rlog),
+                                 "M2A_ICON_RP_POST#%u %ux%u cc=%u fmt=%u tile=%u ios=0x%x",
+                                 pidx, rtW, rtH, _passDesc.color_count,
+                                 ca0 ? (unsigned)ca0->format : 0u,
+                                 (ca0 && ca0->layout) ? (unsigned)ca0->layout->tile_mode : 9u,
+                                 (unsigned)_colorIosMask);
+                        m2a_plugin_send_log_note_async(_device, rlog);
+                    }
+                    if (rtW >= 72u && rtW <= 96u && rtH >= 72u && rtH <= 96u) {
+                        static atomic_uint s_icon_86_rp = 0u;
+                        uint32_t idx86 = atomic_fetch_add_explicit(&s_icon_86_rp, 1u, memory_order_relaxed);
+                        if (idx86 < 12u) {
+                            const struct a7xx_color_attachment *ca0 = (_passDesc.color_count > 0u) ? &_passDesc.colors[0] : NULL;
+                            id ca0Tex = (descriptor && descriptor.colorAttachments)
+                                            ? [descriptor.colorAttachments objectAtIndexedSubscript:0].texture
+                                            : nil;
+                            M2ATexture *mtex0 = (ca0Tex && m2a_is_m2a_tex(ca0Tex)) ? (M2ATexture *)ca0Tex : nil;
+                            unsigned un0 = (mtex0 && mtex0->_unalignedIosShadow) ? 1u : 0u;
+                            if (!un0 && _colorResolveTextures[0] && _colorResolveTextures[0]->_unalignedIosShadow) {
+                                un0 = 2u;
+                            }
+                            char rlog86[118];
+                            snprintf(rlog86, sizeof(rlog86),
+                                     "M2A_ICON_86_RP#%u %ux%u cc=%u fmt=%u tile=%u p=%u l=%u s=%u ios=0x%x un=%u",
+                                     idx86, rtW, rtH, _passDesc.color_count,
+                                     ca0 ? (unsigned)ca0->format : 0u,
+                                     (ca0 && ca0->layout) ? (unsigned)ca0->layout->tile_mode : 9u,
+                                     (ca0 && ca0->layout) ? (unsigned)ca0->layout->pitch0 : 0u,
+                                     ca0 ? (unsigned)ca0->load_op : 9u,
+                                     ca0 ? (unsigned)ca0->store_op : 9u,
+                                     (unsigned)_colorIosMask, un0);
+                            m2a_plugin_send_log_note_async(_device, rlog86);
+                        }
+                    }
+                }
+                BOOL isIcon = (pn && strcmp(pn, "iconservicesagent") == 0 && rtW <= 116u && rtH <= 116u);
+                BOOL isPrefIcon = (pn && strcmp(pn, "Preferences") == 0 && rtW <= 256u && rtH <= 256u);
+                if (isIcon || isPrefIcon) {
+                    static atomic_uint s_icon_rp_logs = 0u;
+                    uint32_t ridx = atomic_fetch_add_explicit(&s_icon_rp_logs, 1u, memory_order_relaxed);
+                    if (ridx < 12u) {
+                        const struct a7xx_color_attachment *ca0 = (_passDesc.color_count > 0u) ? &_passDesc.colors[0] : NULL;
+                        char rlog[118];
+                        snprintf(rlog, sizeof(rlog),
+                                 "M2A_ICON_RP#%u %.8s %ux%u cc=%u fmt=%u tile=%u l=%u s=%u ios=0x%x",
+                                 ridx, pn, rtW, rtH, _passDesc.color_count,
+                                 ca0 ? (unsigned)ca0->format : 0u,
+                                 (ca0 && ca0->layout) ? (unsigned)ca0->layout->tile_mode : 9u,
+                                 ca0 ? (unsigned)ca0->load_op : 9u,
+                                 ca0 ? (unsigned)ca0->store_op : 9u,
+                                 (unsigned)_colorIosMask);
+                        m2a_plugin_send_log_note_async(_device, rlog);
+                    }
+                }
+            }
+#endif
         }
     }
     return self;
@@ -6310,6 +6802,22 @@ static struct m2a_rp_trace_state *m2a_enc_ensure_trace_state(struct m2a_rp_trace
         } else if (_wpTrack && _coreCB && m2a_cmdbuf_prof_is_enabled(_coreCB)) {
             struct m2a_prof_rp_meta meta;
             memset(&meta, 0, sizeof(meta));
+            uint8_t rtFlags = ((_colorIosMask & 1u) != 0u) ? 1u : 0u;
+            if (_passDesc.color_count > 0u && _passDesc.colors[0].layout) {
+                const struct a7xx_tex_layout *l0 = _passDesc.colors[0].layout;
+                if (l0->tile_mode != A7XX_TILE_LINEAR) {
+                    rtFlags |= 2u;
+                }
+                if (l0->ubwc_enabled) {
+                    rtFlags |= 4u;
+                }
+            }
+            if (_g24InitLoadOp == (uint8_t)A7XX_LOAD_LOAD) {
+                rtFlags |= 8u;
+            } else if (_g24InitLoadOp == (uint8_t)A7XX_LOAD_CLEAR) {
+                rtFlags |= 16u;
+            }
+            meta.rt_flags = rtFlags;
             meta.top_code_kb = (uint16_t)((_wpMaxCode + 512u) >> 10);
             if (_wpTopFn[0]) {
                 snprintf(meta.top_fn, sizeof(meta.top_fn), "%.15s", _wpTopFn);
@@ -6788,7 +7296,9 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
         }
         if (packIbo) {
             uint32_t *dst = (uint32_t *)(map + (size_t)(iboBase - baseSlot + s) * M2A_BINDLESS_BUF_DESC_SIZE);
-            a7xx_pack_ibo_buf_desc64(dst, iova, span, 4u);
+            const struct m2a_chip_info *iboChip =
+                bos[s]->owner_dev ? m2a_device_chip_info(bos[s]->owner_dev) : NULL;
+            adreno_gen_ops_for_chip(iboChip)->pack_ibo_buf_desc64(dst, iova, span, 4u);
         }
     }
 }
@@ -7353,7 +7863,7 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
                     uint32_t slot = M2A_STAGE_SAMP_BASE_VS + vsInlines[k].slot;
                     if (slot <= maxSlot && slot >= minSlot) {
                         uint32_t desc[4];
-                        m2a_plugin_pack_inline_sampler(&vsInlines[k], desc);
+                        m2a_plugin_pack_inline_sampler(st ? st->core_dev : NULL, &vsInlines[k], desc);
                         memcpy(map + (size_t)(slot - minSlot) * 16u, desc, sizeof(desc));
                     }
                 }
@@ -7361,7 +7871,7 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
                     uint32_t slot = M2A_STAGE_SAMP_BASE_FS + fsInlines[k].slot;
                     if (slot <= maxSlot && slot >= minSlot) {
                         uint32_t desc[4];
-                        m2a_plugin_pack_inline_sampler(&fsInlines[k], desc);
+                        m2a_plugin_pack_inline_sampler(st ? st->core_dev : NULL, &fsInlines[k], desc);
                         memcpy(map + (size_t)(slot - minSlot) * 16u, desc, sizeof(desc));
                     }
                 }
@@ -8200,6 +8710,44 @@ static void m2a_pack_stage_buf_slots(struct m2a_cmdbuf *coreCB,
     for (NSUInteger i = 0u; i < range.length; i++) {
         [self setFragmentTexture:textures[i] atIndex:range.location + i];
     }
+}
+
+- (void)setFragmentTexture:(id<MTLTexture>)texture
+            atTextureIndex:(NSUInteger)textureIndex
+              samplerState:(id<MTLSamplerState>)sampler
+            atSamplerIndex:(NSUInteger)samplerIndex {
+    [self setFragmentTexture:texture atIndex:textureIndex];
+    [self setFragmentSamplerState:sampler atIndex:samplerIndex];
+}
+
+- (void)setVertexTexture:(id<MTLTexture>)texture
+          atTextureIndex:(NSUInteger)textureIndex
+            samplerState:(id<MTLSamplerState>)sampler
+          atSamplerIndex:(NSUInteger)samplerIndex {
+    [self setVertexTexture:texture atIndex:textureIndex];
+    [self setVertexSamplerState:sampler atIndex:samplerIndex];
+}
+
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
+                    lodMinClamp:(float)lodMinClamp
+                    lodMaxClamp:(float)lodMaxClamp
+                        lodBias:(float)lodBias
+                        atIndex:(NSUInteger)index {
+    (void)lodMinClamp;
+    (void)lodMaxClamp;
+    (void)lodBias;
+    [self setFragmentSamplerState:sampler atIndex:index];
+}
+
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
+                  lodMinClamp:(float)lodMinClamp
+                  lodMaxClamp:(float)lodMaxClamp
+                      lodBias:(float)lodBias
+                      atIndex:(NSUInteger)index {
+    (void)lodMinClamp;
+    (void)lodMaxClamp;
+    (void)lodBias;
+    [self setVertexSamplerState:sampler atIndex:index];
 }
 
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
@@ -9940,6 +10488,9 @@ static enum a7xx_prim_type m2a_prim_type_from_mtl(MTLPrimitiveType pt) {
                 (void)m2a_cmdbuf_attach_bo([_commandBuffer coreCmdBuf], dstCa->bo);
             }
             _singleSampleRedirectMask |= (1u << colorAttachmentIndex);
+            if (!_isBB && rtex->_iosurface != NULL && _commandBuffer) {
+                [_commandBuffer markWroteCrossProcIOSurface];
+            }
             if (colorAttachmentIndex == 0u && _colorResolveLevels[0] == 0u &&
                 _colorResolveSlices[0] == 0u) {
                 m2a_attach_redirect_color0_shadow(_commandBuffer, _coreCB, _devState, _isBB, rtex, dstCa,
@@ -10649,18 +11200,6 @@ static inline enum a7xx_pixel_format m2a_blit_raw_copy_format(enum a7xx_pixel_fo
             a7xx_prof_emit_cb_start([_commandBuffer coreCmdBuf]);
             a7xx_hw_emit_blit([_commandBuffer coreCmdBuf], &op);
             [_commandBuffer markHasGpuWork];
-            uint32_t tm = [dstTex hwLayout] ? (uint32_t)[dstTex hwLayout]->tile_mode : 0u;
-            uint32_t unalign = ((sourceOffset & 63u) != 0u || (sourceBytesPerRow & 63u) != 0u) ? 1u : 0u;
-            char wbKey[64];
-            snprintf(wbKey, sizeof(wbKey), "b2t:%u:%u:%u",
-                     (unsigned)[dstTex hwPixelFormat], tm, unalign);
-            char wbLine[192];
-            snprintf(wbLine, sizeof(wbLine),
-                     "M2A_WB pid=%d op=b2t fmt=%u sz=%ux%u p=%u off=%u tm=%u",
-                     (int)getpid(), (unsigned)[dstTex hwPixelFormat],
-                     (unsigned)sourceSize.width, (unsigned)sourceSize.height,
-                     (unsigned)sourceBytesPerRow, (unsigned)(sourceOffset & 63u), tm);
-            m2a_plugin_diag_note(_device, "WB", "b2t", wbKey, wbLine);
         }
     }
 }

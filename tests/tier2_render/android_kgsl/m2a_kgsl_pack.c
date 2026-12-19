@@ -1,12 +1,12 @@
 #include "m2a_kgsl_pack.h"
 #include "m2a_diff_pack_fmt.h"
 
-#include "hw/a7xx/a7xx_bindless.h"
-#include "hw/a7xx/a7xx_blit.h"
-#include "hw/a7xx/a7xx_pipeline.h"
-#include "hw/a7xx/a7xx_pm4.h"
-#include "hw/a7xx/a7xx_render.h"
-#include "hw/a7xx/a7xx_texture.h"
+#include "hw/adreno/adreno_bindless.h"
+#include "hw/adreno/adreno_blit.h"
+#include "hw/adreno/adreno_pipeline.h"
+#include "hw/adreno/adreno_pm4.h"
+#include "hw/adreno/adreno_render.h"
+#include "hw/adreno/adreno_texture.h"
 #include "m2a/m2a_transport.h"
 
 #include <errno.h>
@@ -153,8 +153,15 @@ fill_sampler_desc(const struct m2a_pack_sampler *s, struct a7xx_sampler_desc *ou
     out->unnormalized_coords = (s->pixel_coord != 0u);
 }
 
+struct pack_pvtmem_cfg {
+    struct m2a_bo *bo;
+    uint32_t per_fiber;
+    uint32_t per_sp;
+};
+
 static void
 fill_vs_desc(const struct m2a_pack_shader *sh, struct m2a_bo *shader_bo, uint64_t off,
+             const struct pack_pvtmem_cfg *pvt,
              struct a7xx_vs_desc *out)
 {
     memset(out, 0, sizeof(*out));
@@ -200,10 +207,26 @@ fill_vs_desc(const struct m2a_pack_shader *sh, struct m2a_bo *shader_bo, uint64_
     out->immediate_dwords = im;
     out->immediates_dst_vec4 = sh->imm_dst_vec4;
     if (im > 0u) memcpy(out->immediates, sh->immediates, im * sizeof(uint32_t));
+    if (sh->consts_ubo_idx >= 0 && sh->constant_data_size > 0u) {
+        out->has_consts_ubo = true;
+        out->consts_ubo_slot = (uint32_t)sh->consts_ubo_idx;
+        out->constant_data_offset = sh->constant_data_offset;
+        out->constant_data_size = sh->constant_data_size;
+    }
+    out->num_driver_params = sh->num_driver_params;
+    out->driver_params_dst_vec4 = sh->driver_params_dst_vec4;
+    if (sh->pvtmem_bytes > 0u && pvt && pvt->bo) {
+        out->pvtmem_bytes = sh->pvtmem_bytes;
+        out->pvtmem_per_wave = (sh->flags & M2A_PSF_PVTMEM_PER_WAVE) != 0u;
+        out->pvtmem_bo = pvt->bo;
+        out->pvtmem_per_fiber = pvt->per_fiber;
+        out->pvtmem_per_sp = pvt->per_sp;
+    }
 }
 
 static void
 fill_fs_desc(const struct m2a_pack_shader *sh, struct m2a_bo *shader_bo, uint64_t off,
+             const struct pack_pvtmem_cfg *pvt, struct m2a_bo *dp_bo,
              struct a7xx_fs_desc *out)
 {
     memset(out, 0, sizeof(*out));
@@ -235,6 +258,7 @@ fill_fs_desc(const struct m2a_pack_shader *sh, struct m2a_bo *shader_bo, uint64_
     out->fragcoord_compmask = sh->fragcoord_compmask;
     out->frag_face = (sh->flags & M2A_PSF_FRAG_FACE) != 0u;
     out->uses_fb_fetch = (sh->flags & M2A_PSF_USES_FBFETCH) != 0u;
+    out->dual_src_blend = (sh->flags & M2A_PSF_DUAL_SRC_BLEND) != 0u;
     out->mrt_half_mask = sh->mrt_half_mask;
     out->posz_regid = sh->posz_regid;
 
@@ -288,6 +312,27 @@ fill_fs_desc(const struct m2a_pack_shader *sh, struct m2a_bo *shader_bo, uint64_
     out->immediate_dwords = im;
     out->immediates_dst_vec4 = sh->imm_dst_vec4;
     if (im > 0u) memcpy(out->immediates, sh->immediates, im * sizeof(uint32_t));
+    if (sh->consts_ubo_idx >= 0 && sh->constant_data_size > 0u) {
+        out->has_consts_ubo = true;
+        out->consts_ubo_slot = (uint32_t)sh->consts_ubo_idx;
+        out->constant_data_offset = sh->constant_data_offset;
+        out->constant_data_size = sh->constant_data_size;
+    }
+    out->num_driver_params = sh->num_driver_params;
+    out->driver_params_dst_vec4 = sh->driver_params_dst_vec4;
+    if (sh->driver_params_ubo_idx >= 0 && sh->driver_params_ubo_size > 0u && dp_bo) {
+        out->has_driver_params_ubo = true;
+        out->driver_params_ubo_slot = (uint32_t)sh->driver_params_ubo_idx;
+        out->driver_params_ubo_size = sh->driver_params_ubo_size;
+        out->driver_params_bo = dp_bo;
+    }
+    if (sh->pvtmem_bytes > 0u && pvt && pvt->bo) {
+        out->pvtmem_bytes = sh->pvtmem_bytes;
+        out->pvtmem_per_wave = (sh->flags & M2A_PSF_PVTMEM_PER_WAVE) != 0u;
+        out->pvtmem_bo = pvt->bo;
+        out->pvtmem_per_fiber = pvt->per_fiber;
+        out->pvtmem_per_sp = pvt->per_sp;
+    }
 }
 
 struct pack_tex_obj {
@@ -338,12 +383,6 @@ out_pack_append(struct out_pack_buf *op, const struct m2a_pack_case *c,
     e->payload_off = off;
 }
 
-struct pack_pvtmem_cfg {
-    struct m2a_bo *bo;
-    uint32_t per_fiber;
-    uint32_t per_sp;
-};
-
 static uint32_t
 next_pow2_u32(uint32_t v)
 {
@@ -371,78 +410,6 @@ alloc_pvtmem_bo(struct m2a_device *dev, uint32_t pvtmem_bytes, struct pack_pvtme
     return M2A_OK;
 }
 
-static void
-emit_gfx_pvtmem(struct m2a_cs *cs, struct m2a_cmdbuf *cb,
-                const struct m2a_pack_shader *sh, const struct pack_pvtmem_cfg *pvt,
-                bool is_fs)
-{
-    if (!sh || sh->pvtmem_bytes == 0u || !pvt || !pvt->bo) return;
-    if (cb) m2a_cmdbuf_attach_bo(cb, pvt->bo);
-    uint32_t param = (pvt->per_fiber >> 9) & 0xffu;
-    uint32_t per_wave = (sh->flags & M2A_PSF_PVTMEM_PER_WAVE) ? (1u << 31) : 0u;
-    uint32_t sz_reg = ((pvt->per_sp >> 12) & 0x3ffffu) | per_wave;
-    uint32_t hw_stk = (pvt->per_sp >> 11) & 0x7ffffu;
-    if (!m2a_cs_reserve(cs, 8u)) return;
-    if (is_fs) {
-        m2a_cs_pkt4(cs, M2A_REG_A7XX_SP_FS_PVT_MEM_PARAM, 4u);
-        m2a_cs_emit(cs, param);
-        m2a_cs_emit64(cs, pvt->bo->iova);
-        m2a_cs_emit(cs, sz_reg);
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_FS_PVT_MEM_HW_STACK_OFFSET, hw_stk);
-    } else {
-        m2a_cs_pkt4(cs, M2A_REG_A7XX_SP_VS_PVT_MEM_PARAM, 4u);
-        m2a_cs_emit(cs, param);
-        m2a_cs_emit64(cs, pvt->bo->iova);
-        m2a_cs_emit(cs, sz_reg);
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_VS_PVT_MEM_HW_STACK_OFFSET, hw_stk);
-    }
-}
-
-static void
-patch_cs_pvtmem(struct m2a_cs *cs, struct m2a_cmdbuf *cb,
-                const struct m2a_pack_shader *sh, const struct pack_pvtmem_cfg *pvt)
-{
-    if (!sh || sh->pvtmem_bytes == 0u || !pvt || !pvt->bo) return;
-    if (cb) m2a_cmdbuf_attach_bo(cb, pvt->bo);
-    uint32_t dw = m2a_cs_dwords(cs);
-    uint32_t hdr_obj = m2a_pm4_pkt4_hdr(M2A_REG_A7XX_SP_CS_OBJ_FIRST_EXEC_OFFSET, 7u);
-    uint32_t hdr_stk = m2a_pm4_pkt4_hdr(M2A_REG_A7XX_SP_CS_PVT_MEM_HW_STACK_OFFSET, 1u);
-    uint32_t param = (pvt->per_fiber >> 9) & 0xffu;
-    uint32_t per_wave = (sh->flags & M2A_PSF_PVTMEM_PER_WAVE) ? (1u << 31) : 0u;
-    uint32_t sz_reg = ((pvt->per_sp >> 12) & 0x3ffffu) | per_wave;
-    uint32_t hw_stk = (pvt->per_sp >> 11) & 0x7ffffu;
-    for (uint32_t i = 0u; i + 7u < dw; i++) {
-        if (cs->start[i] == hdr_obj) {
-            cs->start[i + 4u] = param;
-            cs->start[i + 5u] = (uint32_t)(pvt->bo->iova & 0xffffffffULL);
-            cs->start[i + 6u] = (uint32_t)(pvt->bo->iova >> 32);
-            cs->start[i + 7u] = sz_reg;
-        } else if (cs->start[i] == hdr_stk && i + 1u < dw) {
-            cs->start[i + 1u] = hw_stk;
-        }
-    }
-}
-
-static void
-emit_stage_consts_ubo(struct m2a_cs *cs, uint32_t opcode, enum m2a_a7xx_state_block sb,
-                      const struct m2a_pack_shader *sh, uint64_t sh_iova,
-                      struct m2a_bo *dp_bo)
-{
-    if (sh->consts_ubo_idx >= 0 && sh->constant_data_size > 0u) {
-        uint32_t desc[16];
-        a7xx_pack_ubo_desc64(desc, sh_iova + sh->constant_data_offset, sh->constant_data_size);
-        a7xx_emit_load_state6_direct(cs, opcode, (uint32_t)sh->consts_ubo_idx,
-                                     M2A_A7XX_ST_UBO, sb, 1u, desc, 2u);
-    }
-    if (sh->driver_params_ubo_idx >= 0 && sh->driver_params_ubo_size > 0u && dp_bo) {
-        uint32_t desc[16];
-        a7xx_pack_ubo_desc64(desc, dp_bo->iova, 64ULL);
-        a7xx_emit_load_state6_direct(cs, opcode, (uint32_t)sh->driver_params_ubo_idx,
-                                     M2A_A7XX_ST_UBO, sb, 1u, desc, 2u);
-    }
-}
-
-/* Builds bindless set tables (0, 1, 2) for a slice of pack bindings, tracking BOs to free. */
 static m2a_status_t
 build_bindless_sets(struct m2a_device *dev, struct m2a_cmdbuf *cb,
                     const struct m2a_pack_bind *binds, uint32_t nbinds,
@@ -455,24 +422,24 @@ build_bindless_sets(struct m2a_device *dev, struct m2a_cmdbuf *cb,
                     const struct m2a_bo *temp_tex_bo,
                     const struct a7xx_tex_layout *temp_tex_l,
                     uint32_t temp_tex_slot,
-                    struct m2a_bo *set_bos[6],
-                    uint64_t set_iova[6],
-                    uint32_t set_desc_sz[6])
+                    struct m2a_bo *set_bos[M2A_A7XX_MAX_BINDLESS_SETS],
+                    uint64_t set_iova[M2A_A7XX_MAX_BINDLESS_SETS],
+                    uint32_t set_desc_sz[M2A_A7XX_MAX_BINDLESS_SETS])
 {
-    memset(set_bos, 0, sizeof(struct m2a_bo *) * 6u);
-    memset(set_iova, 0, sizeof(uint64_t) * 6u);
-    memset(set_desc_sz, 0, sizeof(uint32_t) * 6u);
+    memset(set_bos, 0, sizeof(struct m2a_bo *) * M2A_A7XX_MAX_BINDLESS_SETS);
+    memset(set_iova, 0, sizeof(uint64_t) * M2A_A7XX_MAX_BINDLESS_SETS);
+    memset(set_desc_sz, 0, sizeof(uint32_t) * M2A_A7XX_MAX_BINDLESS_SETS);
 
-    uint32_t max_slot[6] = {0};
-    bool has_set[6] = {false};
+    uint32_t max_slot[M2A_A7XX_MAX_BINDLESS_SETS] = {0};
+    bool has_set[M2A_A7XX_MAX_BINDLESS_SETS] = {false};
     for (uint32_t i = 0u; i < nbinds; i++) {
         uint32_t s = binds[i].set;
-        if (s >= 6u) continue;
+        if (s >= M2A_A7XX_MAX_BINDLESS_SETS) continue;
         if (!has_set[s] || binds[i].slot > max_slot[s]) max_slot[s] = binds[i].slot;
         has_set[s] = true;
     }
 
-    for (uint32_t s = 0u; s < 6u; s++) {
+    for (uint32_t s = 0u; s < M2A_A7XX_MAX_BINDLESS_SETS; s++) {
         if (!has_set[s]) continue;
         uint32_t stride = a7xx_bindless_set_stride_bytes(s);
         uint64_t tbl_sz = (uint64_t)(max_slot[s] + 1u) * stride;
@@ -490,6 +457,8 @@ build_bindless_sets(struct m2a_device *dev, struct m2a_cmdbuf *cb,
 
             if (b->kind == M2A_PACK_BIND_UBO || b->kind == M2A_PACK_BIND_IBO_RO ||
                 b->kind == M2A_PACK_BIND_IBO_RW) {
+                const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
+                const bool is_a8xx = (chip && chip->gen == M2A_GEN_8XX);
                 struct m2a_bo *bo = (rw_buf_override && rw_buf_override[i])
                                         ? rw_buf_override[i]
                                         : (b->res_idx < n_ro_bufs ? ro_bufs[b->res_idx] : NULL);
@@ -499,6 +468,8 @@ build_bindless_sets(struct m2a_device *dev, struct m2a_cmdbuf *cb,
                 m2a_cmdbuf_attach_bo(cb, bo);
                 if (b->kind == M2A_PACK_BIND_UBO) {
                     a7xx_pack_ubo_desc64(desc, bo->iova, sz);
+                } else if (is_a8xx) {
+                    a8xx_pack_ibo_buf_desc64(desc, bo->iova, sz, b->elem_bytes ? b->elem_bytes : 4u);
                 } else {
                     a7xx_pack_ibo_buf_desc64(desc, bo->iova, sz, b->elem_bytes ? b->elem_bytes : 4u);
                 }
@@ -541,8 +512,10 @@ build_bindless_sets(struct m2a_device *dev, struct m2a_cmdbuf *cb,
                 tv.layer_count = 1u;
                 a7xx_pack_tex_const64(desc, &tv);
             } else if (b->kind == M2A_PACK_BIND_SAMPLER) {
+                const struct m2a_chip_info *chip = m2a_device_chip_info(dev);
                 struct a7xx_sampler_desc sd;
                 fill_sampler_desc(&b->sampler, &sd);
+                sd.gen = adreno_gen_ops_for_chip(chip);
                 a7xx_pack_tex_samp16(desc, &sd);
             }
 
@@ -623,7 +596,19 @@ run_compute_case(struct m2a_device *dev, struct m2a_queue *q,
                              M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, false, &rw_imgs[i]) != M2A_OK) {
                 goto fail_cleanup;
             }
-            memset(m2a_bo_cpu_map(rw_imgs[i]), 0, (size_t)rw_img_ls[i].total_size);
+            uint8_t *dst_img = (uint8_t *)m2a_bo_cpu_map(rw_imgs[i]);
+            memset(dst_img, 0, (size_t)rw_img_ls[i].total_size);
+            if (b->res_idx < n_ro_texs && ro_texs[b->res_idx].bo) {
+                const uint8_t *src_img = (const uint8_t *)m2a_bo_cpu_map(ro_texs[b->res_idx].bo);
+                const struct a7xx_tex_layout *sl = &ro_texs[b->res_idx].layout;
+                uint32_t row_bytes = td.width * rw_img_ls[i].cpp;
+                if (row_bytes > sl->pitch0) row_bytes = sl->pitch0;
+                if (row_bytes > rw_img_ls[i].pitch0) row_bytes = rw_img_ls[i].pitch0;
+                for (uint32_t y = 0u; y < td.height; y++) {
+                    memcpy(dst_img + (size_t)y * rw_img_ls[i].pitch0,
+                           src_img + (size_t)y * sl->pitch0, row_bytes);
+                }
+            }
             m2a_bo_sync_cache(rw_imgs[i], 0ULL, rw_img_ls[i].total_size, M2A_CACHE_CLEAN);
             if (b->is_output && !out_img) {
                 out_img = rw_imgs[i];
@@ -635,9 +620,9 @@ run_compute_case(struct m2a_device *dev, struct m2a_queue *q,
     struct m2a_cmdbuf *cb = NULL;
     if (m2a_cmdbuf_begin(q, &cb) != M2A_OK) goto fail_cleanup;
 
-    struct m2a_bo *set_bos[6];
-    uint64_t set_iova[6];
-    uint32_t set_desc_sz[6];
+    struct m2a_bo *set_bos[M2A_A7XX_MAX_BINDLESS_SETS];
+    uint64_t set_iova[M2A_A7XX_MAX_BINDLESS_SETS];
+    uint32_t set_desc_sz[M2A_A7XX_MAX_BINDLESS_SETS];
     if (build_bindless_sets(dev, cb, c->cs_binds, c->num_cs_binds,
                             ro_bufs, buf_specs, n_ro_bufs, ro_texs, n_ro_texs,
                             rw_bufs, rw_imgs, rw_img_ls, NULL, NULL, ~0u,
@@ -666,26 +651,11 @@ run_compute_case(struct m2a_device *dev, struct m2a_queue *q,
         };
         if (alloc_upload_bo(dev, 64ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
                             dp_dw, &dp_bo) != M2A_OK) {
-            goto fail_cleanup;
-        }
-        m2a_cmdbuf_attach_bo(cb, dp_bo);
-    }
-
-    struct m2a_bo *cs_bo = NULL;
-    struct m2a_cs local_cs;
-    bool need_custom_cs = (sh->consts_ubo_idx >= 0 && sh->constant_data_size > 0u) || need_dp ||
-                          (sh->pvtmem_bytes > 0u && pvt && pvt->bo);
-    if (need_custom_cs) {
-        if (m2a_bo_alloc(dev, 4096ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &cs_bo) != M2A_OK ||
-            m2a_cs_init(&local_cs, cs_bo) != M2A_OK) {
-            if (cs_bo) m2a_bo_release(cs_bo);
-            if (dp_bo) m2a_bo_release(dp_bo);
-            for (uint32_t s = 0u; s < 6u; s++) if (set_bos[s]) m2a_bo_release(set_bos[s]);
+            for (uint32_t s = 0u; s < M2A_A7XX_MAX_BINDLESS_SETS; s++) if (set_bos[s]) m2a_bo_release(set_bos[s]);
             m2a_cmdbuf_release(cb);
             goto fail_cleanup;
         }
-        emit_stage_consts_ubo(&local_cs, M2A_CP_LOAD_STATE6_FRAG, M2A_A7XX_SB_CS_SHADER,
-                              sh, shader_bo->iova + shader_offs[c->cs_shader_idx], dp_bo);
+        m2a_cmdbuf_attach_bo(cb, dp_bo);
     }
 
     struct m2a_compute_dispatch disp;
@@ -713,32 +683,45 @@ run_compute_case(struct m2a_device *dev, struct m2a_queue *q,
     disp.workgroup_id_regid = sh->workgroup_id_regid;
     disp.workgroup_size_regid = sh->workgroup_size_regid;
     disp.workgroup_offset_regid = sh->workgroup_offset_regid;
-    disp.local_size[0] = c->local_size[0] ? c->local_size[0] : (sh->local_size[0] ? sh->local_size[0] : 64u);
-    disp.local_size[1] = c->local_size[1] ? c->local_size[1] : (sh->local_size[1] ? sh->local_size[1] : 1u);
-    disp.local_size[2] = c->local_size[2] ? c->local_size[2] : (sh->local_size[2] ? sh->local_size[2] : 1u);
-    disp.workgroups[0] = c->workgroups[0] ? c->workgroups[0] : 1u;
-    disp.workgroups[1] = c->workgroups[1] ? c->workgroups[1] : 1u;
-    disp.workgroups[2] = c->workgroups[2] ? c->workgroups[2] : 1u;
+    disp.local_size[0] = lx;
+    disp.local_size[1] = ly;
+    disp.local_size[2] = lz;
+    disp.workgroups[0] = gx;
+    disp.workgroups[1] = gy;
+    disp.workgroups[2] = gz;
     disp.const_dwords = sh->imm_dwords ? sh->immediates : NULL;
     disp.const_dword_count = sh->imm_dwords;
     disp.const_dst_vec4 = sh->imm_dst_vec4;
+    if (sh->consts_ubo_idx >= 0 && sh->constant_data_size > 0u) {
+        disp.has_consts_ubo = true;
+        disp.consts_ubo_slot = (uint32_t)sh->consts_ubo_idx;
+        disp.constant_data_offset = sh->constant_data_offset;
+        disp.constant_data_size = sh->constant_data_size;
+    }
+    if (need_dp && dp_bo) {
+        disp.has_driver_params_ubo = true;
+        disp.driver_params_ubo_slot = (uint32_t)sh->driver_params_ubo_idx;
+        disp.driver_params_ubo_size = sh->driver_params_ubo_size;
+        disp.driver_params_bo = dp_bo;
+        disp.driver_params_offset = 0ULL;
+    }
+    if (sh->pvtmem_bytes > 0u && pvt && pvt->bo) {
+        disp.pvtmem_bytes = sh->pvtmem_bytes;
+        disp.pvtmem_per_wave = (sh->flags & M2A_PSF_PVTMEM_PER_WAVE) != 0u;
+        disp.pvtmem_bo = pvt->bo;
+        disp.pvtmem_per_fiber = pvt->per_fiber;
+        disp.pvtmem_per_sp = pvt->per_sp;
+    }
     disp.chip = chip;
-    for (uint32_t s = 0u; s < 6u; s++) disp.set_iova_override[s] = set_iova[s];
-    if (need_custom_cs) disp.cs = &local_cs;
+    for (uint32_t s = 0u; s < M2A_A7XX_MAX_BINDLESS_SETS; s++) disp.set_iova_override[s] = set_iova[s];
 
-    for (uint32_t s = 0u; s < 6u; s++) {
+    for (uint32_t s = 0u; s < M2A_A7XX_MAX_BINDLESS_SETS; s++) {
         if (set_bos[s]) {
             m2a_cmdbuf_attach_bo(cb, set_bos[s]);
             m2a_bo_release(set_bos[s]);
         }
     }
-    a7xx_hw_emit_compute(cb, &disp);
-    if (need_custom_cs) {
-        patch_cs_pvtmem(&local_cs, cb, sh, pvt);
-        m2a_bo_sync_cache(cs_bo, 0ULL, (uint64_t)m2a_cs_dwords(&local_cs) * 4ULL, M2A_CACHE_CLEAN);
-        m2a_cmdbuf_add_ib(cb, cs_bo, m2a_cs_dwords(&local_cs));
-        m2a_bo_release(cs_bo);
-    }
+    m2a_hw_ops_for_chip(chip)->emit_compute(cb, &disp);
 
     uint64_t ep = 0ULL;
     m2a_status_t st = m2a_cmdbuf_commit(cb, &ep);
@@ -747,8 +730,10 @@ run_compute_case(struct m2a_device *dev, struct m2a_queue *q,
     if (dp_bo) m2a_bo_release(dp_bo);
     uint64_t kgsl_ns = kgsl ? m2a_android_kgsl_last_gpu_time_ns(kgsl) : (pack_now_ns() - t0);
 
+    uint32_t ret_st = 0u;
     if (st != M2A_OK) {
         out_pack_append(op, c, NULL, c->out_bytes, 2u, kgsl_ns);
+        ret_st = 2u;
         goto fail_cleanup_ok;
     }
 
@@ -775,15 +760,15 @@ run_compute_case(struct m2a_device *dev, struct m2a_queue *q,
         out_pack_append(op, c, NULL, c->out_bytes, 3u, kgsl_ns);
     }
 
+fail_cleanup_ok:
     for (uint32_t i = 0u; i < M2A_PACK_MAX_CS_BINDS; i++) {
         if (rw_bufs[i]) m2a_bo_release(rw_bufs[i]);
         if (rw_imgs[i]) m2a_bo_release(rw_imgs[i]);
     }
-    return 0u;
+    return ret_st;
 
 fail_cleanup:
     out_pack_append(op, c, NULL, c->out_bytes, 2u, pack_now_ns() - t0);
-fail_cleanup_ok:
     for (uint32_t i = 0u; i < M2A_PACK_MAX_CS_BINDS; i++) {
         if (rw_bufs[i]) m2a_bo_release(rw_bufs[i]);
         if (rw_imgs[i]) m2a_bo_release(rw_imgs[i]);
@@ -872,7 +857,7 @@ run_render_case(struct m2a_device *dev, struct m2a_queue *q,
     struct m2a_bo *ds_bos[M2A_PACK_MAX_PASSES] = {NULL};
     struct a7xx_tex_layout ds_ls[M2A_PACK_MAX_PASSES];
     struct m2a_bo *dp_bos[M2A_PACK_MAX_PASSES * M2A_PACK_MAX_DRAWS] = {NULL};
-    struct m2a_bo *set_bos[M2A_PACK_MAX_PASSES * M2A_PACK_MAX_DRAWS * 6u] = {NULL};
+    struct m2a_bo *set_bos[M2A_PACK_MAX_PASSES * M2A_PACK_MAX_DRAWS * M2A_A7XX_MAX_BINDLESS_SETS] = {NULL};
     uint32_t dp_cnt = 0u, set_cnt = 0u;
     memset(rt_ls, 0, sizeof(rt_ls));
     memset(res_ls, 0, sizeof(res_ls));
@@ -996,10 +981,20 @@ run_render_case(struct m2a_device *dev, struct m2a_queue *q,
             const struct m2a_pack_shader *vs = &shaders[dr->vs_shader_idx];
             const struct m2a_pack_shader *fs = &shaders[dr->fs_shader_idx];
 
+            struct m2a_bo *dp_bo = NULL;
+            if (fs->driver_params_ubo_idx >= 0 && fs->driver_params_ubo_size > 0u) {
+                uint32_t dpw[4] = {(fs->flags & M2A_PSF_DOUBLE_THREADSIZE) ? 128u : 64u, 0u, 0u, 0u};
+                if (alloc_upload_bo(dev, 64ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
+                                    dpw, &dp_bo) == M2A_OK) {
+                    m2a_cmdbuf_attach_bo(cb, dp_bo);
+                    dp_bos[dp_cnt++] = dp_bo;
+                }
+            }
+
             struct a7xx_graphics_pipeline_desc pd;
             memset(&pd, 0, sizeof(pd));
-            fill_vs_desc(vs, shader_bo, shader_offs[dr->vs_shader_idx], &pd.vs);
-            fill_fs_desc(fs, shader_bo, shader_offs[dr->fs_shader_idx], &pd.fs);
+            fill_vs_desc(vs, shader_bo, shader_offs[dr->vs_shader_idx], pvt, &pd.vs);
+            fill_fs_desc(fs, shader_bo, shader_offs[dr->fs_shader_idx], pvt, dp_bo, &pd.fs);
             pd.prim_type = A7XX_PRIM_TRILIST;
             pd.samples = samples;
             pd.mrt_count = color_cnt;
@@ -1072,9 +1067,9 @@ run_render_case(struct m2a_device *dev, struct m2a_queue *q,
                     tbo = res_bos[tp] ? res_bos[tp] : rt_bos[tp][0];
                     tl  = res_bos[tp] ? &res_ls[tp] : &rt_ls[tp][0];
                 }
-                struct m2a_bo *draw_sets[6];
-                uint64_t draw_iova[6];
-                uint32_t draw_dsz[6];
+                struct m2a_bo *draw_sets[M2A_A7XX_MAX_BINDLESS_SETS];
+                uint64_t draw_iova[M2A_A7XX_MAX_BINDLESS_SETS];
+                uint32_t draw_dsz[M2A_A7XX_MAX_BINDLESS_SETS];
                 if (build_bindless_sets(dev, cb, dr->fs_binds, dr->num_fs_binds,
                                         ro_bufs, buf_specs, n_ro_bufs, ro_texs, n_ro_texs,
                                         NULL, NULL, NULL, tbo, tl, dr->temp_tex_bind_slot,
@@ -1082,7 +1077,7 @@ run_render_case(struct m2a_device *dev, struct m2a_queue *q,
                     (void)a7xx_render_pass_end(enc);
                     goto fail_render_cb;
                 }
-                for (uint32_t s = 0u; s < 6u; s++) {
+                for (uint32_t s = 0u; s < M2A_A7XX_MAX_BINDLESS_SETS; s++) {
                     if (draw_sets[s]) {
                         a7xx_render_bind_bindless(enc, s, draw_sets[s], 0ULL,
                                                   (uint32_t)a7xx_bindless_set_desc_size(s));
@@ -1090,29 +1085,6 @@ run_render_case(struct m2a_device *dev, struct m2a_queue *q,
                     }
                 }
             }
-
-            struct m2a_bo *dp_bo = NULL;
-            if (fs->driver_params_ubo_idx >= 0 && fs->driver_params_ubo_size > 0u) {
-                uint32_t dpw[4] = {(fs->flags & M2A_PSF_DOUBLE_THREADSIZE) ? 128u : 64u, 0u, 0u, 0u};
-                if (alloc_upload_bo(dev, 64ULL, M2A_BO_GPU_READ_ONLY | M2A_BO_CPU_CACHED,
-                                    dpw, &dp_bo) == M2A_OK) {
-                    m2a_cmdbuf_attach_bo(cb, dp_bo);
-                    dp_bos[dp_cnt++] = dp_bo;
-                }
-            }
-            struct m2a_cs *dcs = enc->use_gmem ? &enc->draw_cs : enc->cs;
-            if (m2a_cs_reserve(dcs, 8u)) {
-                m2a_cs_write_reg32(dcs, M2A_REG_A7XX_SP_MODE_CONTROL, 0x5u);
-                m2a_cs_write_reg32(dcs, M2A_REG_A7XX_SP_TP_MODE_CNTL, 0xa2u);
-                m2a_cs_write_reg32(dcs, M2A_REG_A7XX_SP_FLOAT_CNTL, 0u);
-            }
-            (void)a7xx_gfx_state_flush_dirty(&enc->gfx, dcs);
-            emit_gfx_pvtmem(dcs, cb, vs, pvt, false);
-            emit_gfx_pvtmem(dcs, cb, fs, pvt, true);
-            emit_stage_consts_ubo(dcs, M2A_CP_LOAD_STATE6_GEOM, M2A_A7XX_SB_VS_SHADER,
-                                  vs, shader_bo->iova + shader_offs[dr->vs_shader_idx], NULL);
-            emit_stage_consts_ubo(dcs, M2A_CP_LOAD_STATE6_FRAG, M2A_A7XX_SB_FS_SHADER,
-                                  fs, shader_bo->iova + shader_offs[dr->fs_shader_idx], dp_bo);
 
             if (dr->ib_buf_idx != ~0u && dr->ib_buf_idx < n_ro_bufs && ro_bufs[dr->ib_buf_idx]) {
                 a7xx_render_draw_indexed(enc, ro_bufs[dr->ib_buf_idx], 0ULL, A7XX_INDEX_16,
@@ -1137,8 +1109,10 @@ run_render_case(struct m2a_device *dev, struct m2a_queue *q,
     cb = NULL;
     uint64_t kgsl_ns = kgsl ? m2a_android_kgsl_last_gpu_time_ns(kgsl) : (pack_now_ns() - t0);
 
+    uint32_t ret_st = 0u;
     if (st != M2A_OK) {
         out_pack_append(op, c, NULL, c->out_bytes, 2u, kgsl_ns);
+        ret_st = 2u;
         goto cleanup_only;
     }
 
@@ -1157,6 +1131,7 @@ run_render_case(struct m2a_device *dev, struct m2a_queue *q,
 
     if (!out_bo || !out_l) {
         out_pack_append(op, c, NULL, c->out_bytes, 3u, kgsl_ns);
+        ret_st = 3u;
         goto cleanup_only;
     }
 
@@ -1193,7 +1168,7 @@ cleanup_only:
         if (res_bos[p]) m2a_bo_release(res_bos[p]);
         if (ds_bos[p]) m2a_bo_release(ds_bos[p]);
     }
-    return 0u;
+    return ret_st;
 
 fail_render_cb:
     if (cb) m2a_cmdbuf_release(cb);
@@ -1241,6 +1216,28 @@ write_out_pack(const struct out_pack_buf *op, const char *path)
     return ok ? 0 : 1;
 }
 
+static void
+emit_pack_init_hw(struct m2a_device *dev, struct m2a_queue *q,
+                  const struct m2a_chip_info *chip)
+{
+    struct m2a_bo *init_bo = NULL;
+    struct m2a_cmdbuf *icb = NULL;
+    if (m2a_bo_alloc(dev, 4096ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &init_bo) == M2A_OK &&
+        m2a_cmdbuf_begin(q, &icb) == M2A_OK) {
+        struct m2a_cs ics;
+        m2a_cs_init(&ics, init_bo);
+        m2a_hw_ops_for_chip(chip)->emit_init_hw(&ics, chip);
+        m2a_bo_sync_cache(init_bo, 0ULL, (uint64_t)m2a_cs_dwords(&ics) * 4ULL, M2A_CACHE_CLEAN);
+        m2a_cmdbuf_add_ib(icb, init_bo, m2a_cs_dwords(&ics));
+        uint64_t ep = 0ULL;
+        if (m2a_cmdbuf_commit(icb, &ep) == M2A_OK) {
+            (void)m2a_cmdbuf_wait_completed(icb, UINT64_MAX);
+        }
+        m2a_cmdbuf_release(icb);
+    }
+    if (init_bo) m2a_bo_release(init_bo);
+}
+
 int
 m2a_kgsl_run_pack(struct m2a_device *dev, void *kgsl,
                   const char *pack_path, const char *out_path,
@@ -1279,25 +1276,8 @@ m2a_kgsl_run_pack(struct m2a_device *dev, void *kgsl,
         return 1;
     }
 
-    /* Emit A7xx init_hw once. */
-    {
-        struct m2a_bo *init_bo = NULL;
-        struct m2a_cmdbuf *icb = NULL;
-        if (m2a_bo_alloc(dev, 4096ULL, M2A_BO_CMD_STREAM | M2A_BO_CPU_CACHED, true, &init_bo) == M2A_OK &&
-            m2a_cmdbuf_begin(q, &icb) == M2A_OK) {
-            struct m2a_cs ics;
-            m2a_cs_init(&ics, init_bo);
-            m2a_a7xx_hw_ops()->emit_init_hw(&ics, chip);
-            m2a_bo_sync_cache(init_bo, 0ULL, (uint64_t)m2a_cs_dwords(&ics) * 4ULL, M2A_CACHE_CLEAN);
-            m2a_cmdbuf_add_ib(icb, init_bo, m2a_cs_dwords(&ics));
-            uint64_t ep = 0ULL;
-            if (m2a_cmdbuf_commit(icb, &ep) == M2A_OK) {
-                (void)m2a_cmdbuf_wait_completed(icb, UINT64_MAX);
-            }
-            m2a_cmdbuf_release(icb);
-        }
-        if (init_bo) m2a_bo_release(init_bo);
-    }
+    /* Emit hardware init once (dispatch Gen7 vs Gen8 via chip). */
+    emit_pack_init_hw(dev, q, chip);
 
     /* Upload all shaders into one contiguous shader BO. */
     uint64_t total_sh_bytes = 0ULL;
@@ -1370,6 +1350,16 @@ m2a_kgsl_run_pack(struct m2a_device *dev, void *kgsl,
         else fail_cnt++;
         if (verbose || st != 0u) {
             printf("CASE[%u/%u] %-24s status=%u\n", ci + 1u, hdr->num_cases, c->id, st);
+        }
+        if (st != 0u) {
+            /* Recreate queue + re-init HW so a context fault never poisons subsequent cases. */
+            m2a_queue_destroy(q);
+            q = NULL;
+            if (m2a_queue_create(dev, 0u, &q) != M2A_OK) {
+                fprintf(stderr, "ERROR recreating queue after %s\n", c->id);
+                break;
+            }
+            emit_pack_init_hw(dev, q, chip);
         }
     }
 

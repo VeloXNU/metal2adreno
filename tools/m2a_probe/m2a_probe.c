@@ -8,13 +8,13 @@
 #include "compiler/nir/nir_builder.h"
 #include "util/ralloc.h"
 #endif
-#include "hw/a7xx/a7xx_bindless.h"
-#include "hw/a7xx/a7xx_blit.h"
-#include "hw/a7xx/a7xx_gmem.h"
-#include "hw/a7xx/a7xx_pipeline.h"
-#include "hw/a7xx/a7xx_pm4.h"
-#include "hw/a7xx/a7xx_render.h"
-#include "hw/a7xx/a7xx_texture.h"
+#include "hw/adreno/adreno_bindless.h"
+#include "hw/adreno/adreno_blit.h"
+#include "hw/adreno/adreno_gmem.h"
+#include "hw/adreno/adreno_pipeline.h"
+#include "hw/adreno/adreno_pm4.h"
+#include "hw/adreno/adreno_render.h"
+#include "hw/adreno/adreno_texture.h"
 #include "hw/common/m2a_cs.h"
 #include "m2a_a750_shaders.h"
 #include "m2a_scenario_runner.h"
@@ -2866,7 +2866,8 @@ static m2a_status_t run_gmem_smoke(struct m2a_device *dev, void *tr_ctx, bool us
         st = M2A_ERR_NO_MEM;
         goto cleanup;
     }
-    struct m2a_cs inspect_cs = { ib_words, ib_words, ib_words + 32768u, NULL };
+    struct m2a_cs inspect_cs;
+    (void)m2a_cs_init_external(&inspect_cs, ib_words, 32768u);
 
     struct m2a_render_pass pass;
     memset(&pass, 0, sizeof(pass));

@@ -1,4 +1,4 @@
-#include "hw/a7xx/a7xx_bindless.h"
+#include "hw/adreno/adreno_bindless.h"
 
 #include <string.h>
 
@@ -51,46 +51,6 @@ void a7xx_pack_ubo_desc64(uint32_t out_dwords[16], uint64_t iova, uint64_t size_
     out_dwords[0] = (uint32_t)(iova & 0xffffffffULL);
     out_dwords[1] = (uint32_t)((iova >> 32) & 0x1ffffULL) |
                     ((uint32_t)(vec4s & 0x7fffULL) << 17);
-}
-
-void a7xx_pack_ibo_buf_desc64(uint32_t out_dwords[16], uint64_t iova,
-                              uint64_t size_bytes, uint32_t elem_bytes) {
-    if (!out_dwords) {
-        return;
-    }
-    memset(out_dwords, 0, 16u * sizeof(uint32_t));
-
-    uint32_t stride = elem_bytes;
-    uint32_t fmt = M2A_A7XX_FMT_32_UINT;
-    if (stride == 16u) {
-        fmt = M2A_A7XX_FMT_32_32_32_32_UINT;
-    } else if (stride == 8u) {
-        fmt = M2A_A7XX_FMT_32_32_UINT;
-    } else if (stride == 2u) {
-        fmt = M2A_A7XX_FMT_16_UINT;
-    } else if (stride == 1u) {
-        fmt = M2A_A7XX_FMT_8_UINT;
-    } else {
-        stride = 4u;
-        fmt = M2A_A7XX_FMT_32_UINT;
-    }
-
-    uint64_t base = iova & ~0x3fULL;
-    uint32_t texel_offset = (uint32_t)((iova & 0x3fULL) / stride);
-    uint64_t elements = (size_bytes + (uint64_t)stride - 1ULL) / (uint64_t)stride;
-    if (elements > 0x3fffffffULL) {
-        elements = 0x3fffffffULL;
-    }
-    uint32_t width = (uint32_t)(elements & 0x7fffULL);
-    uint32_t height = (uint32_t)((elements >> 15) & 0x7fffULL);
-
-    /* FMT6_*_UINT buffer views are 1-channel; Turnip leaves all swizzles at 0 (X) for isam.v. */
-    out_dwords[0] = (fmt << 22);
-    out_dwords[1] = width | (height << 15);
-    out_dwords[2] = (1u << 4) | ((texel_offset & 0x3fu) << 16) |
-                    ((uint32_t)M2A_A7XX_TEX_TYPE_BUFFER << 29);
-    out_dwords[4] = (uint32_t)(base & 0xffffffffULL);
-    out_dwords[5] = (uint32_t)((base >> 32) & 0x1ffffULL);
 }
 
 m2a_status_t a7xx_bindless_prepare_compute(struct m2a_cmdbuf *cb,
@@ -227,7 +187,9 @@ m2a_status_t a7xx_bindless_prepare_compute(struct m2a_cmdbuf *cb,
                                                    &ubo_iova, &ubo_span);
                 a7xx_pack_ubo_desc64(desc, ubo_iova, ubo_span);
             } else {
-                a7xx_pack_ibo_buf_desc64(desc, buf_iova, span, b->elem_bytes);
+                const struct m2a_chip_info *chip = dev ? m2a_device_chip_info(dev) : NULL;
+                adreno_gen_ops_for_chip(chip)->pack_ibo_buf_desc64(desc, buf_iova, span,
+                                                                   b->elem_bytes);
             }
             memcpy(map + ((size_t)b->slot * stride), desc, stride);
         }

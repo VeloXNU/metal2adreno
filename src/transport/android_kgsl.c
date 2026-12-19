@@ -74,12 +74,23 @@ static int get_kgsl_prop(int fd, unsigned int type, void *val, size_t sz) {
 }
 
 static uint32_t infer_gpu_id(uint32_t chip_id, uint32_t devinfo_gpu_id) {
-    if (devinfo_gpu_id != 0u) {
+    if (devinfo_gpu_id != 0u && devinfo_gpu_id < 1000u) {
         return devinfo_gpu_id;
     }
     uint32_t core = (chip_id >> 24) & 0xffu;
+    if (core >= 0x44u) {
+        /* Gen8 chip_id encoding (e.g. 0x44050a31 => Adreno 840) */
+        uint32_t maj_min = (chip_id >> 8) & 0xffffu;
+        if (maj_min == 0x050au) {
+            return 840u;
+        }
+        if (maj_min == 0x0300u) {
+            return 830u;
+        }
+        return 800u;
+    }
     if (core >= 0x40u) {
-        /* Gen7/Gen8 chip_id encoding (e.g. 0x43051401 => Adreno 750) */
+        /* Gen7 chip_id encoding (e.g. 0x43051401 => Adreno 750) */
         uint32_t maj_min = (chip_id >> 8) & 0xffffu;
         if (maj_min == 0x0514u) {
             return 750u;
@@ -584,6 +595,13 @@ static m2a_status_t kgsl_submit(void *vctx, uint64_t qid,
 
     free(cmds);
     if (ret != 0) {
+        static uint32_t s_submit_log = 0u;
+        const char *dbg = getenv("M2A_KGSL_DEBUG");
+        if ((dbg && dbg[0]) || s_submit_log < 5u) {
+            s_submit_log++;
+            fprintf(stderr, "M2A KGSL submit fault: errno=%d (%s) qid=%llu\n",
+                    errno, strerror(errno), (unsigned long long)qid);
+        }
         return M2A_ERR_GPU_FAULT;
     }
 
@@ -652,6 +670,13 @@ static m2a_status_t kgsl_wait_fence(void *vctx, uint64_t qid, uint64_t fence, ui
         }
         if (errno == ETIMEDOUT) {
             return M2A_ERR_TIMEOUT;
+        }
+        static uint32_t s_wait_log = 0u;
+        const char *dbg = getenv("M2A_KGSL_DEBUG");
+        if ((dbg && dbg[0]) || s_wait_log < 5u) {
+            s_wait_log++;
+            fprintf(stderr, "M2A KGSL wait fault: errno=%d (%s) qid=%llu fence=%llu\n",
+                    errno, strerror(errno), (unsigned long long)qid, (unsigned long long)fence);
         }
         return M2A_ERR_GPU_FAULT;
     }

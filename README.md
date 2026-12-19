@@ -36,9 +36,10 @@
 
 ---
 
-## Adreno 840 (Gen8 / SM8850) 后端扩展 (`9043128`)
+## Adreno 840 (Gen8 / SM8850) 后端扩展与统一调度 (`9043128` → `afb4cc4`)
 
-在保持 Adreno 750 零回归的同时，`metal2adreno` 已引入 **Adreno 840 (`SM8850` / `a8xx`)** 原生后端脚手架与离线仿真验证：
+在保持 Adreno 750 零回归的同时，`metal2adreno` 已引入 **Adreno 840 (`SM8850` / `a8xx`)** 原生后端及统一的 **`src/hw/adreno/`** `a7xx`/`a8xx` 分发层：
+- **统一 `adreno` 后端分发 (`afb4cc4`)**：新增 `src/hw/adreno/` 统一抽象 `a7xx`/`a8xx` 调度，同步更新插件外壳（`M2ADevice.m` / `M2ACommandQueue.m` / `M2AResources.m`）、`0004-ir3-gen8-a840-reconvergence-salu.patch` 以及 tiled KGSL 测试（`m2a_kgsl_tiled_test.c`）。
 - **18 MiB GMEM 分块与共享渲染规划**：`src/hw/a8xx/a8xx_gmem.{c,h}`、`a8xx_hw.c`、`a8xx_init_hw.c`，与 `a7xx_gmem.c` 协同适配 `SM8850` 高容量片上内存。
 - **619 寄存器 XML 自动生成与静态门禁**：`tools/gen_a8xx_regs.py` 从 Mesa XML 自动生成 `src/hw/a8xx/a8xx_regs.gen.h`，并由 `tools/check_a8xx.py` 执行一致性门禁校验。
 - **`fake_a840` Tier 1 离线单测**：`src/transport/fake_a7xx.c` 新增 `fake_a840` 仿真设备，配套 `tests/tier1_offline/unit/test_a8xx_hw.c` 通过 CTest/ASan 回归。
@@ -97,7 +98,7 @@ metal2adreno/
 ├── include/m2a/                       # 纯 C11 公共契约头（types / core / compiler / transport / ios_abi）
 ├── src/
 │   ├── core/                          # Arena / TLSF VMA / Epoch 队列 / BO 池 / ResidencySet / DescHeap / Flush
-│   ├── hw/{common,a7xx,a8xx}/         # CS 构造、XML 生成寄存器 (A7xx & A840)、Compute / Blit / Texture / GMEM / Render
+│   ├── hw/{common,adreno,a7xx,a8xx}/  # CS 构造、统一 Adreno 分发、XML 寄存器 (A7xx & A840)、Compute / Blit / GMEM / Render
 │   ├── air/                           # Apple AIR / metallib 解析与 NIR 前端
 │   ├── compiler/                      # A7xx NIR 降阶、ir3 编译与 BLAKE3 磁盘缓存
 │   ├── transport/                     # fake_a7xx.c (+ fake_a840) / android_kgsl.c / ios_adreno.c

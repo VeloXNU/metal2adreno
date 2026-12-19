@@ -2,11 +2,29 @@
 #define M2A_A7XX_PM4_H
 
 #include "hw/common/m2a_cs.h"
+#include "hw/adreno/adreno_gen.h"
 #include "hw/a7xx/a7xx_regs.gen.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+static inline void adreno_cs_bind_gen(struct m2a_cs *cs, const struct adreno_gen_ops *gen) {
+    if (cs) {
+        m2a_cs_bind_gen(cs, gen, gen ? gen->remap_reg : NULL);
+    }
+}
+
+static inline void adreno_cs_bind_chip(struct m2a_cs *cs, const struct m2a_chip_info *chip) {
+    adreno_cs_bind_gen(cs, adreno_gen_ops_for_chip(chip));
+}
+
+static inline const struct adreno_gen_ops *adreno_cs_gen(const struct m2a_cs *cs) {
+    if (cs && cs->gen) {
+        return cs->gen;
+    }
+    return m2a_a7xx_gen_ops();
+}
 
 static inline void a7xx_emit_nop(struct m2a_cs *cs, uint32_t payload_dwords) {
     if (!m2a_cs_reserve(cs, 1u + payload_dwords)) {
@@ -196,8 +214,11 @@ static inline void a7xx_emit_set_marker(struct m2a_cs *cs, uint32_t mode_flags) 
     if (!m2a_cs_reserve(cs, 2u)) {
         return;
     }
+    const struct adreno_gen_ops *gen = adreno_cs_gen(cs);
+    uint32_t word0 = gen->encode_set_marker ? gen->encode_set_marker(mode_flags)
+                                            : (mode_flags & 0x1fu);
     m2a_cs_pkt7(cs, M2A_CP_SET_MARKER, 1u);
-    m2a_cs_emit(cs, mode_flags & 0x1fu);
+    m2a_cs_emit(cs, word0);
 }
 
 static inline void a7xx_emit_reg_to_mem(struct m2a_cs *cs, uint32_t reg_offset,
@@ -205,6 +226,7 @@ static inline void a7xx_emit_reg_to_mem(struct m2a_cs *cs, uint32_t reg_offset,
     if (!m2a_cs_reserve(cs, 4u)) {
         return;
     }
+    reg_offset = m2a_cs_remap_reg(cs, reg_offset);
     uint32_t word0 = (reg_offset & 0x3ffffu) | ((reg_count & 0xfffu) << 18);
     if (is_64b) {
         word0 |= (1u << 30);
@@ -326,7 +348,9 @@ static inline void a7xx_emit_cond_reg_exec_end(struct m2a_cs *cs, uint32_t *dw_p
     }
 }
 
+void adreno_emit_sysmem_ccu_cntl(struct m2a_cs *cs, const struct m2a_chip_info *chip);
 void a7xx_emit_sysmem_ccu_cntl(struct m2a_cs *cs, const struct m2a_chip_info *chip);
+void a8xx_emit_sysmem_ccu_cntl(struct m2a_cs *cs, const struct m2a_chip_info *chip);
 void a7xx_hw_emit_init_hw(struct m2a_cs *cs, const struct m2a_chip_info *chip);
 void a7xx_hw_emit_border_color_base(struct m2a_cs *cs, uint64_t border_color_iova);
 void a7xx_hw_emit_render_pass(struct m2a_cmdbuf *cb, const struct m2a_render_pass *pass);
@@ -334,6 +358,11 @@ void a7xx_hw_emit_compute(struct m2a_cmdbuf *cb, const struct m2a_compute_dispat
 void a7xx_hw_emit_blit(struct m2a_cmdbuf *cb, const struct m2a_blit_op *op);
 void a7xx_hw_emit_flush(struct m2a_cs *cs, struct m2a_flush_state *st, uint32_t need_mask);
 void a7xx_cb_ensure_end_flush(struct m2a_cmdbuf *cb);
+
+#define adreno_hw_emit_render_pass a7xx_hw_emit_render_pass
+#define adreno_hw_emit_compute     a7xx_hw_emit_compute
+#define adreno_hw_emit_blit        a7xx_hw_emit_blit
+#define adreno_hw_emit_flush       a7xx_hw_emit_flush
 
 #ifdef __cplusplus
 }

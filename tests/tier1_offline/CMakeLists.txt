@@ -22,7 +22,7 @@ target_link_libraries(m2a_tier1_unit
     PRIVATE
         m2a_core
         m2a_hw_common
-        m2a_hw_a7xx
+        m2a_hw_dispatch
         m2a_transport_fake
         m2a_transport_ios
         m2a_test_common
@@ -68,7 +68,7 @@ target_link_libraries(m2a_tier1_sim
     PRIVATE
         m2a_core
         m2a_hw_common
-        m2a_hw_a7xx
+        m2a_hw_dispatch
         m2a_transport_fake
         m2a_test_common
         Threads::Threads
@@ -88,8 +88,7 @@ target_link_libraries(m2a_tier1_a8xx
     PRIVATE
         m2a_core
         m2a_hw_common
-        m2a_hw_a7xx
-        m2a_hw_a8xx
+        m2a_hw_dispatch
         m2a_transport_fake
         m2a_test_common
         Threads::Threads

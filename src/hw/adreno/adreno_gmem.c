@@ -1,4 +1,4 @@
-#include "hw/a7xx/a7xx_gmem.h"
+#include "hw/adreno/adreno_gmem.h"
 
 #include <string.h>
 
@@ -96,9 +96,8 @@ m2a_status_t a7xx_gmem_partition(const struct m2a_chip_info *chip,
     memset(out_cfg, 0, sizeof(*out_cfg));
     uint32_t eff_layers = layers > 0u ? layers : 1u;
 
-    uint32_t max_gmem = (chip && chip->gen == M2A_GEN_8XX)
-                            ? (18u * 1024u * 1024u)
-                            : M2A_A750_GMEM_TOTAL_BYTES;
+    const struct adreno_gen_ops *gen = adreno_gen_ops_for_chip(chip);
+    uint32_t max_gmem = gen->caps.max_gmem_bytes;
     uint32_t total_gmem = (chip && chip->gmem_bytes > 0u)
                               ? chip->gmem_bytes
                               : max_gmem;
@@ -106,27 +105,19 @@ m2a_status_t a7xx_gmem_partition(const struct m2a_chip_info *chip,
         total_gmem = max_gmem;
     }
     uint32_t num_ccu = M2A_A750_NUM_CCU;
-    uint32_t vpc_per_ccu = M2A_A750_VPC_ATTR_SIZE_PER_CCU;
-    uint32_t vpc_total = vpc_per_ccu * num_ccu;
-    uint32_t color_cache = (num_ccu * 65536u) / 8u; /* CCU_CACHE_SIZE_EIGHTH */
-
+    uint32_t vpc_per_ccu = 0u;
     uint32_t vpc_base = total_gmem;
     uint32_t ccu_offset = total_gmem;
-    if (total_gmem > vpc_total + color_cache + 24576u) {
-        vpc_base = total_gmem - vpc_total;
-        ccu_offset = vpc_base - color_cache;
-    } else {
-        /* Fallback for compact synthetic test budgets */
-        vpc_per_ccu = 0u;
-        ccu_offset = (total_gmem / 4096u) * 4096u;
-    }
+    uint32_t usable_gmem = total_gmem;
+    gen->compute_gmem_budget(total_gmem, num_ccu,
+                             &vpc_per_ccu, &vpc_base, &ccu_offset, &usable_gmem);
 
     out_cfg->fb_width = fb_width;
     out_cfg->fb_height = fb_height;
     out_cfg->layers = eff_layers;
     out_cfg->attach_count = attach_count;
     out_cfg->total_gmem_bytes = total_gmem;
-    out_cfg->usable_gmem_bytes = ccu_offset;
+    out_cfg->usable_gmem_bytes = usable_gmem;
     out_cfg->ccu_color_offset = ccu_offset;
     out_cfg->vpc_attr_base = vpc_base;
     out_cfg->vpc_attr_size_per_ccu = vpc_per_ccu;
@@ -239,13 +230,15 @@ m2a_status_t a7xx_gmem_partition(const struct m2a_chip_info *chip,
     }
 
     /* Enumerative 20-line bin partitioner minimizing bin count, then aspect ratio. */
+    uint32_t tile_max_w = gen->caps.tile_max_w;
+    uint32_t tile_max_h = gen->caps.tile_max_h;
     uint32_t max_w = gmem_align_up(fb_width, tile_align_w);
-    if (max_w > M2A_A750_TILE_MAX_W) {
-        max_w = M2A_A750_TILE_MAX_W;
+    if (max_w > tile_max_w) {
+        max_w = tile_max_w;
     }
     uint32_t max_h = gmem_align_up(fb_height, tile_align_h);
-    if (max_h > M2A_A750_TILE_MAX_H) {
-        max_h = M2A_A750_TILE_MAX_H;
+    if (max_h > tile_max_h) {
+        max_h = tile_max_h;
     }
 
     uint32_t best_bins = UINT32_MAX;

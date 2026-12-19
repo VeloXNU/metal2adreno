@@ -1,7 +1,7 @@
 #ifndef M2A_A7XX_GMEM_H
 #define M2A_A7XX_GMEM_H
 
-#include "hw/a7xx/a7xx_pipeline.h"
+#include "hw/adreno/adreno_pipeline.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,6 +76,8 @@ m2a_status_t a7xx_gmem_partition(const struct m2a_chip_info *chip,
                                  const struct a7xx_gmem_attach_req *reqs,
                                  bool force_multi_bin,
                                  struct a7xx_gmem_config *out_cfg);
+
+#define adreno_gmem_partition a7xx_gmem_partition
 
 #ifdef __cplusplus
 }

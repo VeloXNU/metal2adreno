@@ -1,8 +1,8 @@
 #ifndef M2A_A7XX_PIPELINE_H
 #define M2A_A7XX_PIPELINE_H
 
-#include "hw/a7xx/a7xx_texture.h"
-#include "hw/a7xx/a7xx_bindless.h"
+#include "hw/adreno/adreno_texture.h"
+#include "hw/adreno/adreno_bindless.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,6 +115,7 @@ struct a7xx_rasterizer_cso {
     bool           depth_clamp_enable;
     struct m2a_bo *state_bo;
     uint64_t       state_iova;
+    uint32_t       state_dwords;
 };
 
 struct a7xx_blend_attachment_desc {
@@ -146,6 +147,7 @@ struct a7xx_blend_cso {
     uint8_t        active_write_mask;
     struct m2a_bo *state_bo;
     uint64_t       state_iova;
+    uint32_t       state_dwords;
 };
 
 struct a7xx_stencil_face_desc {
@@ -183,6 +185,7 @@ struct a7xx_depth_stencil_cso {
     bool           late_z;
     struct m2a_bo *state_bo;
     uint64_t       state_iova;
+    uint32_t       state_dwords;
 };
 
 struct a7xx_viewport {
@@ -248,6 +251,7 @@ struct a7xx_vertex_input_cso {
     uint32_t       binding_strides[M2A_A7XX_MAX_VERTEX_ATTRS];
     struct m2a_bo *state_bo;
     uint64_t       state_iova;
+    uint32_t       state_dwords;
 };
 
 /* --------------------------------------------------------------------------
@@ -425,6 +429,7 @@ struct a7xx_graphics_pipeline {
     uint32_t                prog_dwords;
     struct m2a_bo          *state_bo;
     uint64_t                state_iova;
+    uint32_t                state_dwords;
 };
 
 /* --------------------------------------------------------------------------
@@ -479,6 +484,10 @@ struct a7xx_gfx_state {
 };
 
 /* Emits A750 MSAA sample configuration across SP_TP, GRAS, and RB blocks. */
+m2a_status_t a7xx_cs_emit_blob(struct m2a_cs *cs, const uint32_t *blob, uint32_t dwords);
+uint32_t adreno_translate_cso_blob(const struct m2a_chip_info *chip,
+                                   const uint32_t *in_words, uint32_t in_dwords,
+                                   uint32_t *out_words, uint32_t out_cap_dwords);
 void a7xx_emit_msaa_state(struct m2a_cs *cs, uint32_t samples, bool msaa_disable);
 
 /* Pre-bakes CSO state blobs. */

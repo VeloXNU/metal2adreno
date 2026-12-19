@@ -303,7 +303,7 @@ m2a_shader_cache_serialize(const struct m2a_shader_bin *bin,
     struct m2a_cache_hdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic              = M2A_CACHE_MAGIC;
-    hdr.format_ver         = M2A_CACHE_FORMAT_VER;
+    hdr.format_ver         = (bin->gpu_id >= 800u) ? (M2A_CACHE_FORMAT_VER + 110u) : M2A_CACHE_FORMAT_VER;
     hdr.abi_version        = abi_version;
     hdr.gpu_id             = bin->gpu_id;
     hdr.chip_id            = bin->chip_id;
@@ -404,8 +404,10 @@ m2a_shader_cache_deserialize(const void *buf,
     struct m2a_cache_hdr hdr;
     memcpy(&hdr, buf, sizeof(hdr));
 
+    const uint32_t expected_fmt_ver =
+        (expected_gpu_id >= 800u) ? (M2A_CACHE_FORMAT_VER + 110u) : M2A_CACHE_FORMAT_VER;
     if (hdr.magic != M2A_CACHE_MAGIC ||
-        hdr.format_ver != M2A_CACHE_FORMAT_VER ||
+        hdr.format_ver != expected_fmt_ver ||
         hdr.abi_version != expected_abi_version ||
         hdr.gpu_id != expected_gpu_id ||
         hdr.chip_id != expected_chip_id) {
@@ -422,6 +424,7 @@ m2a_shader_cache_deserialize(const void *buf,
         hdr.outputs_count > M2A_MAX_SHADER_IO ||
         hdr.num_ubo_ranges > M2A_MAX_UBO_PUSH_RANGES ||
         hdr.prefetch_count > M2A_MAX_SAMPLER_PREFETCH ||
+        (hdr.gpu_id >= 800u && hdr.prefetch_count > 0u) ||
         hdr.inline_sampler_count > M2A_MAX_INLINE_SAMPLERS ||
         hdr.immediate_dwords > M2A_MAX_IMMEDIATES) {
         return M2A_ERR_BOUNDS;

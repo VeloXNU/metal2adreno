@@ -23,6 +23,6 @@ m2a_status_t a8xx_gmem_partition(const struct m2a_chip_info *chip,
     if (eff.gpu_id == 0u) {
         eff.gpu_id = M2A_A840_GPU_ID;
     }
-    return a7xx_gmem_partition(&eff, fb_width, fb_height, layers,
-                               attach_count, reqs, force_multi_bin, out_cfg);
+    return adreno_gmem_partition(&eff, fb_width, fb_height, layers,
+                                 attach_count, reqs, force_multi_bin, out_cfg);
 }

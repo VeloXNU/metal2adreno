@@ -513,6 +513,11 @@ void m2a_queue_destroy(struct m2a_queue *q) {
     if (q->qslot < M2A_MAX_QUEUES && dev->queues[q->qslot] == q) {
         dev->queues[q->qslot] = NULL;
         dev->qslot_used_mask &= ~(1u << q->qslot);
+        /* Do not defer unmapping retired imports for the animation
+         * grace period when the last queue is gone. */
+        if (!dev->qslot_used_mask) {
+            atomic_store_explicit(&dev->last_submit_ns, 0u, memory_order_relaxed);
+        }
     }
     pthread_mutex_unlock(&dev->queue_lock);
 
@@ -521,6 +526,7 @@ void m2a_queue_destroy(struct m2a_queue *q) {
         m2a_bo_release(q->vsc_bo);
         q->vsc_bo = NULL;
     }
+    (void)m2a_bo_pool_drain_deferred(dev, false);
     pthread_mutex_destroy(&q->vsc_lock);
     pthread_mutex_destroy(&q->submit_lock);
     M2A_FREE_NULL(q);
@@ -1818,6 +1824,13 @@ void m2a_prof_ts_agg_record(struct m2a_prof_ts_agg *agg,
             agg->max_cb_sm_draws[1] = 0u;
             agg->max_cb_sm_rp_us[0] = 0u;
             agg->max_cb_sm_rp_us[1] = 0u;
+            agg->max_cb_sm_w[0] = 0u;
+            agg->max_cb_sm_w[1] = 0u;
+            agg->max_cb_sm_h[0] = 0u;
+            agg->max_cb_sm_h[1] = 0u;
+            agg->max_cb_sm_flushes[0] = 0u;
+            agg->max_cb_sm_flushes[1] = 0u;
+            memset(agg->max_cb_sm_meta, 0, sizeof(agg->max_cb_sm_meta));
         }
         for (uint32_t i = 0u; i < rpc; i++) {
             const struct m2a_prof_rp_record *rp = &res->rps[i];
@@ -1875,16 +1888,28 @@ void m2a_prof_ts_agg_record(struct m2a_prof_ts_agg *agg,
                         if (rp_u32 > agg->max_cb_sm_rp_us[0]) {
                             agg->max_cb_sm_rp_us[1] = agg->max_cb_sm_rp_us[0];
                             agg->max_cb_sm_draws[1] = agg->max_cb_sm_draws[0];
+                            agg->max_cb_sm_w[1] = agg->max_cb_sm_w[0];
+                            agg->max_cb_sm_h[1] = agg->max_cb_sm_h[0];
+                            agg->max_cb_sm_flushes[1] = agg->max_cb_sm_flushes[0];
+                            agg->max_cb_sm_meta[1] = agg->max_cb_sm_meta[0];
                             agg->max_cb_sm_rp_us[0] = rp_u32;
                             agg->max_cb_sm_draws[0] = rp->draw_count;
+                            agg->max_cb_sm_w[0] = rp->width;
+                            agg->max_cb_sm_h[0] = rp->height;
+                            agg->max_cb_sm_flushes[0] = rp->flush_count;
+                            agg->max_cb_sm_meta[0] = rp->meta;
                         } else if (rp_u32 > agg->max_cb_sm_rp_us[1]) {
                             agg->max_cb_sm_rp_us[1] = rp_u32;
                             agg->max_cb_sm_draws[1] = rp->draw_count;
+                            agg->max_cb_sm_w[1] = rp->width;
+                            agg->max_cb_sm_h[1] = rp->height;
+                            agg->max_cb_sm_flushes[1] = rp->flush_count;
+                            agg->max_cb_sm_meta[1] = rp->meta;
                         }
                     }
                 }
                 prof_ts_insert_top_rp(agg->top_rps, rp, rp_us);
-                if (rp->use_gmem && rp->width == 1800u && rp->height == 2880u) {
+                if (rp->use_gmem && ((rp->width == 1800u && rp->height == 2880u) || (rp->width == 1272u && rp->height == 2800u))) {
                     if (rp->nbins >= 24u && rp_u32 > agg->g24_max_rp_us) {
                         agg->g24_max_rp_us = rp_u32;
                         agg->g24_max_rp_draws = rp->draw_count;
@@ -2110,14 +2135,15 @@ static void format_rp_meta_line(char *out, size_t cap, const char *tag,
     out[eff_cap] = '\0';
 }
 
-bool m2a_prof_ts_global_snapshot_and_format_v3(char *rp_out, size_t rp_cap,
+bool m2a_prof_ts_global_snapshot_and_format_v4(char *rp_out, size_t rp_cap,
                                                char *g24_out, size_t g24_cap,
                                                char *g8_out, size_t g8_cap,
                                                char *split_out, size_t split_cap,
                                                char *cb_g24_out, size_t cb_g24_cap,
                                                char *cb_g8_out, size_t cb_g8_cap,
                                                char *g24_meta_out, size_t g24_meta_cap,
-                                               char *g8_meta_out, size_t g8_meta_cap) {
+                                               char *g8_meta_out, size_t g8_meta_cap,
+                                               char *cb_sm_out, size_t cb_sm_cap) {
     pthread_mutex_lock(&g_prof_ts_lock);
     format_bin_ts_line(g24_out, g24_cap, "M2A_G24_TS",
                        g_prof_ts_agg.g24_cnt, g_prof_ts_agg.g24_max_tot_us,
@@ -2239,9 +2265,61 @@ bool m2a_prof_ts_global_snapshot_and_format_v3(char *rp_out, size_t rp_cap,
         }
     }
 
+    if (cb_sm_out && cb_sm_cap > 0u) {
+        if (g_prof_ts_agg.max_cb_us > 0u && g_prof_ts_agg.max_cb_sm_rp_us[0] > 0u) {
+            size_t eff_cap = cb_sm_cap - 1u;
+            if (eff_cap > M2A_PROF_TS_LINE_MAX) {
+                eff_cap = M2A_PROF_TS_LINE_MAX;
+            }
+            int nw = snprintf(cb_sm_out, eff_cap + 1u, "M2A_CB_SM cb=%u [",
+                              g_prof_ts_agg.max_cb_us);
+            size_t pos = (nw > 0) ? (size_t)nw : 0u;
+            if (pos > eff_cap) pos = eff_cap;
+            for (uint32_t si = 0u; si < 2u; si++) {
+                if (g_prof_ts_agg.max_cb_sm_rp_us[si] == 0u) break;
+                const struct m2a_prof_rp_meta *sm = &g_prof_ts_agg.max_cb_sm_meta[si];
+                char item[72];
+                if (sm->top_fn[0] != '\0') {
+                    snprintf(item, sizeof(item), "%s%ux%u/%u:%u:%.12s:%uK:r%x:f%u",
+                             (si > 0u) ? "," : "",
+                             g_prof_ts_agg.max_cb_sm_w[si], g_prof_ts_agg.max_cb_sm_h[si],
+                             g_prof_ts_agg.max_cb_sm_draws[si], g_prof_ts_agg.max_cb_sm_rp_us[si],
+                             sm->top_fn, (unsigned)sm->top_code_kb,
+                             (unsigned)sm->rt_flags, g_prof_ts_agg.max_cb_sm_flushes[si]);
+                } else {
+                    snprintf(item, sizeof(item), "%s%ux%u/%u:%u:r%x:f%u",
+                             (si > 0u) ? "," : "",
+                             g_prof_ts_agg.max_cb_sm_w[si], g_prof_ts_agg.max_cb_sm_h[si],
+                             g_prof_ts_agg.max_cb_sm_draws[si], g_prof_ts_agg.max_cb_sm_rp_us[si],
+                             (unsigned)sm->rt_flags, g_prof_ts_agg.max_cb_sm_flushes[si]);
+                }
+                pos = append_bounded_str(cb_sm_out, pos, eff_cap, item);
+            }
+            pos = append_bounded_str(cb_sm_out, pos, eff_cap, "]");
+            cb_sm_out[eff_cap] = '\0';
+        } else {
+            cb_sm_out[0] = '\0';
+        }
+    }
+
     bool ok = m2a_prof_ts_agg_snapshot_and_format(&g_prof_ts_agg, rp_out, rp_cap);
     pthread_mutex_unlock(&g_prof_ts_lock);
     return ok;
+}
+
+bool m2a_prof_ts_global_snapshot_and_format_v3(char *rp_out, size_t rp_cap,
+                                               char *g24_out, size_t g24_cap,
+                                               char *g8_out, size_t g8_cap,
+                                               char *split_out, size_t split_cap,
+                                               char *cb_g24_out, size_t cb_g24_cap,
+                                               char *cb_g8_out, size_t cb_g8_cap,
+                                               char *g24_meta_out, size_t g24_meta_cap,
+                                               char *g8_meta_out, size_t g8_meta_cap) {
+    return m2a_prof_ts_global_snapshot_and_format_v4(rp_out, rp_cap, g24_out, g24_cap,
+                                                     g8_out, g8_cap, split_out, split_cap,
+                                                     cb_g24_out, cb_g24_cap, cb_g8_out, cb_g8_cap,
+                                                     g24_meta_out, g24_meta_cap, g8_meta_out, g8_meta_cap,
+                                                     NULL, 0u);
 }
 
 bool m2a_prof_ts_global_snapshot_and_format_v2(char *rp_out, size_t rp_cap,

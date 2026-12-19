@@ -1,29 +1,10 @@
-#include "hw/a7xx/a7xx_pm4.h"
-
-void a7xx_emit_sysmem_ccu_cntl(struct m2a_cs *cs, const struct m2a_chip_info *chip) {
-    if (!cs || !m2a_cs_reserve(cs, 16u)) {
-        return;
-    }
-    /* Configure pipelined Sysmem CCU partition inside GMEM (depth@0, color@half_gmem).
-     * On A7XX, RB_CCU_CNTL2 is pipelined and needs only CCU clean/inval events (no WFI). */
-    uint32_t gmem_sz = (chip && chip->gmem_bytes) ? chip->gmem_bytes : 0x300000u;
-    uint32_t color_off = (gmem_sz >= 0x300000u) ? 0x180000u : (gmem_sz / 2u);
-    uint32_t color_off_12 = (color_off >> 12) & 0x1ffu;
-    uint32_t color_off_hi = (color_off >> 21) & 0x1u;
-    uint32_t ccu_cntl2 = (color_off_hi << 2) | (color_off_12 << 23);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_CCU_CNTL2, ccu_cntl2);
-
-    if (gmem_sz >= 0x300000u) {
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_VPC_ATTR_BUF_SIZE_GMEM, 0x20000u);
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_VPC_ATTR_BUF_BASE_GMEM, 0x1e0000u);
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_PC_ATTR_BUF_SIZE_GMEM, 0x20000u);
-    }
-}
+#include "hw/adreno/adreno_pm4.h"
 
 void a7xx_hw_emit_init_hw(struct m2a_cs *cs, const struct m2a_chip_info *chip) {
     if (!cs || !chip) {
         return;
     }
+    adreno_cs_bind_chip(cs, chip);
     if (!m2a_cs_reserve(cs, 256u)) {
         return;
     }
@@ -149,7 +130,7 @@ void a7xx_hw_emit_init_hw(struct m2a_cs *cs, const struct m2a_chip_info *chip) {
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_CCU_CNTL, (2u << 2) | (3u << 5));
     a7xx_emit_wait_for_idle(cs);
 
-    a7xx_emit_sysmem_ccu_cntl(cs, chip);
+    adreno_emit_sysmem_ccu_cntl(cs, chip);
     a7xx_emit_disable_draw_states(cs);
 
     if (chip->kernel_protected_regs) {
@@ -178,12 +159,4 @@ void a7xx_hw_emit_init_hw(struct m2a_cs *cs, const struct m2a_chip_info *chip) {
         m2a_cs_write_reg32(cs, 0x930au, 0u);
         m2a_cs_write_reg32(cs, 0x960au, 1u);
     }
-}
-
-void a7xx_hw_emit_border_color_base(struct m2a_cs *cs, uint64_t border_color_iova) {
-    if (!cs || !m2a_cs_reserve(cs, 6u)) {
-        return;
-    }
-    m2a_cs_write_reg64(cs, M2A_REG_A7XX_SP_TP_BORDER_COLOR_BASE_ADDR, border_color_iova);
-    m2a_cs_write_reg64(cs, M2A_REG_A7XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, border_color_iova);
 }

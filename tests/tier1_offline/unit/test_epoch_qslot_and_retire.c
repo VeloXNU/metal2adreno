@@ -1,7 +1,7 @@
 #include "m2a/m2a.h"
 #include "core/m2a_internal.h"
-#include "hw/a7xx/a7xx_pm4.h"
-#include "hw/a7xx/a7xx_render.h"
+#include "hw/adreno/adreno_pm4.h"
+#include "hw/adreno/adreno_render.h"
 #include "m2a_test_harness.h"
 #include "test_suites.h"
 

@@ -1,7 +1,7 @@
 #ifndef M2A_A7XX_BINDLESS_H
 #define M2A_A7XX_BINDLESS_H
 
-#include "hw/a7xx/a7xx_pm4.h"
+#include "hw/adreno/adreno_pm4.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,6 +17,8 @@ void a7xx_pack_ubo_desc64(uint32_t out_dwords[16], uint64_t iova, uint64_t size_
 
 /* Packs a 64-byte linear buffer IBO descriptor into 16 dwords. */
 void a7xx_pack_ibo_buf_desc64(uint32_t out_dwords[16], uint64_t iova,
+                              uint64_t size_bytes, uint32_t elem_bytes);
+void a8xx_pack_ibo_buf_desc64(uint32_t out_dwords[16], uint64_t iova,
                               uint64_t size_bytes, uint32_t elem_bytes);
 
 /* Allocates and populates per-set descriptor tables for compute bindings, attaching BOs to cb. */

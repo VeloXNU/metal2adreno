@@ -62,6 +62,19 @@ endif()
 target_link_libraries(m2a_core PUBLIC Threads::Threads)
 m2a_apply_c11_flags(m2a_core)
 
+add_library(m2a_hw_gen STATIC
+    src/hw/a7xx/a7xx_gen.c
+    src/hw/a8xx/a8xx_gen.c
+    src/hw/adreno/adreno_gen_dispatch.c
+)
+target_include_directories(m2a_hw_gen
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+add_dependencies(m2a_hw_gen m2a_gen_regs)
+target_link_libraries(m2a_hw_gen PUBLIC m2a_core)
+m2a_apply_c11_flags(m2a_hw_gen)
+
 add_library(m2a_hw_common STATIC
     src/hw/common/m2a_cs.c
 )
@@ -70,26 +83,38 @@ target_include_directories(m2a_hw_common
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 add_dependencies(m2a_hw_common m2a_gen_regs)
+target_link_libraries(m2a_hw_common PUBLIC m2a_core m2a_hw_gen)
 m2a_apply_c11_flags(m2a_hw_common)
+
+add_library(m2a_hw_adreno STATIC
+    src/hw/adreno/adreno_ccu.c
+    src/hw/adreno/adreno_bindless.c
+    src/hw/adreno/adreno_compute.c
+    src/hw/adreno/adreno_flush.c
+    src/hw/adreno/adreno_texture.c
+    src/hw/adreno/adreno_blit.c
+    src/hw/adreno/adreno_pipeline.c
+    src/hw/adreno/adreno_gmem.c
+    src/hw/adreno/adreno_render.c
+)
+target_include_directories(m2a_hw_adreno
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+add_dependencies(m2a_hw_adreno m2a_gen_regs)
+target_link_libraries(m2a_hw_adreno PUBLIC m2a_core m2a_hw_common)
+m2a_apply_c11_flags(m2a_hw_adreno)
 
 add_library(m2a_hw_a7xx STATIC
     src/hw/a7xx/a7xx_hw.c
     src/hw/a7xx/a7xx_init_hw.c
-    src/hw/a7xx/a7xx_bindless.c
-    src/hw/a7xx/a7xx_compute.c
-    src/hw/a7xx/a7xx_flush.c
-    src/hw/a7xx/a7xx_texture.c
-    src/hw/a7xx/a7xx_blit.c
-    src/hw/a7xx/a7xx_pipeline.c
-    src/hw/a7xx/a7xx_gmem.c
-    src/hw/a7xx/a7xx_render.c
 )
 target_include_directories(m2a_hw_a7xx
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 add_dependencies(m2a_hw_a7xx m2a_gen_regs)
-target_link_libraries(m2a_hw_a7xx PUBLIC m2a_core m2a_hw_common)
+target_link_libraries(m2a_hw_a7xx PUBLIC m2a_hw_adreno)
 m2a_apply_c11_flags(m2a_hw_a7xx)
 
 add_library(m2a_hw_a8xx STATIC
@@ -102,8 +127,18 @@ target_include_directories(m2a_hw_a8xx
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 add_dependencies(m2a_hw_a8xx m2a_gen_regs)
-target_link_libraries(m2a_hw_a8xx PUBLIC m2a_core m2a_hw_common m2a_hw_a7xx)
+target_link_libraries(m2a_hw_a8xx PUBLIC m2a_hw_adreno)
 m2a_apply_c11_flags(m2a_hw_a8xx)
+
+add_library(m2a_hw_dispatch STATIC
+    src/hw/adreno/adreno_dispatch.c
+)
+target_include_directories(m2a_hw_dispatch
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(m2a_hw_dispatch PUBLIC m2a_hw_a7xx m2a_hw_a8xx)
+m2a_apply_c11_flags(m2a_hw_dispatch)
 
 if(M2A_ENABLE_FAKE_TRANSPORT)
     add_library(m2a_transport_fake STATIC
@@ -128,6 +163,7 @@ target_include_directories(m2a_transport_ios
 target_link_libraries(m2a_transport_ios PUBLIC m2a_core Threads::Threads)
 m2a_apply_c11_flags(m2a_transport_ios)
 if(CMAKE_SYSTEM_NAME MATCHES "Darwin|iOS")
+    target_compile_definitions(m2a_transport_ios PRIVATE M2A_IOS_LOG_NOTE_MAGIC=0x4e545052u)
     target_link_libraries(m2a_transport_ios PUBLIC
         "-framework IOKit"
         "-framework IOSurface"
@@ -223,7 +259,7 @@ if(M2A_ENABLE_FAKE_TRANSPORT)
         PRIVATE
             m2a_core
             m2a_hw_common
-            m2a_hw_a7xx
+            m2a_hw_dispatch
             m2a_transport_fake
             Threads::Threads
             m

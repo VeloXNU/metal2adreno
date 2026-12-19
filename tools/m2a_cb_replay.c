@@ -2,13 +2,13 @@
 #include "m2a/m2a_cb_trace.h"
 #include "m2a/m2a_compiler.h"
 #include "m2a/m2a_transport.h"
-#include "hw/a7xx/a7xx_bindless.h"
-#include "hw/a7xx/a7xx_blit.h"
-#include "hw/a7xx/a7xx_gmem.h"
-#include "hw/a7xx/a7xx_pipeline.h"
-#include "hw/a7xx/a7xx_pm4.h"
-#include "hw/a7xx/a7xx_render.h"
-#include "hw/a7xx/a7xx_texture.h"
+#include "hw/adreno/adreno_bindless.h"
+#include "hw/adreno/adreno_blit.h"
+#include "hw/adreno/adreno_gmem.h"
+#include "hw/adreno/adreno_pipeline.h"
+#include "hw/adreno/adreno_pm4.h"
+#include "hw/adreno/adreno_render.h"
+#include "hw/adreno/adreno_texture.h"
 
 #include <inttypes.h>
 #include <stdio.h>

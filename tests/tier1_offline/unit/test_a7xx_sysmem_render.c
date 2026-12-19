@@ -1,11 +1,11 @@
 #include "m2a_test_harness.h"
 #include "test_suites.h"
 
-#include "hw/a7xx/a7xx_bindless.h"
-#include "hw/a7xx/a7xx_blit.h"
-#include "hw/a7xx/a7xx_pipeline.h"
-#include "hw/a7xx/a7xx_render.h"
-#include "hw/a7xx/a7xx_texture.h"
+#include "hw/adreno/adreno_bindless.h"
+#include "hw/adreno/adreno_blit.h"
+#include "hw/adreno/adreno_pipeline.h"
+#include "hw/adreno/adreno_render.h"
+#include "hw/adreno/adreno_texture.h"
 #include "m2a_a750_shaders.h"
 #include "m2a_scenario_runner.h"
 #include "m2a/m2a_compiler.h"
@@ -223,7 +223,7 @@ static void test_cso_prebake_and_dirty_dedup(void) {
     M2A_ASSERT(a7xx_blend_cso_bake(&blend, &bd) == M2A_OK);
 
     uint32_t cs_buf[1024];
-    struct m2a_cs cs = {cs_buf, cs_buf, cs_buf + 1024, NULL};
+    struct m2a_cs cs = {cs_buf, cs_buf, cs_buf + 1024, NULL, NULL, NULL};
 
     struct a7xx_gfx_state st;
     a7xx_gfx_state_reset(&st);
@@ -329,7 +329,7 @@ static void test_sysmem_render_pass_and_deferred_flush(void) {
 
     /* Verify offline PM4 generation into local CS. */
     uint32_t cs_words[2048];
-    struct m2a_cs inspect_cs = {cs_words, cs_words, cs_words + 2048, NULL};
+    struct m2a_cs inspect_cs = {cs_words, cs_words, cs_words + 2048, NULL, NULL, NULL};
     struct m2a_render_pass pass;
     memset(&pass, 0, sizeof(pass));
     pass.width = 128u; pass.height = 128u; pass.color_count = 1u;
@@ -391,7 +391,7 @@ static void test_a7xx_blit_packets(void) {
     op.width = 64u; op.height = 64u; op.flush_after = true;
 
     uint32_t words[256];
-    struct m2a_cs cs = {words, words, words + 256, NULL};
+    struct m2a_cs cs = {words, words, words + 256, NULL, NULL, NULL};
     struct m2a_flush_state fst;
     m2a_flush_state_init(&fst, NULL);
     M2A_ASSERT(a7xx_blit_emit_cs(&cs, &fst, &op) == M2A_OK);
@@ -592,7 +592,7 @@ static void test_viewport_yflip_guardband_and_scissor_clamping(void) {
 static void test_a7xx_vs_direct_driver_params_and_init_hw_consts(void) {
     struct m2a_chip_info chip = make_a750_chip();
     uint32_t init_words[512];
-    struct m2a_cs init_cs = {init_words, init_words, init_words + 512, NULL};
+    struct m2a_cs init_cs = {init_words, init_words, init_words + 512, NULL, NULL, NULL};
     a7xx_hw_emit_init_hw(&init_cs, &chip);
     uint32_t init_dw = m2a_cs_dwords(&init_cs);
 
@@ -615,7 +615,7 @@ static void test_a7xx_vs_direct_driver_params_and_init_hw_consts(void) {
     M2A_ASSERT_EQ_U64(val, 0u);
 
     uint32_t bc_words[32];
-    struct m2a_cs bc_cs = {bc_words, bc_words, bc_words + 32, NULL};
+    struct m2a_cs bc_cs = {bc_words, bc_words, bc_words + 32, NULL, NULL, NULL};
     a7xx_hw_emit_border_color_base(&bc_cs, 0x12345600ULL);
     uint32_t bc_dw = m2a_cs_dwords(&bc_cs);
     M2A_ASSERT(cs_find_pkt4_val(bc_words, bc_dw,
@@ -688,7 +688,7 @@ static void test_a7xx_vs_direct_driver_params_and_init_hw_consts(void) {
     draw.first_instance = 11u;
 
     uint32_t rp_words[1024];
-    struct m2a_cs rp_cs = {rp_words, rp_words, rp_words + 1024, NULL};
+    struct m2a_cs rp_cs = {rp_words, rp_words, rp_words + 1024, NULL, NULL, NULL};
     struct m2a_render_pass pass;
     memset(&pass, 0, sizeof(pass));
     pass.width = 64u; pass.height = 64u; pass.color_count = 1u;
@@ -850,7 +850,7 @@ static void test_w17_late_z_persamp_and_write_mask_none(void) {
     M2A_ASSERT(ds_cso.depth_write_enable);
 
     uint32_t cs_buf[1024];
-    struct m2a_cs cs = {cs_buf, cs_buf, cs_buf + 1024, NULL};
+    struct m2a_cs cs = {cs_buf, cs_buf, cs_buf + 1024, NULL, NULL, NULL};
     struct a7xx_gfx_state st;
     a7xx_gfx_state_reset(&st);
     a7xx_gfx_state_bind_depth_stencil(&st, &ds_cso);
@@ -1231,7 +1231,7 @@ static void test_a7xx_blit_turnip_a750_parity(void) {
     op.flush_after = true;
 
     uint32_t words[256];
-    struct m2a_cs cs = {words, words, words + 256, NULL};
+    struct m2a_cs cs = {words, words, words + 256, NULL, NULL, NULL};
     struct m2a_flush_state fst;
     m2a_flush_state_init(&fst, NULL);
     M2A_ASSERT(a7xx_blit_emit_cs(&cs, &fst, &op) == M2A_OK);
@@ -1277,7 +1277,7 @@ static void test_a7xx_blit_turnip_a750_parity(void) {
     op.dst_format = M2A_FMT_RGBA8_UNORM;
     op.width = 64u;
     op.height = 64u;
-    struct m2a_cs cs_lin = {words, words, words + 256, NULL};
+    struct m2a_cs cs_lin = {words, words, words + 256, NULL, NULL, NULL};
     m2a_flush_state_init(&fst, NULL);
     M2A_ASSERT(a7xx_blit_emit_cs(&cs_lin, &fst, &op) == M2A_OK);
     dw = m2a_cs_dwords(&cs_lin);
@@ -1300,7 +1300,7 @@ static void test_a7xx_blit_turnip_a750_parity(void) {
     op.width = 8u;
     op.height = 8u;
     op.flush_after = true;
-    struct m2a_cs cs_m4 = {words, words, words + 256, NULL};
+    struct m2a_cs cs_m4 = {words, words, words + 256, NULL, NULL, NULL};
     m2a_flush_state_init(&fst, NULL);
     M2A_ASSERT(a7xx_blit_emit_cs(&cs_m4, &fst, &op) == M2A_OK);
     dw = m2a_cs_dwords(&cs_m4);
@@ -1334,7 +1334,7 @@ static void test_a7xx_blit_turnip_a750_parity(void) {
     op.width = 5u;
     op.height = 4u;
     op.flush_after = true;
-    struct m2a_cs cs_row = {words, words, words + 256, NULL};
+    struct m2a_cs cs_row = {words, words, words + 256, NULL, NULL, NULL};
     m2a_flush_state_init(&fst, NULL);
     M2A_ASSERT(a7xx_blit_emit_cs(&cs_row, &fst, &op) == M2A_OK);
     dw = m2a_cs_dwords(&cs_row);
@@ -1378,7 +1378,7 @@ static void test_a7xx_blit_turnip_a750_parity(void) {
     memcpy(m2a_bo_cpu_map(sh_bo), sh_words, (size_t)sh_count * 4u);
     m2a_bo_sync_cache(sh_bo, 0ULL, (uint64_t)sh_count * 4u, M2A_CACHE_CLEAN);
 
-    struct m2a_cs comp_cs = {words, words, words + 256, NULL};
+    struct m2a_cs comp_cs = {words, words, words + 256, NULL, NULL, NULL};
     struct m2a_compute_dispatch disp;
     memset(&disp, 0, sizeof(disp));
     disp.shader_bo = sh_bo;
@@ -1480,7 +1480,7 @@ static void test_w29_scaled_bilinear_blit_and_explicit_pitch_layout(void) {
     op.flush_after = true;
 
     uint32_t words[256];
-    struct m2a_cs cs = {words, words, words + 256, NULL};
+    struct m2a_cs cs = {words, words, words + 256, NULL, NULL, NULL};
     struct m2a_flush_state fst;
     m2a_flush_state_init(&fst, NULL);
     M2A_ASSERT(a7xx_blit_emit_cs(&cs, &fst, &op) == M2A_OK);
@@ -2299,7 +2299,7 @@ static void test_p5e_back_to_back_sysmem_fast_path(void) {
 
     /* RP#1 (first SYSMEM RP in CB): emits pipelined RB_CCU_CNTL2 (no RB_CCU_CNTL), CCU_CLEAN_DEPTH, and HLSQ_INVALIDATE_CMD. */
     memset(words, 0, sizeof(words));
-    struct m2a_cs cs1 = {words, words, words + 16384, NULL};
+    struct m2a_cs cs1 = {words, words, words + 16384, NULL, NULL, NULL};
     rp.cs = &cs1;
     struct a7xx_render_encoder *enc = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
@@ -2318,7 +2318,7 @@ static void test_p5e_back_to_back_sysmem_fast_path(void) {
      * CCU_CLEAN_DEPTH, VGT_LRZ_FLUSH, and CCU_INVALIDATE_COLOR, while fencing
      * CCU_CLEAN_COLOR -> CACHE_INVALIDATE7 -> single WFI (Turnip parity). */
     memset(words, 0, sizeof(words));
-    struct m2a_cs cs2 = {words, words, words + 16384, NULL};
+    struct m2a_cs cs2 = {words, words, words + 16384, NULL, NULL, NULL};
     rp.cs = &cs2;
     M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
     a7xx_render_bind_pipeline(enc, &pipe);
@@ -2339,7 +2339,7 @@ static void test_p5e_back_to_back_sysmem_fast_path(void) {
 
     /* RP#3 (GMEM RP): switches ccu_mode to 2. */
     memset(words, 0, sizeof(words));
-    struct m2a_cs cs3 = {words, words, words + 16384, NULL};
+    struct m2a_cs cs3 = {words, words, words + 16384, NULL, NULL, NULL};
     rp.cs = &cs3;
     rp.mode_pref = A7XX_RP_MODE_FORCE_GMEM;
     M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
@@ -2350,7 +2350,7 @@ static void test_p5e_back_to_back_sysmem_fast_path(void) {
     /* RP#4 (SYSMEM after GMEM): emits pipelined RB_CCU_CNTL2, skips RB_CCU_CNTL / HLSQ_INVALIDATE_CMD / CCU_CLEAN,
      * and fences CACHE_INVALIDATE7 with post-inval WFI. */
     memset(words, 0, sizeof(words));
-    struct m2a_cs cs4 = {words, words, words + 16384, NULL};
+    struct m2a_cs cs4 = {words, words, words + 16384, NULL, NULL, NULL};
     rp.cs = &cs4;
     rp.mode_pref = A7XX_RP_MODE_FORCE_SYSMEM;
     M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
@@ -2425,7 +2425,7 @@ static void test_p5h_unaligned_src_pitch_b2t_row_split(void) {
 
     uint32_t words[8192];
     memset(words, 0, sizeof(words));
-    struct m2a_cs cs = {words, words, words + 8192, NULL};
+    struct m2a_cs cs = {words, words, words + 8192, NULL, NULL, NULL};
     struct m2a_flush_state fst;
     m2a_flush_state_init(&fst, NULL);
     M2A_ASSERT(a7xx_blit_emit_cs(&cs, &fst, &op) == M2A_OK);
@@ -2546,7 +2546,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
 
     /* RP 0 writes bo_a */
     memset(words0, 0, sizeof(words0));
-    struct m2a_cs cs0 = {words0, words0, words0 + 16384, NULL};
+    struct m2a_cs cs0 = {words0, words0, words0 + 16384, NULL, NULL, NULL};
     rp.cs = &cs0;
     struct a7xx_render_encoder *enc = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
@@ -2559,7 +2559,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
 
     /* RP 1 writes bo_b (does NOT read bo_a): 0 flush between independent SYSMEM RPs + smaller CS. */
     memset(words1, 0, sizeof(words1));
-    struct m2a_cs cs1 = {words1, words1, words1 + 16384, NULL};
+    struct m2a_cs cs1 = {words1, words1, words1 + 16384, NULL, NULL, NULL};
     rp.colors[0].bo = bo_b;
     rp.cs = &cs1;
     M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
@@ -2576,7 +2576,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
      * reading bo_a triggers 1 flush (cleaning CCU_COLOR for all prior dirty BOs),
      * so reading bo_b does NOT trigger a second flush. */
     memset(words2, 0, sizeof(words2));
-    struct m2a_cs cs2 = {words2, words2, words2 + 16384, NULL};
+    struct m2a_cs cs2 = {words2, words2, words2 + 16384, NULL, NULL, NULL};
     rp.colors[0].bo = bo_c;
     rp.cs = &cs2;
     M2A_ASSERT(a7xx_render_pass_begin(cb, &rp, &enc) == M2A_OK);
@@ -2600,7 +2600,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
     rp.tracked_read_hazards = false;
     rp.colors[0].bo = bo_a;
     memset(words0, 0, sizeof(words0));
-    struct m2a_cs c2_0 = {words0, words0, words0 + 16384, NULL};
+    struct m2a_cs c2_0 = {words0, words0, words0 + 16384, NULL, NULL, NULL};
     rp.cs = &c2_0;
     M2A_ASSERT(a7xx_render_pass_begin(cb2, &rp, &enc) == M2A_OK);
     a7xx_render_bind_pipeline(enc, &pipe);
@@ -2609,7 +2609,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
     uint32_t f2_0 = fst2->emitted_flush_count;
 
     memset(words1, 0, sizeof(words1));
-    struct m2a_cs c2_1 = {words1, words1, words1 + 16384, NULL};
+    struct m2a_cs c2_1 = {words1, words1, words1 + 16384, NULL, NULL, NULL};
     rp.colors[0].bo = bo_b;
     rp.cs = &c2_1;
     M2A_ASSERT(a7xx_render_pass_begin(cb2, &rp, &enc) == M2A_OK);
@@ -2632,7 +2632,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
     /* RP0 clears & writes bo_a */
     rp.colors[0].bo = bo_a;
     memset(words0, 0, sizeof(words0));
-    struct m2a_cs c3_0 = {words0, words0, words0 + 16384, NULL};
+    struct m2a_cs c3_0 = {words0, words0, words0 + 16384, NULL, NULL, NULL};
     rp.cs = &c3_0;
     M2A_ASSERT(a7xx_render_pass_begin(cb3, &rp, &enc) == M2A_OK);
     a7xx_render_bind_pipeline(enc, &pipe);
@@ -2644,7 +2644,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
     /* RP1 clears bo_b (draining prior 3D CCU before 2D clear and emitting Turnip 2D->3D barrier), then reads bo_a. */
     rp.colors[0].bo = bo_b;
     memset(words1, 0, sizeof(words1));
-    struct m2a_cs c3_1 = {words1, words1, words1 + 16384, NULL};
+    struct m2a_cs c3_1 = {words1, words1, words1 + 16384, NULL, NULL, NULL};
     rp.cs = &c3_1;
     M2A_ASSERT(a7xx_render_pass_begin(cb3, &rp, &enc) == M2A_OK);
     a7xx_render_note_read_bo(enc, bo_a);
@@ -2661,7 +2661,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
     /* RP2 clears bo_a then reads bo_b (begin+clear already cleaned CCU + invalidated UCHE, consuming bo_b hazard). */
     rp.colors[0].bo = bo_a;
     memset(words2, 0, sizeof(words2));
-    struct m2a_cs c3_2 = {words2, words2, words2 + 16384, NULL};
+    struct m2a_cs c3_2 = {words2, words2, words2 + 16384, NULL, NULL, NULL};
     rp.cs = &c3_2;
     M2A_ASSERT(a7xx_render_pass_begin(cb3, &rp, &enc) == M2A_OK);
     a7xx_render_note_read_bo(enc, bo_b);
@@ -2677,7 +2677,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
      * emits CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI for Turnip 2D->3D clear coherency. */
     rp.colors[0].bo = bo_c;
     memset(words1, 0, sizeof(words1));
-    struct m2a_cs c3_e = {words1, words1, words1 + 16384, NULL};
+    struct m2a_cs c3_e = {words1, words1, words1 + 16384, NULL, NULL, NULL};
     rp.cs = &c3_e;
     M2A_ASSERT(a7xx_render_pass_begin(cb3, &rp, &enc) == M2A_OK);
     a7xx_render_bind_pipeline(enc, &pipe);
@@ -2697,7 +2697,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
     rp.colors[0].load_op = A7XX_LOAD_LOAD;
     rp.colors[0].bo = bo_a;
     memset(words0, 0, sizeof(words0));
-    struct m2a_cs c4_0 = {words0, words0, words0 + 16384, NULL};
+    struct m2a_cs c4_0 = {words0, words0, words0 + 16384, NULL, NULL, NULL};
     rp.cs = &c4_0;
     M2A_ASSERT(a7xx_render_pass_begin(cb4, &rp, &enc) == M2A_OK);
     a7xx_render_bind_pipeline(enc, &pipe);
@@ -2709,7 +2709,7 @@ static void test_sysmem_pipelined_hazard_and_state_elision(void) {
 
     rp.colors[0].bo = bo_b;
     memset(words1, 0, sizeof(words1));
-    struct m2a_cs c4_1 = {words1, words1, words1 + 16384, NULL};
+    struct m2a_cs c4_1 = {words1, words1, words1 + 16384, NULL, NULL, NULL};
     rp.cs = &c4_1;
     M2A_ASSERT(a7xx_render_pass_begin(cb4, &rp, &enc) == M2A_OK);
     a7xx_render_note_read_bo(enc, bo_a);
@@ -2781,7 +2781,7 @@ static void test_p6g_color_blit_pipelined_read_hazard(void) {
 
     uint32_t blit_w[4096];
     memset(blit_w, 0, sizeof(blit_w));
-    struct m2a_cs bcs = {blit_w, blit_w, blit_w + 4096u, NULL};
+    struct m2a_cs bcs = {blit_w, blit_w, blit_w + 4096u, NULL, NULL, NULL};
     struct m2a_blit_op op;
     memset(&op, 0, sizeof(op));
     op.kind = A7XX_BLIT_COPY_TEX;
@@ -2795,7 +2795,7 @@ static void test_p6g_color_blit_pipelined_read_hazard(void) {
 
     uint32_t rp_w[8192];
     memset(rp_w, 0, sizeof(rp_w));
-    struct m2a_cs rpcs = {rp_w, rp_w, rp_w + 8192u, NULL};
+    struct m2a_cs rpcs = {rp_w, rp_w, rp_w + 8192u, NULL, NULL, NULL};
     struct m2a_render_pass rp;
     memset(&rp, 0, sizeof(rp));
     rp.width = 64u; rp.height = 64u; rp.color_count = 1u;
@@ -2882,7 +2882,7 @@ static void test_r34_border_color_per_cb_and_bb_seq_note(void) {
         M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
         uint32_t words[8192];
         memset(words, 0, sizeof(words));
-        struct m2a_cs rpcs = {words, words, words + 8192u, NULL};
+        struct m2a_cs rpcs = {words, words, words + 8192u, NULL, NULL, NULL};
         struct m2a_render_pass rp;
         memset(&rp, 0, sizeof(rp));
         rp.width = 64u; rp.height = 64u; rp.color_count = 1u;
@@ -3506,16 +3506,17 @@ static void verify_cs_pkt7_parity(const uint32_t *w, uint32_t dw) {
     }
 }
 
-static void test_r65_spec_gmem_overlap_nop_patching(void) {
+static void check_r65_spec_gmem_overlap_nop_patching(bool gen8) {
     struct m2a_chip_info chip = make_a750_chip();
     struct m2a_fake_a750_config fcfg = {
         .va_bits = 39u, .host_page_size = 4096u, .strict_cache_sync = true,
     };
     const struct m2a_transport_ops *ops = NULL;
     void *fctx = NULL;
-    M2A_ASSERT(m2a_fake_a750_create(&fcfg, &ops, &fctx) == M2A_OK);
+    M2A_ASSERT((gen8 ? m2a_fake_a840_create : m2a_fake_a750_create)(&fcfg, &ops, &fctx) == M2A_OK);
     struct m2a_device *dev = NULL;
     M2A_ASSERT(m2a_device_create(ops, fctx, NULL, &dev) == M2A_OK);
+    if (gen8) chip = *m2a_device_chip_info(dev);
     struct m2a_queue *q = NULL;
     M2A_ASSERT(m2a_queue_create(dev, 0u, &q) == M2A_OK);
 
@@ -3592,15 +3593,13 @@ static void test_r65_spec_gmem_overlap_nop_patching(void) {
     rp.mode_pref = A7XX_RP_MODE_AUTO;
     rp.chip = &chip;
 
-    /* Case A: GMEM retention (Draw 3 touches memoryless color[1]). Speculative RAW
-     * barrier from Draw 1 is patched in-place to CP_NOP; Draw 2 keeps exact WAR WFI;
-     * 0 gid=10 emitted (100% NO_FLUSH for non-fb_fetch draws); tile_init_fbfetch_mask
-     * still emits M2A_VGT_CCU_RESOLVE_CLEAN in primary CS. */
+    /* Case A: touching memoryless color[1] keeps GMEM. Both speculative
+     * barriers become NOPs. Group 10 handles WAR on the GMEM path. */
     struct m2a_cmdbuf *cbA = NULL;
     M2A_ASSERT(m2a_cmdbuf_begin(q, &cbA) == M2A_OK);
     struct a7xx_render_encoder *encA = NULL;
     M2A_ASSERT(a7xx_render_pass_begin(cbA, &rp, &encA) == M2A_OK);
-    M2A_ASSERT(encA->gmem_spec_overlap_from_start);
+    M2A_ASSERT_EQ_U64(encA->gmem_spec_overlap_from_start, 1ULL);
     M2A_ASSERT(encA->state_cs_bo != NULL && encA->draw_cs_bo != NULL);
     a7xx_render_bind_rasterizer(encA, &rast);
     a7xx_render_bind_blend(encA, &blend);
@@ -3612,14 +3611,14 @@ static void test_r65_spec_gmem_overlap_nop_patching(void) {
     a7xx_render_bind_pipeline(encA, &pipe_fb0);
     a7xx_render_draw(encA, 3u, 1u, 0u, 0u); /* Draw 1: fb_fetch color[0], spec RAW */
     a7xx_render_bind_pipeline(encA, &pipe_nofb);
-    a7xx_render_draw(encA, 3u, 1u, 0u, 0u); /* Draw 2: non-fb_fetch color[0], exact WAR WFI + NO_FLUSH */
+    a7xx_render_draw(encA, 3u, 1u, 0u, 0u); /* Draw 2: non-fb_fetch color[0], spec WAR */
     a7xx_render_bind_pipeline(encA, &pipe_fb1);
     a7xx_render_draw(encA, 3u, 1u, 0u, 0u); /* Draw 3: touches memoryless color[1] -> stays GMEM */
     /* Case A: draws 0..2 NOP both RAW and WAR barriers! */
     M2A_ASSERT_EQ_U64(encA->spec_fb_barrier_count, 2ULL);
     M2A_ASSERT_EQ_U64(encA->fb_raw_barriers, 1ULL);
     M2A_ASSERT_EQ_U64(encA->fb_war_barriers, 1ULL);
-    M2A_ASSERT((encA->tile_init_fbfetch_mask & 0x1u) != 0u);
+    M2A_ASSERT_EQ_U64((encA->tile_init_fbfetch_mask & 0x1u) != 0u, 1ULL);
 
     const uint32_t *drawA = encA->draw_cs.start;
     uint32_t ddwA = m2a_cs_dwords(&encA->draw_cs);
@@ -3649,7 +3648,7 @@ static void test_r65_spec_gmem_overlap_nop_patching(void) {
     m2a_cmdbuf_release(cbA);
 
     /* Case B: SYSMEM demote (Draws 0..2 only, memoryless color[1] untouched).
-     * Speculative barriers remain intact (NOT NOP'd) and execute on fake_a750 cleanly. */
+     * Speculative barriers remain intact (NOT NOP'd) and execute on the fake device. */
     struct m2a_cmdbuf *cbB = NULL;
     M2A_ASSERT(m2a_cmdbuf_begin(q, &cbB) == M2A_OK);
     struct a7xx_render_encoder *encB = NULL;
@@ -3673,7 +3672,7 @@ static void test_r65_spec_gmem_overlap_nop_patching(void) {
     M2A_ASSERT_EQ_U64(stB.fb_raw_barriers, 1ULL);
     M2A_ASSERT_EQ_U64(stB.fb_war_barriers, 1ULL);
     M2A_ASSERT_EQ_U64(count_sysmem_pkt7_event7(drawB, ddwB, M2A_VGT_CCU_CLEAN_COLOR), 1ULL);
-    M2A_ASSERT_EQ_U64(count_sysmem_pkt7_op(drawB, ddwB, M2A_CP_WAIT_FOR_IDLE), 2ULL);
+    M2A_ASSERT_EQ_U64(count_sysmem_pkt7_op(drawB, ddwB, M2A_CP_WAIT_FOR_IDLE), gen8 ? 3ULL : 2ULL);
     M2A_ASSERT_EQ_U64(count_sysmem_pkt7_op(drawB, ddwB, M2A_CP_NOP), 0ULL);
     verify_cs_pkt7_parity(drawB, ddwB);
 
@@ -3691,6 +3690,14 @@ static void test_r65_spec_gmem_overlap_nop_patching(void) {
     m2a_queue_destroy(q);
     m2a_device_destroy(dev);
     m2a_fake_a750_destroy(fctx);
+}
+
+static void test_r65_spec_gmem_overlap_nop_patching(void) {
+    check_r65_spec_gmem_overlap_nop_patching(false);
+}
+
+static void test_a840_spec_gmem_overlap_nop_patching(void) {
+    check_r65_spec_gmem_overlap_nop_patching(true);
 }
 
 static void test_r67_large_fbfetch_raw_barrier_cap(void) {
@@ -4340,7 +4347,7 @@ static void test_r70_sysmem_ccu_target_coherence_and_tile_single_wfi(void) {
     rp.chip = &chip;
 
     struct a7xx_render_encoder *enc = NULL;
-    struct m2a_cs cs1 = {words, words, words + 16384, NULL};
+    struct m2a_cs cs1 = {words, words, words + 16384, NULL, NULL, NULL};
     rp.cs = &cs1;
     M2A_ASSERT(a7xx_render_pass_begin(cb1, &rp, &enc) == M2A_OK);
     a7xx_render_bind_rasterizer(enc, &rast);
@@ -4354,7 +4361,7 @@ static void test_r70_sysmem_ccu_target_coherence_and_tile_single_wfi(void) {
     M2A_ASSERT(a7xx_render_pass_end(enc) == M2A_OK);
 
     memset(words, 0, sizeof(words));
-    struct m2a_cs cs2 = {words, words, words + 16384, NULL};
+    struct m2a_cs cs2 = {words, words, words + 16384, NULL, NULL, NULL};
     rp.cs = &cs2;
     M2A_ASSERT(a7xx_render_pass_begin(cb1, &rp, &enc) == M2A_OK);
     a7xx_render_bind_rasterizer(enc, &rast);
@@ -4372,7 +4379,7 @@ static void test_r70_sysmem_ccu_target_coherence_and_tile_single_wfi(void) {
     M2A_ASSERT_EQ_U64(count_sysmem_pkt7_op(words, dw2, M2A_CP_WAIT_FOR_IDLE), 0ULL);
 
     memset(words, 0, sizeof(words));
-    struct m2a_cs cs3 = {words, words, words + 16384, NULL};
+    struct m2a_cs cs3 = {words, words, words + 16384, NULL, NULL, NULL};
     rp.colors[0].bo = rt2_bo;
     rp.cs = &cs3;
     M2A_ASSERT(a7xx_render_pass_begin(cb1, &rp, &enc) == M2A_OK);
@@ -4395,7 +4402,7 @@ static void test_r70_sysmem_ccu_target_coherence_and_tile_single_wfi(void) {
     M2A_ASSERT(fst1 != NULL);
     m2a_flush_record_write(fst1, rt2_bo, M2A_FLUSH_UCHE);
     memset(words, 0, sizeof(words));
-    struct m2a_cs cs4 = {words, words, words + 16384, NULL};
+    struct m2a_cs cs4 = {words, words, words + 16384, NULL, NULL, NULL};
     rp.cs = &cs4;
     M2A_ASSERT(a7xx_render_pass_begin(cb1, &rp, &enc) == M2A_OK);
     a7xx_render_bind_rasterizer(enc, &rast);
@@ -4427,7 +4434,7 @@ static void test_r70_sysmem_ccu_target_coherence_and_tile_single_wfi(void) {
     M2A_ASSERT(m2a_cmdbuf_begin(q, &cb2) == M2A_OK);
     uint32_t *gm_words = (uint32_t *)calloc(32768u, sizeof(uint32_t));
     M2A_ASSERT(gm_words != NULL);
-    struct m2a_cs gm_cs = {gm_words, gm_words, gm_words + 32768u, NULL};
+    struct m2a_cs gm_cs = {gm_words, gm_words, gm_words + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp_gm;
     memset(&rp_gm, 0, sizeof(rp_gm));
     rp_gm.width = 1024u; rp_gm.height = 1024u; rp_gm.color_count = 1u;
@@ -4539,7 +4546,7 @@ static void test_r74_turnip_single_wfi_ccu_to_uche_flush(void) {
     m2a_flush_record_write(fst, bo_live,
                            M2A_FLUSH_CCU_COLOR | M2A_FLUSH_CCU_DEPTH | M2A_INVAL_UCHE);
     uint32_t w1[64];
-    struct m2a_cs cs1 = {w1, w1, w1 + 64u, NULL};
+    struct m2a_cs cs1 = {w1, w1, w1 + 64u, NULL, NULL, NULL};
     a7xx_hw_emit_flush(&cs1, fst, M2A_FLUSH_CCU_COLOR | M2A_INVAL_UCHE);
     uint32_t dw1 = m2a_cs_dwords(&cs1);
     M2A_ASSERT_EQ_U64(count_sysmem_pkt7_event7(w1, dw1, M2A_VGT_CCU_CLEAN_COLOR), 1ULL);
@@ -4552,7 +4559,7 @@ static void test_r74_turnip_single_wfi_ccu_to_uche_flush(void) {
 
     /* Case 2: Explicit M2A_WAIT_MEM_WRITES retains pre-inval WFI + WAIT_MEM_WRITES + post-inval WFI. */
     uint32_t w2[64];
-    struct m2a_cs cs2 = {w2, w2, w2 + 64u, NULL};
+    struct m2a_cs cs2 = {w2, w2, w2 + 64u, NULL, NULL, NULL};
     a7xx_hw_emit_flush(&cs2, fst, M2A_FLUSH_CCU_COLOR | M2A_WAIT_MEM_WRITES | M2A_INVAL_UCHE);
     uint32_t dw2 = m2a_cs_dwords(&cs2);
     M2A_ASSERT_EQ_U64(count_sysmem_pkt7_op(w2, dw2, M2A_CP_WAIT_MEM_WRITES), 1ULL);
@@ -4560,7 +4567,7 @@ static void test_r74_turnip_single_wfi_ccu_to_uche_flush(void) {
 
     /* Case 3: Bindless descriptor invalidation (Type4 HLSQ_INVALIDATE_CMD) retains pre-inval WFI + WAIT_MEM_WRITES + post-inval WFI. */
     uint32_t w3[64];
-    struct m2a_cs cs3 = {w3, w3, w3 + 64u, NULL};
+    struct m2a_cs cs3 = {w3, w3, w3 + 64u, NULL, NULL, NULL};
     a7xx_hw_emit_flush(&cs3, fst, M2A_FLUSH_CCU_COLOR | M2A_INVAL_TPL1_DESC);
     uint32_t dw3 = m2a_cs_dwords(&cs3);
     M2A_ASSERT_EQ_U64(count_sysmem_pkt7_op(w3, dw3, M2A_CP_WAIT_MEM_WRITES), 1ULL);
@@ -4629,7 +4636,7 @@ static void test_t1_aon_tick_math_and_rp_ts_summary(void) {
 static void test_t1_non_wfi_prof_timestamp_pm4(void) {
     /* 1) Direct non-WFI helper emits CP_REG_TO_MEM only, zero WFI / WAIT_MEM_WRITES. */
     uint32_t raw_dw[16];
-    struct m2a_cs raw_cs = { raw_dw, raw_dw, raw_dw + 16u, NULL };
+    struct m2a_cs raw_cs = { raw_dw, raw_dw, raw_dw + 16u, NULL, NULL, NULL };
     uint64_t dst_iova = 0x123456789abcULL;
     a7xx_emit_prof_timestamp_no_wfi(&raw_cs, dst_iova);
     uint32_t raw_cnt = m2a_cs_dwords(&raw_cs);
@@ -4716,7 +4723,7 @@ static void test_t1_non_wfi_prof_timestamp_pm4(void) {
                 M2A_ASSERT(m2a_cmdbuf_prof_ensure_started(cb) != 0ULL);
             }
             uint32_t cs_dw[1024];
-            struct m2a_cs ext_cs = { cs_dw, cs_dw, cs_dw + 1024u, NULL };
+            struct m2a_cs ext_cs = { cs_dw, cs_dw, cs_dw + 1024u, NULL, NULL, NULL };
             struct m2a_render_pass rp;
             memset(&rp, 0, sizeof(rp));
             rp.width = 64u;
@@ -4849,7 +4856,7 @@ static void test_t6_sysmem_dontcare_ds_and_fbfetch_single_wfi_flush_trim(void) {
 
     /* 1. D32_FLOAT DS with separate_ds_store_ops=true, depth=DONT_CARE, stencil=0 (STORE_STORE default)
      * and MRT1=DONT_CARE must NOT record M2A_FLUSH_CCU_DEPTH or MRT1 write hazard. */
-    struct m2a_cs cs1 = {w1, w1, w1 + 16384u, NULL};
+    struct m2a_cs cs1 = {w1, w1, w1 + 16384u, NULL, NULL, NULL};
     struct m2a_render_pass rp1;
     memset(&rp1, 0, sizeof(rp1));
     rp1.width = 512u; rp1.height = 512u; rp1.color_count = 2u;
@@ -4886,7 +4893,7 @@ static void test_t6_sysmem_dontcare_ds_and_fbfetch_single_wfi_flush_trim(void) {
     /* 2. Even if ds_bo WAS dirty in hazards, a subsequent color-only SYSMEM RP stays pipelined
      * (0 CCU_CLEAN_COLOR, 0 CCU_CLEAN_DEPTH, 0 WFI). */
     m2a_flush_record_write(fst, ds_bo, M2A_FLUSH_CCU_DEPTH | M2A_INVAL_UCHE);
-    struct m2a_cs cs2 = {w2, w2, w2 + 16384u, NULL};
+    struct m2a_cs cs2 = {w2, w2, w2 + 16384u, NULL, NULL, NULL};
     struct m2a_render_pass rp2;
     memset(&rp2, 0, sizeof(rp2));
     rp2.width = 512u; rp2.height = 512u; rp2.color_count = 1u;
@@ -4914,7 +4921,7 @@ static void test_t6_sysmem_dontcare_ds_and_fbfetch_single_wfi_flush_trim(void) {
 
     /* 3. SYSMEM pass with uses_fb_fetch=true uses single WFI and 0 WAIT_MEM_WRITES at begin
      * (no double-WFI on pure CCU_CLEAN -> UCHE_INVAL). */
-    struct m2a_cs cs3 = {w3, w3, w3 + 16384u, NULL};
+    struct m2a_cs cs3 = {w3, w3, w3 + 16384u, NULL, NULL, NULL};
     struct m2a_render_pass rp3 = rp2;
     rp3.colors[0].bo = rt1_bo;
     rp3.uses_fb_fetch = true;
@@ -4934,7 +4941,7 @@ static void test_t6_sysmem_dontcare_ds_and_fbfetch_single_wfi_flush_trim(void) {
     M2A_ASSERT_EQ_U64(count_sysmem_pkt7_op(w3, dw3, M2A_CP_WAIT_FOR_IDLE), 1ULL);
 
     /* 4. Subsequent pass reading already-cleaned rt0_bo triggers 0 CCU_CLEAN / UCHE_INVAL / WFI. */
-    struct m2a_cs cs4 = {w4, w4, w4 + 16384u, NULL};
+    struct m2a_cs cs4 = {w4, w4, w4 + 16384u, NULL, NULL, NULL};
     struct m2a_render_pass rp4 = rp2;
     rp4.colors[0].bo = rt2_bo;
     rp4.cs = &cs4;
@@ -5075,7 +5082,7 @@ static void test_b30_gmem_elide_color0_load(void) {
     M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
     uint32_t *words = (uint32_t *)calloc(32768u, sizeof(uint32_t));
     M2A_ASSERT(words != NULL);
-    struct m2a_cs cs = {words, words, words + 32768u, NULL};
+    struct m2a_cs cs = {words, words, words + 32768u, NULL, NULL, NULL};
 
     struct m2a_render_pass rp;
     memset(&rp, 0, sizeof(rp));
@@ -5201,7 +5208,7 @@ static void test_b33_gmem_partial_tile_elide_color0_load(void) {
     M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
     uint32_t *words = (uint32_t *)calloc(32768u, sizeof(uint32_t));
     M2A_ASSERT(words != NULL);
-    struct m2a_cs cs = {words, words, words + 32768u, NULL};
+    struct m2a_cs cs = {words, words, words + 32768u, NULL, NULL, NULL};
 
     struct m2a_render_pass rp;
     memset(&rp, 0, sizeof(rp));
@@ -5344,7 +5351,7 @@ static void test_b35_multi_rect_cover_and_clear_elision(void) {
     M2A_ASSERT(m2a_cmdbuf_begin(q, &cb) == M2A_OK);
     uint32_t *w1 = (uint32_t *)calloc(16384u, sizeof(uint32_t));
     M2A_ASSERT(w1 != NULL);
-    struct m2a_cs cs1 = {w1, w1, w1 + 16384u, NULL};
+    struct m2a_cs cs1 = {w1, w1, w1 + 16384u, NULL, NULL, NULL};
     struct m2a_render_pass rp;
     memset(&rp, 0, sizeof(rp));
     rp.width = 128u; rp.height = 192u; rp.color_count = 2u;
@@ -5711,7 +5718,7 @@ static void test_b42_gmem_to_sysmem_single_wfi_piggyback_uche_inval(void) {
     M2A_ASSERT(w1 != NULL && w2 != NULL);
 
     /* RP1: GMEM pass writes bo_a -> records deferred M2A_INVAL_UCHE hazard on bo_a. */
-    struct m2a_cs cs1 = {w1, w1, w1 + 32768u, NULL};
+    struct m2a_cs cs1 = {w1, w1, w1 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp1;
     memset(&rp1, 0, sizeof(rp1));
     rp1.width = 128u; rp1.height = 128u; rp1.color_count = 1u;
@@ -5740,7 +5747,7 @@ static void test_b42_gmem_to_sysmem_single_wfi_piggyback_uche_inval(void) {
 
     /* RP2: SYSMEM pass reads bo_a via texture fetch while writing bo_b ->
      * piggybacks CACHE_INVALIDATE7 onto RP2's single GMEM->SYSMEM transition WFI (1 WFI total, not 2). */
-    struct m2a_cs cs2 = {w2, w2, w2 + 32768u, NULL};
+    struct m2a_cs cs2 = {w2, w2, w2 + 32768u, NULL, NULL, NULL};
     struct m2a_render_pass rp2 = rp1;
     rp2.colors[0].bo = bo_b;
     rp2.mode_pref = A7XX_RP_MODE_FORCE_SYSMEM;
@@ -6144,7 +6151,7 @@ static void test_b47_bb_ubwc_shadow_dirty_rect_blit(void) {
     };
 
     uint32_t words[256];
-    struct m2a_cs cs = {words, words, words + 256, NULL};
+    struct m2a_cs cs = {words, words, words + 256, NULL, NULL, NULL};
     struct m2a_flush_state fst;
     m2a_flush_state_init(&fst, NULL);
     M2A_ASSERT(a7xx_blit_emit_cs(&cs, &fst, &partial) == M2A_OK);
@@ -6171,6 +6178,47 @@ static void test_b47_bb_ubwc_shadow_dirty_rect_blit(void) {
     m2a_bo_release(lin_bo);
     m2a_device_destroy(dev);
     m2a_fake_a750_destroy(fctx);
+}
+
+static void test_tiled_mip_linear_fallback_bgra_swap(void) {
+    struct m2a_chip_info chip;
+    memset(&chip, 0, sizeof(chip));
+    chip.gen = M2A_GEN_8XX;
+    chip.gpu_id = 840u;
+
+    struct a7xx_tex_desc td;
+    memset(&td, 0, sizeof(td));
+    td.type = A7XX_TEX_TYPE_2D;
+    td.format = M2A_FMT_BGRA8_UNORM;
+    td.width = 64u;
+    td.height = 64u;
+    td.depth = 1u;
+    td.array_layers = 1u;
+    td.mip_levels = 4u;
+    td.samples = 1u;
+    td.usage_flags = M2A_TEX_USAGE_SHADER_READ | M2A_TEX_USAGE_RENDER_TARGET;
+
+    struct a7xx_tex_layout lay;
+    M2A_ASSERT(a7xx_tex_layout_init(&lay, &td, &chip) == M2A_OK);
+    M2A_ASSERT_EQ_U64(lay.tile_mode, (uint64_t)A7XX_TILE_3);
+    M2A_ASSERT_EQ_U64(a7xx_tex_mip_tile_mode(&lay, 3u), (uint64_t)A7XX_TILE_LINEAR);
+
+    struct a7xx_tex_view_desc tv;
+    memset(&tv, 0, sizeof(tv));
+    tv.layout = &lay;
+    tv.base_iova = 0x80000000ULL;
+    tv.base_mip = 3u;
+    tv.mip_count = 1u;
+    tv.layer_count = 1u;
+
+    uint32_t tc[16];
+    M2A_ASSERT(a7xx_pack_tex_const64(tc, &tv) == M2A_OK);
+    /* Both mip-level TEX view and RB MRT for a TILE_3 texture must preserve WZYX (0) swap
+     * even on small mip levels that fall back to TILE_LINEAR. */
+    M2A_ASSERT_EQ_U64((tc[3] >> 8) & 0x3u, 0u);
+    uint32_t mrt = a7xx_encode_rb_mrt_buf_info(&lay, M2A_FMT_BGRA8_UNORM, 3u);
+    M2A_ASSERT_EQ_U64((mrt >> 8) & 0x3u, (uint64_t)A7XX_TILE_LINEAR);
+    M2A_ASSERT_EQ_U64((mrt >> 13) & 0x3u, 0u);
 }
 
 void run_a7xx_sysmem_render_tests(void) {
@@ -6202,6 +6250,7 @@ void run_a7xx_sysmem_render_tests(void) {
     M2A_RUN_TEST(test_r56_sysmem_overlap_and_clear3d_catchup);
     M2A_RUN_TEST(test_r63_fbfetch_demote_split_thresholds);
     M2A_RUN_TEST(test_r65_spec_gmem_overlap_nop_patching);
+    M2A_RUN_TEST(test_a840_spec_gmem_overlap_nop_patching);
     M2A_RUN_TEST(test_r67_large_fbfetch_raw_barrier_cap);
     M2A_RUN_TEST(test_r67_pre_begin_hoisted_read_hazard_before_clear3d);
     M2A_RUN_TEST(test_r69_large_fbfetch_zero_war_and_2draw_cap);
@@ -6220,4 +6269,5 @@ void run_a7xx_sysmem_render_tests(void) {
     M2A_RUN_TEST(test_b45_prof_rp_meta_and_v3_format);
     M2A_RUN_TEST(test_b46_bb_ubwc_shadow_layout_and_blits);
     M2A_RUN_TEST(test_b47_bb_ubwc_shadow_dirty_rect_blit);
+    M2A_RUN_TEST(test_tiled_mip_linear_fallback_bgra_swap);
 }

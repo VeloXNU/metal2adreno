@@ -12,12 +12,29 @@ extern "C" {
 #define M2A_PM4_MAX_TYPE4_CNT 0x7eu
 #define M2A_PM4_MAX_TYPE7_CNT 0x3fffu
 
+struct adreno_gen_ops;
+
 struct m2a_cs {
-    uint32_t      *start;
-    uint32_t      *cur;
-    uint32_t      *end;
-    struct m2a_bo *bo;
+    uint32_t                   *start;
+    uint32_t                   *cur;
+    uint32_t                   *end;
+    struct m2a_bo              *bo;
+    const struct adreno_gen_ops *gen;
+    uint32_t                  (*remap_reg)(uint32_t reg);
 };
+
+static inline void m2a_cs_bind_gen(struct m2a_cs *cs,
+                                   const struct adreno_gen_ops *gen,
+                                   uint32_t (*remap_reg)(uint32_t)) {
+    if (cs) {
+        cs->gen = gen;
+        cs->remap_reg = remap_reg;
+    }
+}
+
+static inline uint32_t m2a_cs_remap_reg(const struct m2a_cs *cs, uint32_t reg) {
+    return (cs && cs->remap_reg) ? cs->remap_reg(reg) : reg;
+}
 
 m2a_status_t m2a_cs_init(struct m2a_cs *cs, struct m2a_bo *bo);
 m2a_status_t m2a_cs_init_slice(struct m2a_cs *cs, struct m2a_bo *bo,
@@ -80,7 +97,22 @@ static inline void m2a_cs_emit64(struct m2a_cs *cs, uint64_t val) {
     *cs->cur++ = (uint32_t)(val >> 32);
 }
 
+static inline void m2a_cs_pkt4_raw(struct m2a_cs *cs, uint32_t reg, uint32_t count) {
+    *cs->cur++ = m2a_pm4_pkt4_hdr(reg, count);
+}
+
+static inline void m2a_cs_write_reg32_raw(struct m2a_cs *cs, uint32_t reg, uint32_t val) {
+    m2a_cs_pkt4_raw(cs, reg, 1u);
+    m2a_cs_emit(cs, val);
+}
+
+static inline void m2a_cs_write_reg64_raw(struct m2a_cs *cs, uint32_t reg, uint64_t val) {
+    m2a_cs_pkt4_raw(cs, reg, 2u);
+    m2a_cs_emit64(cs, val);
+}
+
 static inline void m2a_cs_pkt4(struct m2a_cs *cs, uint32_t reg, uint32_t count) {
+    reg = m2a_cs_remap_reg(cs, reg);
     *cs->cur++ = m2a_pm4_pkt4_hdr(reg, count);
 }
 

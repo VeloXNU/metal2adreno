@@ -11,11 +11,11 @@
 #ifdef M2A_ENABLE_COMPILER
 #include "m2a/m2a_compiler.h"
 #endif
-#include "hw/a7xx/a7xx_bindless.h"
-#include "hw/a7xx/a7xx_blit.h"
-#include "hw/a7xx/a7xx_pipeline.h"
-#include "hw/a7xx/a7xx_render.h"
-#include "hw/a7xx/a7xx_texture.h"
+#include "hw/adreno/adreno_bindless.h"
+#include "hw/adreno/adreno_blit.h"
+#include "hw/adreno/adreno_pipeline.h"
+#include "hw/adreno/adreno_render.h"
+#include "hw/adreno/adreno_texture.h"
 #include "m2a_metal_shims.h"
 
 #define M2A_PLUGIN_ENV_FORCE_DISABLE "M2A_PLUGIN_FORCE_DISABLE"
@@ -25,6 +25,8 @@
 #define M2A_PLUGIN_SET_HEAP_TEX      3u
 #define M2A_PLUGIN_SET_HEAP_SAMP     4u
 #define M2A_PLUGIN_SET_STAGE_BUF_FS  6u
+
+extern _Atomic bool g_m2a_icon_post_stitch;
 
 @class M2ADevice;
 @class M2ACommandQueue;
@@ -76,9 +78,11 @@ struct m2a_bb_ubwc_shadow {
     BOOL                   dpu_ubwc_registered;
     BOOL                   xproc_ubwc_attempted;
     BOOL                   xproc_ubwc_registered;
+    BOOL                   xproc_ubwc_pending_reg;
     uint32_t               xproc_registered_seed;
     uint32_t               render_count;
     uint8_t                dpu_ubwc_tries;
+    uint64_t               last_dpu_try_ns;
     BOOL                   linear_stale;
     uint64_t               linear_va;
     uint64_t               idle_sync_seq;
@@ -345,7 +349,7 @@ static inline bool m2a_plugin_bb_prof_enabled(void) {
     return (v >= 0) ? (v != 0) : m2a_plugin_bb_prof_enabled_slow();
 }
 #ifdef M2A_ENABLE_COMPILER
-void m2a_plugin_pack_inline_sampler(const struct m2a_inline_sampler *is, uint32_t outDwords4[4]);
+void m2a_plugin_pack_inline_sampler(struct m2a_device *dev, const struct m2a_inline_sampler *is, uint32_t outDwords4[4]);
 #endif
 BOOL m2a_plugin_ensure_null_tex(struct m2a_plugin_device_state *st, struct m2a_bo **outBo,
                                 uint32_t outDwords16[16]);
@@ -376,6 +380,8 @@ void m2a_plugin_trim_iosurface_cache(id<MTLDevice> dev, bool dropAll);
 void m2a_plugin_note_daemon_activity(id<MTLDevice> dev);
 bool m2a_plugin_alloc_pso_state(id<MTLDevice> dev, const uint32_t *words, uint32_t dwords,
                                 struct m2a_bo **outBO, uint64_t *outIOVA);
+bool m2a_plugin_alloc_cso_state(id<MTLDevice> dev, const uint32_t *words, uint32_t dwords,
+                                struct m2a_bo **outBO, uint64_t *outIOVA, uint32_t *outDwords);
 void m2a_plugin_ensure_default_csos(id<MTLDevice> dev, struct m2a_plugin_device_state *st);
 void m2a_bb_shadow_invalidate_sid(struct m2a_plugin_device_state *st, uint32_t sid);
 void m2a_plugin_send_log_note_async(id<MTLDevice> dev, const char *line);
@@ -515,6 +521,11 @@ void m2a_plugin_preload_shader_cache_async(id<MTLDevice> dev);
     BOOL                 _isBB;
     BOOL                 _bbProf;
     BOOL                 _singleSample;
+    uint32_t             _iconPostRpCnt;
+    uint32_t             _iconPostCsCnt;
+    uint32_t             _iconPostBlitCnt;
+    uint32_t             _iconPostW;
+    uint32_t             _iconPostH;
 @private
     M2ACommandQueue     *_queue;
     struct m2a_cmdbuf   *_coreCmdBuf;
@@ -541,8 +552,11 @@ void m2a_plugin_preload_shader_cache_async(id<MTLDevice> dev);
     double               _gpuEndTime;
     BOOL                 _committed;
     BOOL                 _hasGpuWork;
+    BOOL                 _commitSubmitted;
     BOOL                 _scheduledDelivered;
     BOOL                 _schedRunning;
+    BOOL                 _wroteCrossProcIOSurface;
+    BOOL                 _deferSchedToComplete;
     BOOL                 _profEnc;
     pthread_t            _schedThread;
     pthread_mutex_t      _stateLock;
@@ -570,6 +584,8 @@ void m2a_plugin_preload_shader_cache_async(id<MTLDevice> dev);
     uint32_t             _bbDirtyShadowCount;
     uint32_t             _xprocDeferredSids[M2A_BB_SHADOW_MAX];
     uint32_t             _xprocDeferredSidCount;
+    uint32_t             _xprocPendingRegSids[M2A_BB_SHADOW_MAX];
+    uint32_t             _xprocPendingRegCount;
     uint64_t             _xprocCbSeq;
 }
 - (instancetype)initWithQueue:(M2ACommandQueue *)queue retainedReferences:(BOOL)retained;
@@ -578,6 +594,7 @@ void m2a_plugin_preload_shader_cache_async(id<MTLDevice> dev);
 - (BOOL)usedResidencySet;
 - (BOOL)profEnc;
 - (void)markHasGpuWork;
+- (void)markWroteCrossProcIOSurface;
 - (void)_markM2aEncStart;
 - (void)_markM2aEncEnd;
 - (void)_addM2aInTicks:(uint64_t)ticks;
@@ -946,8 +963,26 @@ struct m2a_rp_sh_bin {
 - (void)setVertexTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range;
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
 - (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range;
+- (void)setFragmentTexture:(id<MTLTexture>)texture
+            atTextureIndex:(NSUInteger)textureIndex
+              samplerState:(id<MTLSamplerState>)sampler
+            atSamplerIndex:(NSUInteger)samplerIndex;
+- (void)setVertexTexture:(id<MTLTexture>)texture
+          atTextureIndex:(NSUInteger)textureIndex
+            samplerState:(id<MTLSamplerState>)sampler
+          atSamplerIndex:(NSUInteger)samplerIndex;
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index;
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
+                  lodMinClamp:(float)lodMinClamp
+                  lodMaxClamp:(float)lodMaxClamp
+                      lodBias:(float)lodBias
+                      atIndex:(NSUInteger)index;
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index;
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
+                    lodMinClamp:(float)lodMinClamp
+                    lodMaxClamp:(float)lodMaxClamp
+                        lodBias:(float)lodBias
+                        atIndex:(NSUInteger)index;
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState;
 - (void)setViewport:(MTLViewport)viewport;
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count;
@@ -1237,6 +1272,10 @@ struct m2a_lib_fn_meta {
 - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName;
 - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName
                         constantValues:(MTLFunctionConstantValues *)constantValues
+                                 error:(NSError **)error;
+- (id<MTLFunction>)newFunctionWithName:(NSString *)functionName
+                        constantValues:(MTLFunctionConstantValues *)constantValues
+                       pipelineLibrary:(id)pipelineLibrary
                                  error:(NSError **)error;
 - (void)newFunctionWithName:(NSString *)functionName
              constantValues:(MTLFunctionConstantValues *)constantValues

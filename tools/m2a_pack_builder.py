@@ -62,6 +62,16 @@ M2A_PACK_BIND_TEX_2D_MS = 4
 M2A_PACK_BIND_IMAGE_RW = 5
 M2A_PACK_BIND_SAMPLER = 6
 
+M2A_BINDLESS_SET_STAGE_BUF = 0
+M2A_BINDLESS_SET_STAGE_TEX = 1
+M2A_BINDLESS_SET_STAGE_SAMP = 2
+M2A_BINDLESS_SET_STAGE_BUF_FS = 6
+M2A_STAGE_BUF_UBO_BASE = 0
+M2A_STAGE_BUF_IBO_BASE = 32
+M2A_STAGE_BUF_IMG_BASE = 64
+M2A_STAGE_TEX_BASE_FS = 32
+M2A_STAGE_SAMP_BASE_FS = 32
+
 M2A_PACK_BLEND_OPAQUE = 0
 M2A_PACK_BLEND_STRAIGHT = 1
 M2A_PACK_BLEND_PREMUL = 2
@@ -75,10 +85,10 @@ M2A_PACK_ROUT_RT1 = 1
 M2A_PACK_ROUT_PASS0_RESOLVE = 2
 M2A_PACK_ROUT_SRGB_RAW = 3
 
-M2A_FMT_RG8_UNORM = 4
-M2A_FMT_RGBA8_UNORM = 5
-M2A_FMT_RGBA8_SRGB = 6
-M2A_FMT_D24_UNORM_S8_UINT = 19
+M2A_FMT_RG8_UNORM = 12
+M2A_FMT_RGBA8_UNORM = 30
+M2A_FMT_RGBA8_SRGB = 31
+M2A_FMT_D24_UNORM_S8_UINT = 59
 
 M2A_MFC_BOOL = 1
 M2A_MFC_UINT = 2
@@ -966,8 +976,8 @@ def build_part1_pack(
                     cid, M2A_PACK_OUT_U32_F32, n_elems, 1, len(inp), sh_idx[cid],
                     (64, 1, 1), (n_elems // 64, 1, 1),
                     [
-                        pack_bind(M2A_PACK_BIND_IBO_RO, 0, 0, b_src, 4, 0),
-                        pack_bind(M2A_PACK_BIND_IBO_RW, 0, 1, b_dst, 4, 1),
+                        pack_bind(M2A_PACK_BIND_IBO_RO, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_IBO_BASE + 0, b_src, 4, 0),
+                        pack_bind(M2A_PACK_BIND_IBO_RW, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_IBO_BASE + 1, b_dst, 4, 1),
                     ],
                 )
             )
@@ -995,9 +1005,9 @@ def build_part1_pack(
                 "C01", M2A_PACK_OUT_U32_F32, n, 1, len(inp), sh_idx["c01_compute"],
                 (64, 1, 1), (n // 64, 1, 1),
                 [
-                    pack_bind(M2A_PACK_BIND_IBO_RO, 0, 0, b_src, 4, 0),
-                    pack_bind(M2A_PACK_BIND_IBO_RW, 0, 1, b_dst, 4, 1),
-                    pack_bind(M2A_PACK_BIND_UBO, 0, 2, b_prm, 0, 0),
+                    pack_bind(M2A_PACK_BIND_IBO_RO, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_IBO_BASE + 0, b_src, 4, 0),
+                    pack_bind(M2A_PACK_BIND_IBO_RW, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_IBO_BASE + 1, b_dst, 4, 1),
+                    pack_bind(M2A_PACK_BIND_UBO, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_UBO_BASE + 2, b_prm, 0, 0),
                 ],
             )
         )
@@ -1047,8 +1057,8 @@ def build_part1_pack(
                     vbs=[(vb, 64, 0)], attrs=_pos_a_attrs(2),
                     first_vertex_or_index=d * 6, vertex_or_index_count=6,
                     fs_binds=[
-                        pack_bind(M2A_PACK_BIND_TEX_2D, 1, 0, tex),
-                        pack_bind(M2A_PACK_BIND_SAMPLER, 2, 0, 0, sampler=smp),
+                        pack_bind(M2A_PACK_BIND_TEX_2D, M2A_BINDLESS_SET_STAGE_TEX, M2A_STAGE_TEX_BASE_FS + 0, tex),
+                        pack_bind(M2A_PACK_BIND_SAMPLER, M2A_BINDLESS_SET_STAGE_SAMP, M2A_STAGE_SAMP_BASE_FS + 0, 0, sampler=smp),
                     ],
                 )
             )
@@ -1175,8 +1185,8 @@ def build_part1_pack(
             sh_idx["vs_pos_uv"], sh_idx["fs_tex_lod"], 128, 128,
             vbs=[(vb, 64, 0)], attrs=_pos_a_attrs(2), vertex_or_index_count=18,
             fs_binds=[
-                pack_bind(M2A_PACK_BIND_TEX_2D, 1, 0, tex),
-                pack_bind(M2A_PACK_BIND_SAMPLER, 2, 0, 0, sampler=pack_sampler(0, 0, 1, 1, 1, 3.0)),
+                pack_bind(M2A_PACK_BIND_TEX_2D, M2A_BINDLESS_SET_STAGE_TEX, M2A_STAGE_TEX_BASE_FS + 0, tex),
+                pack_bind(M2A_PACK_BIND_SAMPLER, M2A_BINDLESS_SET_STAGE_SAMP, M2A_STAGE_SAMP_BASE_FS + 0, 0, sampler=pack_sampler(0, 0, 1, 1, 1, 3.0)),
             ],
         )
         pb.add_case(
@@ -1209,11 +1219,11 @@ def build_part1_pack(
                 sh_idx["vs_fullscreen_tri"], sh_idx["fs_separable_blur9"], 128, 128,
                 vertex_or_index_count=3,
                 fs_binds=[
-                    pack_bind(M2A_PACK_BIND_TEX_2D, 1, 0, tex if pi == 0 else 0),
-                    pack_bind(M2A_PACK_BIND_SAMPLER, 2, 0, 0, sampler=pack_sampler(1, 1, 0, 1, 1, 0.0)),
-                    pack_bind(M2A_PACK_BIND_UBO, 0, 0, b_h if pi == 0 else b_v),
+                    pack_bind(M2A_PACK_BIND_TEX_2D, M2A_BINDLESS_SET_STAGE_TEX, M2A_STAGE_TEX_BASE_FS + 0, tex if pi == 0 else 0),
+                    pack_bind(M2A_PACK_BIND_SAMPLER, M2A_BINDLESS_SET_STAGE_SAMP, M2A_STAGE_SAMP_BASE_FS + 0, 0, sampler=pack_sampler(1, 1, 0, 1, 1, 0.0)),
+                    pack_bind(M2A_PACK_BIND_UBO, M2A_BINDLESS_SET_STAGE_BUF_FS, M2A_STAGE_BUF_UBO_BASE + 0, b_h if pi == 0 else b_v),
                 ],
-                temp_tex_bind_slot=0 if pi == 1 else U32_MAX,
+                temp_tex_bind_slot=(M2A_STAGE_TEX_BASE_FS + 0) if pi == 1 else U32_MAX,
                 temp_tex_pass_idx=0,
             )
             passes.append(pack_pass(128, 128, M2A_FMT_RGBA8_UNORM, (0, 0, 0, 1), load_op=2, draws=[dr]))
@@ -1267,8 +1277,8 @@ def build_part1_pack(
             d1 = pack_draw(
                 sh_idx["vs_msaa_resolve"], sh_idx["fs_msaa_resolve"], 128, 128,
                 vertex_or_index_count=3,
-                fs_binds=[pack_bind(M2A_PACK_BIND_TEX_2D_MS, 1, 0, 0)],
-                temp_tex_bind_slot=0, temp_tex_pass_idx=0,
+                fs_binds=[pack_bind(M2A_PACK_BIND_TEX_2D_MS, M2A_BINDLESS_SET_STAGE_TEX, M2A_STAGE_TEX_BASE_FS + 0, 0)],
+                temp_tex_bind_slot=M2A_STAGE_TEX_BASE_FS + 0, temp_tex_pass_idx=0,
             )
             p1 = pack_pass(128, 128, M2A_FMT_RGBA8_UNORM, (0, 0, 0, 1), load_op=2, draws=[d1])
             pb.add_case(pack_render_case("C11_SHADER_RESOLVE", 128, 128, [p0, p1]))
@@ -1298,10 +1308,10 @@ def build_part1_pack(
             sh_idx["vs_c12"], sh_idx["fs_c12_bindless"], 128, 128,
             vbs=[(vb, 32, 0)], attrs=_pos_a_attrs(2), vertex_or_index_count=6,
             fs_binds=[
-                pack_bind(M2A_PACK_BIND_TEX_2D, 1, 0, t0_id),
-                pack_bind(M2A_PACK_BIND_TEX_2D, 1, 1, t1_id),
-                pack_bind(M2A_PACK_BIND_SAMPLER, 2, 0, 0, sampler=pack_sampler(1, 1, 0, 0, 0, 0.0)),
-                pack_bind(M2A_PACK_BIND_UBO, 0, 0, b_tint),
+                pack_bind(M2A_PACK_BIND_TEX_2D, M2A_BINDLESS_SET_STAGE_TEX, M2A_STAGE_TEX_BASE_FS + 0, t0_id),
+                pack_bind(M2A_PACK_BIND_TEX_2D, M2A_BINDLESS_SET_STAGE_TEX, M2A_STAGE_TEX_BASE_FS + 1, t1_id),
+                pack_bind(M2A_PACK_BIND_SAMPLER, M2A_BINDLESS_SET_STAGE_SAMP, M2A_STAGE_SAMP_BASE_FS + 0, 0, sampler=pack_sampler(1, 1, 0, 0, 0, 0.0)),
+                pack_bind(M2A_PACK_BIND_UBO, M2A_BINDLESS_SET_STAGE_BUF_FS, M2A_STAGE_BUF_UBO_BASE + 0, b_tint),
             ],
         )
         d1 = pack_draw(
@@ -1322,8 +1332,8 @@ def build_part1_pack(
         b_src = pb.add_buffer(bytes(inp))
         b_dst = pb.add_buffer(b"\xEE" * len(inp))
         cs_binds = [
-            pack_bind(M2A_PACK_BIND_IBO_RO, 0, 0, b_src, 4, 0),
-            pack_bind(M2A_PACK_BIND_IBO_RW, 0, 1, b_dst, 4, 1),
+            pack_bind(M2A_PACK_BIND_IBO_RO, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_IBO_BASE + 0, b_src, 4, 0),
+            pack_bind(M2A_PACK_BIND_IBO_RW, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_IBO_BASE + 1, b_dst, 4, 1),
         ]
         for c in fc10_indices:
             if emit_compute_fc10:
@@ -1674,7 +1684,8 @@ def build_part2_pack(
                 slot = int(ar["index"])
                 b_id = buf_lut if int(ar.get("size", 0)) == 131072 else def_buf
                 if kind == "constant_buffer":
-                    b = pack_bind(M2A_PACK_BIND_UBO, 0, slot, b_id)
+                    b = pack_bind(M2A_PACK_BIND_UBO, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_UBO_BASE + slot, b_id)
+                    mb_b = pack_bind(M2A_PACK_BIND_UBO, 0, slot, b_id)
                 elif kind == "device_buffer":
                     ir_w = bool(ar.get("ir_write"))
                     is_out = (ar.get("name") == "destination") or (ir_w and not marked_out)
@@ -1682,23 +1693,27 @@ def build_part2_pack(
                     if is_out_flag:
                         marked_out = True
                     eb = int(ar.get("elem_bytes", 4))
-                    b = pack_bind(M2A_PACK_BIND_IBO_RW if ir_w else M2A_PACK_BIND_IBO_RO, 0, slot, b_id, eb, is_out_flag)
+                    b = pack_bind(M2A_PACK_BIND_IBO_RW if ir_w else M2A_PACK_BIND_IBO_RO, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_IBO_BASE + slot, b_id, eb, is_out_flag)
+                    mb_b = pack_bind(M2A_PACK_BIND_IBO_RW if ir_w else M2A_PACK_BIND_IBO_RO, 0, slot, b_id, eb, is_out_flag)
                 elif kind == "texture":
-                    b = pack_bind(M2A_PACK_BIND_TEX_2D, 1, slot, tex_grad)
+                    b = pack_bind(M2A_PACK_BIND_TEX_2D, M2A_BINDLESS_SET_STAGE_TEX, slot, tex_grad)
+                    mb_b = b
                 elif kind == "image":
                     is_out_flag = 1 if not marked_out else 0
                     if is_out_flag:
                         marked_out = True
-                    b = pack_bind(M2A_PACK_BIND_IMAGE_RW, 0, slot, U32_MAX if is_decimate else tex_grad, 0, is_out_flag)
+                    b = pack_bind(M2A_PACK_BIND_IMAGE_RW, M2A_BINDLESS_SET_STAGE_BUF, M2A_STAGE_BUF_IMG_BASE + slot, U32_MAX if is_decimate else tex_grad, 0, is_out_flag)
+                    mb_b = pack_bind(M2A_PACK_BIND_IMAGE_RW, 0, slot, U32_MAX if is_decimate else tex_grad, 0, is_out_flag)
                 elif kind == "sampler":
                     smp = _air_sampler_to_pack(ar["sampler"]) if ar.get("inline_sampler") else pack_sampler(1, 1, 1, 1, 0, 0.0)
-                    b = pack_bind(M2A_PACK_BIND_SAMPLER, 2, slot, 0, sampler=smp)
+                    b = pack_bind(M2A_PACK_BIND_SAMPLER, M2A_BINDLESS_SET_STAGE_SAMP, slot, 0, sampler=smp)
+                    mb_b = b
                 else:
                     continue
                 if len(cs_binds) < M2A_PACK_MAX_CS_BINDS:
                     cs_binds.append(b)
                 if not (kind == "sampler" and ar.get("inline_sampler")) and len(mc_binds) < M2A_PACK_MAX_FS_BINDS:
-                    mc_binds.append(b)
+                    mc_binds.append(mb_b)
 
             pb.add_case(
                 pack_compute_case(
@@ -1729,21 +1744,25 @@ def build_part2_pack(
                 slot = int(ar["index"])
                 b_id = buf_lut if int(ar.get("size", 0)) == 131072 else def_buf
                 if kind == "constant_buffer":
-                    b = pack_bind(M2A_PACK_BIND_UBO, 0, slot, b_id)
+                    b = pack_bind(M2A_PACK_BIND_UBO, M2A_BINDLESS_SET_STAGE_BUF_FS, M2A_STAGE_BUF_UBO_BASE + slot, b_id)
+                    mb_b = pack_bind(M2A_PACK_BIND_UBO, 0, slot, b_id)
                 elif kind == "device_buffer":
                     eb = int(ar.get("elem_bytes", 4))
-                    b = pack_bind(M2A_PACK_BIND_IBO_RO, 0, slot, b_id, eb)
+                    b = pack_bind(M2A_PACK_BIND_IBO_RO, M2A_BINDLESS_SET_STAGE_BUF_FS, M2A_STAGE_BUF_IBO_BASE + slot, b_id, eb)
+                    mb_b = pack_bind(M2A_PACK_BIND_IBO_RO, 0, slot, b_id, eb)
                 elif kind == "texture":
-                    b = pack_bind(M2A_PACK_BIND_TEX_2D, 1, slot, tex_grad)
+                    b = pack_bind(M2A_PACK_BIND_TEX_2D, M2A_BINDLESS_SET_STAGE_TEX, M2A_STAGE_TEX_BASE_FS + slot, tex_grad)
+                    mb_b = pack_bind(M2A_PACK_BIND_TEX_2D, 0, slot, tex_grad)
                 elif kind == "sampler":
                     smp = _air_sampler_to_pack(ar["sampler"]) if ar.get("inline_sampler") else pack_sampler(1, 1, 1, 1, 0, 0.0)
-                    b = pack_bind(M2A_PACK_BIND_SAMPLER, 2, slot, 0, sampler=smp)
+                    b = pack_bind(M2A_PACK_BIND_SAMPLER, M2A_BINDLESS_SET_STAGE_SAMP, M2A_STAGE_SAMP_BASE_FS + slot, 0, sampler=smp)
+                    mb_b = pack_bind(M2A_PACK_BIND_SAMPLER, 0, slot, 0, sampler=smp)
                 else:
                     continue
                 if len(fs_binds) < M2A_PACK_MAX_FS_BINDS:
                     fs_binds.append(b)
                 if not (kind == "sampler" and ar.get("inline_sampler")) and len(mc_binds) < M2A_PACK_MAX_FS_BINDS:
-                    mc_binds.append(b)
+                    mc_binds.append(mb_b)
 
             vs_idx = pc["vs_idx"]
             clr = (0.1, 0.15, 0.2, 1.0)

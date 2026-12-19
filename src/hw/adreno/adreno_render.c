@@ -1,4 +1,4 @@
-#include "hw/a7xx/a7xx_render.h"
+#include "hw/adreno/adreno_render.h"
 #include "m2a/m2a_compiler.h"
 
 #include <math.h>
@@ -78,6 +78,7 @@ static void make_separate_stencil_layout(const struct a7xx_tex_layout *ds_layout
     out_s->pitchalign = 7u; /* tiled cpp==1 uses pitchalign_shift=1 => 128B */
     out_s->tile_all = true;
     out_s->ubwc_enabled = false;
+    out_s->gen = ds_layout->gen;
     out_s->pitch0 = ds_layout->stencil_pitch;
     out_s->layer_size = ds_layout->stencil_array_pitch;
     out_s->total_size = ds_layout->stencil_array_pitch *
@@ -372,6 +373,9 @@ static m2a_status_t rp_compute_gmem_config(const struct m2a_render_pass *pass,
                                            bool want_bin,
                                            bool *out_use_gmem,
                                            struct a7xx_gmem_config *out_cfg) {
+    *out_use_gmem = false;
+    out_cfg->possible = false;
+    out_cfg->nbins = 0u;
     struct a7xx_gmem_attach_req reqs[M2A_A750_MAX_GMEM_ATTACH];
     uint32_t req_to_slot[M2A_A750_MAX_GMEM_ATTACH];
     uint32_t attach_count = 0u;
@@ -404,10 +408,15 @@ static m2a_status_t rp_compute_gmem_config(const struct m2a_render_pass *pass,
         attach_count++;
     }
 
+    const struct adreno_gen_ops *gen = adreno_gen_ops_for_chip(chip);
+    /* Gen8: auto binning may accelerate naturally split passes, but should
+     * not subdivide a pass that fits in one tile. Keep explicit overrides. */
+    bool force_split = want_bin && (pass->force_hw_binning ||
+                                    gen->caps.force_split_auto_binning);
     struct a7xx_gmem_config raw_cfg;
     m2a_status_t rc = a7xx_gmem_partition(chip, pass->width, pass->height, 1u,
                                           attach_count, reqs,
-                                          want_bin, &raw_cfg);
+                                          force_split, &raw_cfg);
     if (rc != M2A_OK) {
         return hard_gmem ? rc : M2A_OK;
     }
@@ -423,7 +432,7 @@ static m2a_status_t rp_compute_gmem_config(const struct m2a_render_pass *pass,
         out_cfg->attach_gmem_sizes[slot] = raw_cfg.attach_gmem_sizes[k];
     }
 
-    if (want_bin && out_cfg->hw_binning_possible) {
+    if (want_bin && out_cfg->nbins > 1u && out_cfg->hw_binning_possible) {
         out_cfg->hw_binning = true;
     }
     *out_use_gmem = true;
@@ -509,29 +518,11 @@ static void emit_window_offset(struct m2a_cs *cs, uint32_t x1, uint32_t y1) {
 
 static void emit_bin_control(struct m2a_cs *cs, uint32_t bin_w, uint32_t bin_h,
                              bool binning_pass) {
-    uint32_t bw = ((bin_w >> 5) & 0x3fu);
-    uint32_t bh = (((bin_h >> 4) & 0x7fu) << 8);
-    uint32_t rmode = binning_pass ? (1u << 18) : 0u;
-    uint32_t bin_cntl = bw | bh | rmode | (1u << 21); /* FORCE_LRZ_WRITE_DIS */
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_BIN_CONTROL, bin_cntl);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_BIN_CONTROL, bin_cntl);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_BIN_CONTROL2, bw | bh);
+    adreno_cs_gen(cs)->emit_bin_control(cs, bin_w, bin_h, binning_pass);
 }
 
 static void emit_gmem_ccu_cntl(struct m2a_cs *cs, const struct a7xx_gmem_config *cfg) {
-    uint32_t color_off = cfg->ccu_color_offset;
-    uint32_t color_off_hi = (color_off >> 21) & 0x1u;
-    uint32_t color_off_12 = (color_off >> 12) & 0x1ffu;
-    uint32_t ccu_cntl2 = (color_off_hi << 2) |
-                         (3u << 21) | /* COLOR_CACHE_SIZE = EIGHTH */
-                         (color_off_12 << 23);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_CCU_CNTL2, ccu_cntl2);
-
-    if (cfg->vpc_attr_size_per_ccu > 0u) {
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_VPC_ATTR_BUF_SIZE_GMEM, cfg->vpc_attr_size_per_ccu);
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_VPC_ATTR_BUF_BASE_GMEM, cfg->vpc_attr_base);
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_PC_ATTR_BUF_SIZE_GMEM, cfg->vpc_attr_size_per_ccu);
-    }
+    adreno_cs_gen(cs)->emit_gmem_ccu_cntl(cs, cfg);
 }
 
 static void emit_sysmem_clears(struct a7xx_render_encoder *enc,
@@ -645,17 +636,25 @@ static void emit_sysmem_clears(struct a7xx_render_encoder *enc,
         uint32_t cleared_mask = M2A_FLUSH_CCU_COLOR | M2A_INVAL_CCU_COLOR | M2A_WAIT_FOR_IDLE;
 
         a7xx_emit_event_write7(cs, M2A_VGT_CCU_CLEAN_COLOR, 0u, 0u, 0u);
-        a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_COLOR, 0u, 0u, 0u);
         if (cleared_ds) {
             a7xx_emit_event_write7(cs, M2A_VGT_CCU_CLEAN_DEPTH, 0u, 0u, 0u);
-            a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_DEPTH, 0u, 0u, 0u);
             cleared_mask |= M2A_FLUSH_CCU_DEPTH | M2A_INVAL_CCU_DEPTH;
         }
-        if (need_fb_inval || need_hazard_inval) {
+        if (adreno_cs_gen(cs)->caps.need_wfi_after_gmem_ccu_clean) {
             a7xx_emit_wait_for_idle(cs);
-            a7xx_emit_wait_mem_writes(cs);
+        }
+        a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_COLOR, 0u, 0u, 0u);
+        if (cleared_ds) {
+            a7xx_emit_event_write7(cs, M2A_VGT_CCU_INVALIDATE_DEPTH, 0u, 0u, 0u);
+        }
+        if (need_fb_inval || need_hazard_inval) {
+            if (adreno_cs_gen(cs)->caps.need_wfi_after_gmem_ccu_clean) {
+                a7xx_emit_wait_for_idle(cs);
+                a7xx_emit_wait_mem_writes(cs);
+                cleared_mask |= M2A_WAIT_MEM_WRITES;
+            }
             a7xx_emit_event_write7(cs, M2A_VGT_CACHE_INVALIDATE7, 0u, 0u, 0u);
-            cleared_mask |= M2A_INVAL_UCHE | M2A_WAIT_MEM_WRITES;
+            cleared_mask |= M2A_INVAL_UCHE;
         }
         a7xx_emit_wait_for_idle(cs);
         if (enc->flush_st) {
@@ -1262,7 +1261,14 @@ static bool emit_tile_clears_and_loads(struct m2a_cs *cs,
         a7xx_emit_event_write7(cs, M2A_VGT_CCU_END_RESOLVE_GROUP, 0u, 0u, 0u);
         if ((touched_color_mask & fbfetch_mask) != 0u) {
             a7xx_emit_event_write7(cs, M2A_VGT_CCU_RESOLVE_CLEAN, 0u, 0u, 0u);
+            if (adreno_cs_gen(cs)->caps.need_wfi_after_gmem_ccu_clean) {
+                a7xx_emit_wait_for_idle(cs);
+            }
             a7xx_emit_event_write7(cs, M2A_VGT_CACHE_INVALIDATE7, 0u, 0u, 0u);
+            if (adreno_cs_gen(cs)->caps.need_wfi_after_gmem_ccu_clean) {
+                a7xx_emit_wait_for_idle(cs);
+                emitted_wfi = true;
+            }
         }
     }
     return emitted_wfi;
@@ -1370,11 +1376,12 @@ static m2a_status_t pack_fb_fetch_descriptors(struct a7xx_render_encoder *enc,
         uint32_t desc[16];
         memset(desc, 0, sizeof(desc));
 
+        const struct adreno_gen_ops *gen = adreno_gen_ops_for_chip(chip);
         if (enc->use_gmem) {
             uint32_t cpp = (fi->cpp ? fi->cpp : 4u) * samples;
             uint32_t pitch = enc->gmem.bin_w * cpp;
-            uint64_t gmem_iova = (chip ? chip->gmem_base : 0ULL) +
-                                 (uint64_t)enc->gmem.attach_gmem_offsets[i];
+            uint64_t gmem_iova = enc->gmem.attach_gmem_offsets[i] +
+                                 (gen->caps.gmem_tile2_uses_base_iova && chip ? chip->gmem_base : 0ULL);
             uint32_t swiz0 = A7XX_TEX_SWIZ_X;
             uint32_t swiz1 = (fmt == M2A_FMT_A8_UNORM || fi->channels >= 2u)
                                  ? A7XX_TEX_SWIZ_Y : A7XX_TEX_SWIZ_ZERO;
@@ -1387,21 +1394,22 @@ static m2a_status_t pack_fb_fetch_descriptors(struct a7xx_render_encoder *enc,
             /* GMEM TILE_2 ignores swap and stores WZYX unless MUTABLEEN is set. */
             bool gmem_mutable = color_attach_is_mutable_tiled(c);
             uint32_t gmem_swap = gmem_mutable ? ((uint32_t)fi->swap & 0x3u) : 0u;
-            desc[0] = ((uint32_t)A7XX_TILE_2 & 0x3u) |
-                      (fi->is_srgb ? (1u << 2) : 0u) |
-                      ((swiz0 & 0x7u) << 4) |
-                      ((swiz1 & 0x7u) << 7) |
-                      ((swiz2 & 0x7u) << 10) |
-                      ((swiz3 & 0x7u) << 13) |
-                      ((samp_log2 & 0x3u) << 20) |
-                      (((uint32_t)fi->tex_fmt & 0xffu) << 22) |
-                      (gmem_swap << 30);
-            desc[1] = (pass->width & 0x7fffu) |
-                      ((pass->height & 0x7fffu) << 15) |
-                      (gmem_mutable ? (1u << 31) : 0u);
-            desc[2] = ((pitch & 0x3fffffu) << 7) | (((uint32_t)A7XX_TEX_TYPE_2D & 0x7u) << 29);
-            desc[4] = (uint32_t)(gmem_iova & 0xffffffffULL);
-            desc[5] = (uint32_t)((gmem_iova >> 32) & 0x1ffffULL) | (1u << 17);
+            struct adreno_tex_pack_params tp = {
+                .base_addr    = gmem_iova,
+                .width        = pass->width,
+                .height       = pass->height,
+                .depth        = 1u,
+                .pitch        = pitch,
+                .hw_fmt       = (uint32_t)fi->tex_fmt,
+                .hw_type      = (uint32_t)A7XX_TEX_TYPE_2D,
+                .tile_mode    = (uint32_t)A7XX_TILE_2,
+                .eff_swap     = gmem_swap,
+                .swiz         = { swiz0, swiz1, swiz2, swiz3 },
+                .samples_log2 = samp_log2,
+                .is_srgb      = fi->is_srgb,
+                .is_mutable   = gmem_mutable,
+            };
+            gen->pack_tex_memobj(desc, &tp);
         } else if (!c->memoryless && c->bo) {
             if (c->layout) {
                 struct a7xx_tex_view_desc tv;
@@ -1421,19 +1429,22 @@ static m2a_status_t pack_fb_fetch_descriptors(struct a7xx_render_encoder *enc,
             } else {
                 uint32_t pitch = attach_pitch(NULL, c->mip_level, c->pitch, fmt, pass->width);
                 uint64_t sys_iova = c->bo->iova + c->offset;
-                desc[0] = ((uint32_t)A7XX_TILE_LINEAR & 0x3u) |
-                          (fi->is_srgb ? (1u << 2) : 0u) |
-                          ((0u & 0x7u) << 4) |
-                          ((1u & 0x7u) << 7) |
-                          ((2u & 0x7u) << 10) |
-                          ((3u & 0x7u) << 13) |
-                          ((samp_log2 & 0x3u) << 20) |
-                          (((uint32_t)fi->tex_fmt & 0xffu) << 22) |
-                          (((uint32_t)fi->swap & 0x3u) << 30);
-                desc[1] = (pass->width & 0x7fffu) | ((pass->height & 0x7fffu) << 15);
-                desc[2] = ((pitch & 0x3fffffu) << 7) | (((uint32_t)A7XX_TEX_TYPE_2D & 0x7u) << 29);
-                desc[4] = (uint32_t)(sys_iova & 0xffffffffULL);
-                desc[5] = (uint32_t)((sys_iova >> 32) & 0x1ffffULL) | (1u << 17);
+                struct adreno_tex_pack_params tp = {
+                    .base_addr    = sys_iova,
+                    .width        = pass->width,
+                    .height       = pass->height,
+                    .depth        = 1u,
+                    .pitch        = pitch,
+                    .hw_fmt       = (uint32_t)fi->tex_fmt,
+                    .hw_type      = (uint32_t)A7XX_TEX_TYPE_2D,
+                    .tile_mode    = (uint32_t)A7XX_TILE_LINEAR,
+                    .eff_swap     = (uint32_t)fi->swap & 0x3u,
+                    .swiz         = { A7XX_TEX_SWIZ_X, A7XX_TEX_SWIZ_Y,
+                                      A7XX_TEX_SWIZ_Z, A7XX_TEX_SWIZ_W },
+                    .samples_log2 = samp_log2,
+                    .is_srgb      = fi->is_srgb,
+                };
+                gen->pack_tex_memobj(desc, &tp);
             }
         }
         memcpy(base_ptr + (size_t)i * 64u, desc, sizeof(desc));
@@ -1497,18 +1508,23 @@ static void emit_rp_static_regs(struct m2a_cs *cs,
     /* Turnip Gen7 keeps CP in BR | CONCURRENT_BIN_DISABLE everywhere (no BOTH/BV). */
     a7xx_emit_thread_control_ex(cs, M2A_CP_SET_THREAD_BR, false, true);
     a7xx_emit_skip_ib2_enable_global(cs, 0u);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_INVALIDATE_CMD,
-                       0x3fu | (1u << 6) | (1u << 7) | (0xffu << 9) | (0xffu << 17));
+    const struct adreno_gen_ops *gen = chip ? adreno_gen_ops_for_chip(chip)
+                                                  : adreno_cs_gen(cs);
+    gen->emit_rp_inval_all(cs);
     a7xx_emit_disable_draw_states(cs);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_MODE_CONTROL, 0x5u);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_TP_MODE_CNTL, 0xa2u);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_FLOAT_CNTL, 0u);
-    m2a_cs_pkt4(cs, M2A_REG_A7XX_TPL1_BICUBIC_WEIGHTS_TABLE_0, 5u);
-    m2a_cs_emit(cs, 0u);
-    m2a_cs_emit(cs, 0x3fe05ff4u);
-    m2a_cs_emit(cs, 0x3fa0ebeeu);
-    m2a_cs_emit(cs, 0x3f5193edu);
-    m2a_cs_emit(cs, 0x3f0243f0u);
+    m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_TP_MODE_CNTL, gen->caps.sp_tp_mode_cntl);
+    if (gen->caps.has_sp_float_cntl) {
+        m2a_cs_write_reg32(cs, M2A_REG_A7XX_SP_FLOAT_CNTL, 0u);
+    }
+    if (gen->caps.has_bicubic_weights_in_rp) {
+        m2a_cs_pkt4(cs, M2A_REG_A7XX_TPL1_BICUBIC_WEIGHTS_TABLE_0, 5u);
+        m2a_cs_emit(cs, 0u);
+        m2a_cs_emit(cs, 0x3fe05ff4u);
+        m2a_cs_emit(cs, 0x3fa0ebeeu);
+        m2a_cs_emit(cs, 0x3f5193edu);
+        m2a_cs_emit(cs, 0x3f0243f0u);
+    }
     if (enc && enc->dev) {
         struct m2a_bo *bc_bo = m2a_device_border_color_bo(enc->dev);
         if (bc_bo) {
@@ -1526,8 +1542,10 @@ static void emit_rp_static_regs(struct m2a_cs *cs,
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_MAX_LAYER_INDEX, 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8811, 0x10u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8818, 0u);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_88F0, 0u);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8E09, 0x4u);
+    if (gen->caps.has_rb_88f0_8e09) {
+        m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_88F0, 0u);
+        m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8E09, 0x4u);
+    }
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_HLSQ_CONTROL_5_REG, 0xfcu);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_VPC_POINT_COORD_INVERT, 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_VPC_SO_DISABLE, 0x1u);
@@ -1536,7 +1554,7 @@ static void emit_rp_static_regs(struct m2a_cs *cs,
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_PC_SO_STREAM_CNTL, 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_PC_PRIMITIVE_CNTL_0, 0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_VPC_PRIMITIVE_CNTL_0, 0u);
-    if (chip && chip->gpu_id >= 750u) {
+    if (gen->caps.has_gpu750_vpc_magic && chip && chip->gpu_id >= 750u) {
         m2a_cs_write_reg32(cs, 0x930au, 0u);
         m2a_cs_write_reg32(cs, 0x960au, 1u);
     }
@@ -1578,7 +1596,7 @@ static void emit_gmem_vsc_and_binning(struct m2a_cs *cs,
     a7xx_emit_set_mode(cs, 1u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_VFD_MODE_CNTL, 1u); /* BINNING_PASS */
 
-    uint32_t vsc_bin_sz = ((cfg->bin_w >> 5) & 0x3fu) | (((cfg->bin_h >> 4) & 0x7fu) << 8);
+    uint32_t vsc_bin_sz = adreno_cs_gen(cs)->encode_vsc_bin_size(cfg->bin_w, cfg->bin_h);
     uint32_t vsc_bin_cnt = ((cfg->nbins_x & 0x3ffu) << 1) | ((cfg->nbins_y & 0x3ffu) << 11);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_VSC_BIN_SIZE, vsc_bin_sz);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_VSC_BIN_COUNT, vsc_bin_cnt);
@@ -1827,11 +1845,12 @@ static void emit_gmem_render_tiles(struct a7xx_render_encoder *enc,
     }
     uint64_t g24_iova = 0ULL;
     uint64_t g8_iova = 0ULL;
-    if (enc->cb && pass->width == 1800u && pass->height == 2880u) {
-        if (cfg->nbins == 24u) {
+    if (enc->cb && ((pass->width == 1800u && pass->height == 2880u) ||
+                    (pass->width == 1272u && pass->height == 2800u))) {
+        if (cfg->nbins >= 24u) {
             g24_iova = m2a_cmdbuf_prof_g24_begin(enc->cb, enc->gmem_draw_count,
                                                  count_scissor_covered_tiles(enc));
-        } else if (cfg->nbins == 8u) {
+        } else if (cfg->nbins <= 16u) {
             g8_iova = m2a_cmdbuf_prof_g8_begin(enc->cb, enc->gmem_draw_count,
                                                count_scissor_covered_tiles(enc));
         }
@@ -1850,7 +1869,9 @@ static void emit_gmem_render_tiles(struct a7xx_render_encoder *enc,
 
     /* A750 GMEM tile render begin registers (RB_UNKNOWN_8812 = 0x0). */
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8812, 0x0u);
-    m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8E06, 0x0u);
+    if (adreno_cs_gen(cs)->caps.has_rb_8e06) {
+        m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8E06, 0x0u);
+    }
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_UNKNOWN_8007, 0x0u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_UNKNOWN_8110, 0x2u);
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_BLIT_CLEAR_MODE, 1u); /* CLEAR_MODE_GMEM */
@@ -2280,41 +2301,44 @@ m2a_status_t a7xx_sysmem_clear3d_create(struct m2a_device *dev,
         return rc;
     }
 
-    struct m2a_cs pre_cs = { c3->pre_mrt_blob, c3->pre_mrt_blob,
-                             c3->pre_mrt_blob + (sizeof(c3->pre_mrt_blob) / sizeof(c3->pre_mrt_blob[0])), NULL };
+    const struct m2a_chip_info *c3_chip = dev ? m2a_device_chip_info(dev) : NULL;
+
+    struct m2a_cs pre_cs;
+    (void)m2a_cs_init_external(&pre_cs, c3->pre_mrt_blob,
+                               (uint32_t)(sizeof(c3->pre_mrt_blob) / sizeof(c3->pre_mrt_blob[0])));
+    adreno_cs_bind_chip(&pre_cs, c3_chip);
     a7xx_emit_disable_draw_states(&pre_cs);
     if (c3->pipe.prog_dwords > 0u) {
-        if (!m2a_cs_reserve(&pre_cs, c3->pipe.prog_dwords)) {
+        if (a7xx_cs_emit_blob(&pre_cs, c3->pipe.prog_blob, c3->pipe.prog_dwords) != M2A_OK) {
             a7xx_sysmem_clear3d_destroy(c3);
             return M2A_ERR_NO_MEM;
         }
-        memcpy(pre_cs.cur, c3->pipe.prog_blob, (size_t)c3->pipe.prog_dwords * sizeof(uint32_t));
-        pre_cs.cur += c3->pipe.prog_dwords;
     }
     c3->pre_mrt_dwords = m2a_cs_dwords(&pre_cs);
 
-    struct m2a_cs post_cs = { c3->post_mrt_blob, c3->post_mrt_blob,
-                              c3->post_mrt_blob + (sizeof(c3->post_mrt_blob) / sizeof(c3->post_mrt_blob[0])), NULL };
-    uint32_t post_need = c3->rast.pm4_dwords + c3->blend.pm4_dwords +
-                         c3->ds.pm4_dwords + 4u + c3->vi.pm4_dwords;
-    if (!m2a_cs_reserve(&post_cs, post_need)) {
+    struct m2a_cs post_cs;
+    (void)m2a_cs_init_external(&post_cs, c3->post_mrt_blob,
+                               (uint32_t)(sizeof(c3->post_mrt_blob) / sizeof(c3->post_mrt_blob[0])));
+    adreno_cs_bind_chip(&post_cs, c3_chip);
+    if (a7xx_cs_emit_blob(&post_cs, c3->rast.pm4_blob, c3->rast.pm4_dwords) != M2A_OK ||
+        a7xx_cs_emit_blob(&post_cs, c3->blend.pm4_blob, c3->blend.pm4_dwords) != M2A_OK ||
+        a7xx_cs_emit_blob(&post_cs, c3->ds.pm4_blob, c3->ds.pm4_dwords) != M2A_OK ||
+        !m2a_cs_reserve(&post_cs, 4u)) {
         a7xx_sysmem_clear3d_destroy(c3);
         return M2A_ERR_NO_MEM;
     }
-    memcpy(post_cs.cur, c3->rast.pm4_blob, (size_t)c3->rast.pm4_dwords * sizeof(uint32_t));
-    post_cs.cur += c3->rast.pm4_dwords;
-    memcpy(post_cs.cur, c3->blend.pm4_blob, (size_t)c3->blend.pm4_dwords * sizeof(uint32_t));
-    post_cs.cur += c3->blend.pm4_dwords;
-    memcpy(post_cs.cur, c3->ds.pm4_blob, (size_t)c3->ds.pm4_dwords * sizeof(uint32_t));
-    post_cs.cur += c3->ds.pm4_dwords;
     m2a_cs_write_reg32(&post_cs, M2A_REG_A7XX_RB_DEPTH_PLANE_CNTL, 0u);
     m2a_cs_write_reg32(&post_cs, M2A_REG_A7XX_GRAS_SU_DEPTH_PLANE_CNTL, 0u);
-    memcpy(post_cs.cur, c3->vi.pm4_blob, (size_t)c3->vi.pm4_dwords * sizeof(uint32_t));
-    post_cs.cur += c3->vi.pm4_dwords;
+    if (a7xx_cs_emit_blob(&post_cs, c3->vi.pm4_blob, c3->vi.pm4_dwords) != M2A_OK) {
+        a7xx_sysmem_clear3d_destroy(c3);
+        return M2A_ERR_NO_MEM;
+    }
     c3->post_mrt_dwords = m2a_cs_dwords(&post_cs);
 
-    struct m2a_cs tail_cs = { c3->tail_blob, c3->tail_blob,
-                              c3->tail_blob + (sizeof(c3->tail_blob) / sizeof(c3->tail_blob[0])), NULL };
+    struct m2a_cs tail_cs;
+    (void)m2a_cs_init_external(&tail_cs, c3->tail_blob,
+                               (uint32_t)(sizeof(c3->tail_blob) / sizeof(c3->tail_blob[0])));
+    adreno_cs_bind_chip(&tail_cs, c3_chip);
     if (!m2a_cs_reserve(&tail_cs, 16u)) {
         a7xx_sysmem_clear3d_destroy(c3);
         return M2A_ERR_NO_MEM;
@@ -2400,9 +2424,7 @@ static void emit_clear3d_viewport_scissor(struct m2a_cs *cs, uint32_t w, uint32_
     m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_CL_GUARDBAND_CLIP_ADJ,
                        (gb_w & 0x1ffu) | ((gb_h & 0x1ffu) << 10));
 
-    m2a_cs_pkt4(cs, M2A_REG_A7XX_RB_Z_CLAMP_MIN, 2u);
-    m2a_cs_emit(cs, 0u);
-    m2a_cs_emit(cs, 0x3f800000u);
+    adreno_cs_gen(cs)->emit_rb_z_clamp(cs, 0u, 0x3f800000u);
 
     m2a_cs_pkt4(cs, M2A_REG_A7XX_GRAS_SC_SCREEN_SCISSOR(0), 2u);
     m2a_cs_emit(cs, 0u);
@@ -2548,10 +2570,7 @@ static void emit_sysmem_begin_regs(struct a7xx_render_encoder *enc,
                              enc->flush_st->rp_static_emitted);
     if (!prev_sysmem_regs) {
         emit_window_offset(cs, 0u, 0u);
-        /* force_lrz_write_dis = (1 << 21), render_mode = RENDERING_PASS (0). */
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_BIN_CONTROL, (1u << 21));
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_BIN_CONTROL, (1u << 21));
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_BIN_CONTROL2, 0u);
+        emit_bin_control(cs, 0u, 0u, false);
 
         if (!enc->flush_st || !enc->flush_st->rp_static_emitted) {
             emit_rp_static_regs(cs, enc, chip);
@@ -2560,9 +2579,11 @@ static void emit_sysmem_begin_regs(struct a7xx_render_encoder *enc,
             a7xx_emit_disable_draw_states(cs);
         }
 
-        /* A750 Direct Sysmem setup registers (RB_UNKNOWN_8812 = all buffers in sysmem). */
+        /* Direct Sysmem setup registers: RB_BUFFER_CNTL (0x8812) = all buffers in sysmem (A7xx & A8xx). */
         m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8812, 0x3ffu);
-        m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8E06, 0x02082000u);
+        if (adreno_cs_gen(cs)->caps.has_rb_8e06) {
+            m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_UNKNOWN_8E06, 0x02082000u);
+        }
         m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_UNKNOWN_8007, 0u);
         m2a_cs_write_reg32(cs, M2A_REG_A7XX_GRAS_UNKNOWN_8110, 0x2u);
         m2a_cs_write_reg32(cs, M2A_REG_A7XX_RB_BLIT_CLEAR_MODE, 0u);
@@ -2683,8 +2704,8 @@ static void emit_sysmem_begin_regs(struct a7xx_render_encoder *enc,
         a7xx_hw_emit_flush(cs, enc->flush_st, begin_flush);
     }
     enc->deferred_read_flush_bits = 0u;
-    if (!prev_sysmem) {
-        a7xx_emit_sysmem_ccu_cntl(cs, chip);
+    if (!prev_sysmem || !prev_sysmem_regs) {
+        adreno_emit_sysmem_ccu_cntl(cs, chip);
     }
     if (!prev_sysmem_regs) {
         a7xx_emit_set_visibility_override(cs, 1u);
@@ -2791,9 +2812,14 @@ static bool rp_sysmem_demote_eligible(const struct m2a_render_pass *pass,
         return false;
     }
     if (pass->uses_fb_fetch || (enc && enc->fb_desc_bo != NULL)) {
+        const struct m2a_chip_info *chip = pass->chip
+                                               ? pass->chip
+                                               : ((enc && enc->dev) ? m2a_device_chip_info(enc->dev) : NULL);
+        bool has_ov = (chip != NULL && adreno_gen_ops_for_chip(chip)->caps.has_gmem_overlap);
         if (!enc || !enc->fbfetch_demote_possible || present_colors != 1u ||
             enc->gmem_draw_count > A7XX_DEMOTE_FB_MAX_DRAWS ||
             enc->fb_fetch_draw_count > A7XX_DEMOTE_FB_MAX_FBFETCH ||
+            (has_ov && (enc->fb_raw_barriers > 0u || enc->fb_war_barriers > 0u)) ||
             (rp_is_large_fbfetch_surface(pass) &&
              (enc->fb_fetch_draw_count > A7XX_DEMOTE_FB_MAX_FBFETCH_LARGE ||
               enc->fb_raw_barriers > A7XX_DEMOTE_FB_MAX_RAW_LARGE ||
@@ -2932,6 +2958,7 @@ m2a_status_t a7xx_render_pass_begin(struct m2a_cmdbuf *cb,
 
     if (pass->cs) {
         enc->cs = pass->cs;
+        adreno_cs_bind_chip(enc->cs, chip);
     } else if (enc->cb) {
         uint64_t cs_min = use_gmem ? (likely_demote ? 8192ULL : 32768ULL) : 4096ULL;
         uint64_t cs_cap = 0ULL;
@@ -3036,11 +3063,13 @@ m2a_status_t a7xx_render_pass_begin(struct m2a_cmdbuf *cb,
             }
         }
 
-        enc->want_vsc_draws = (pass->force_hw_binning || pass->auto_hw_binning) &&
+        bool allow_auto_bin = adreno_gen_ops_for_chip(chip)->caps.has_auto_hw_binning;
+        enc->want_vsc_draws = (pass->force_hw_binning || (pass->auto_hw_binning && allow_auto_bin)) &&
                               (enc->gmem_planned ? (enc->gmem.hw_binning && enc->gmem.nbins > 1u) : true);
         enc->gmem_spec_overlap_from_start =
             (enc->use_gmem && enc->fbfetch_demote_possible &&
              enc->state_cs_bo != NULL && enc->draw_cs_bo != NULL &&
+             adreno_gen_ops_for_chip(chip)->caps.has_gmem_overlap &&
              (pass->uses_fb_fetch || enc->memless_color_mask != 0u));
         if (pass->force_hw_binning && enc->gmem.hw_binning) {
             uint64_t vsc_bytes = (uint64_t)A7XX_VSC_PRIM_STRM_PITCH * M2A_A750_NUM_VSC_PIPES +
@@ -3364,7 +3393,9 @@ static uint64_t ensure_gmem_overlap_state_iova(struct a7xx_render_encoder *enc) 
         return 0ULL;
     }
     uint32_t start_dw = m2a_cs_dwords(&enc->state_cs);
-    m2a_cs_write_reg32(&enc->state_cs, M2A_REG_A7XX_GRAS_SC_CNTL, 2u | (3u << 3));
+    m2a_cs_write_reg32(&enc->state_cs, M2A_REG_A7XX_GRAS_SC_CNTL,
+                       adreno_cs_gen(&enc->state_cs)->caps.gras_sc_cntl_overlap_base |
+                       (3u << 3));
     uint32_t end_dw = m2a_cs_dwords(&enc->state_cs);
     if (end_dw != start_dw + 2u) {
         return 0ULL;
@@ -3434,69 +3465,75 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
              enc->fb_raw_barriers >= A7XX_DEMOTE_FB_MAX_RAW_LARGE)) {
             enc->fbfetch_demote_possible = false;
             if (enc->gmem_spec_overlap_from_start && !enc->spec_fb_barrier_overflow) {
-                /* Do not wipe dirty_mrt_no_overlap_mask: non-fbfetch / cross-MRT draws did not
-                 * emit gid=10 (FLUSH_PER_OVERLAP), so later self-overlapping fbfetch still needs RAW. */
                 enc->pending_fb_read_mask = 0u;
             }
         }
     }
     bool may_demote = enc->fbfetch_demote_possible;
-    if (enc->use_gmem && !may_demote && !enc->gmem_overlap_active) {
+    bool has_gmem_overlap = adreno_cs_gen(dcs)->caps.has_gmem_overlap;
+    if (enc->use_gmem && !may_demote && !enc->gmem_overlap_active && has_gmem_overlap) {
         if (cur_fb_fetch || enc->pass->uses_fb_fetch || enc->fb_desc_bo != NULL ||
             enc->memless_color_mask != 0u) {
             enc->gmem_overlap_active = true;
         }
     }
-    bool use_gmem_overlap = (enc->use_gmem && !may_demote && enc->gmem_overlap_active);
+    bool use_gmem_overlap = (enc->use_gmem && !may_demote && enc->gmem_overlap_active && has_gmem_overlap);
     bool did_wfi = false;
+    /* Group 0 handles same-target reads. Group 10 adds hardware overlap
+     * ordering for cross-target reads and subsequent writes, GMEM only.
+     * Keep the explicit barriers until SYSMEM replay has been ruled out. */
+    bool raw = cur_fb_fetch && (enc->gmem_draw_count || enc->used_3d_clear) &&
+               (enc->dirty_mrt_no_overlap_mask & cur_read_mask);
+    bool war = !cur_fb_fetch && enc->gmem_draw_count &&
+               (enc->pending_fb_read_mask & cur_write_mask);
     bool spec_raw = false;
     bool spec_war = false;
-    if (cur_fb_fetch && (enc->gmem_draw_count > 0u || enc->used_3d_clear) &&
-        ((enc->dirty_mrt_no_overlap_mask & cur_read_mask) != 0u)) {
-        if (enc->use_gmem) {
+    bool hw_overlap = use_gmem_overlap && enc->state_cs_bo;
+    if (hw_overlap && cur_fb_fetch) {
+        enc->dirty_mrt_no_overlap_mask &= (uint8_t)~cur_read_mask;
+    }
+    if (!hw_overlap && (raw || war)) {
+        bool speculative = may_demote && enc->gmem_spec_overlap_from_start &&
+                           enc->use_gmem && dcs == &enc->draw_cs;
+        uint32_t start = m2a_cs_dwords(dcs);
+        if (war) {
+            a7xx_emit_wait_for_idle(dcs);
+        } else if (enc->use_gmem) {
             a7xx_emit_event_write7(dcs, M2A_VGT_CCU_CLEAN_COLOR, 0u, 0u, 0u);
+            if (adreno_cs_gen(dcs)->caps.need_wfi_after_gmem_ccu_clean) {
+                a7xx_emit_wait_for_idle(dcs);
+                a7xx_emit_wait_mem_writes(dcs);
+            }
             a7xx_emit_event_write7(dcs, M2A_VGT_CACHE_INVALIDATE7, 0u, 0u, 0u);
             a7xx_emit_wait_for_idle(dcs);
         } else {
             a7xx_hw_emit_flush(dcs, enc->flush_st,
                                M2A_FLUSH_CCU_COLOR | M2A_INVAL_UCHE | M2A_WAIT_FOR_IDLE);
         }
-        did_wfi = true;
-        enc->fb_raw_barriers++;
-        enc->dirty_mrt_no_overlap_mask = 0u;
-        enc->dirty_mrt_mask = 0u;
-        enc->pending_fb_read_mask = 0u;
-        if (!spec_raw) {
-            enc->tile_init_mask = 0u;
-        }
-    } else if (!did_wfi && !cur_fb_fetch && !use_gmem_overlap &&
-               enc->gmem_draw_count > 0u &&
-               ((enc->pending_fb_read_mask & cur_write_mask) != 0u)) {
-        /* WAR barrier: ensure previous fb_fetch draw finishes TPL1/UCHE reads before
-         * subsequent non-fb_fetch (NO_FLUSH) draw overwrites any color attachment it read. */
-        bool can_spec = (may_demote && enc->gmem_spec_overlap_from_start &&
-                         enc->use_gmem && dcs == &enc->draw_cs &&
-                         !enc->spec_fb_barrier_overflow &&
-                         enc->spec_fb_barrier_count < A7XX_MAX_SPEC_FB_BARRIERS);
-        uint32_t bar_off = can_spec ? m2a_cs_dwords(dcs) : 0u;
-        a7xx_emit_wait_for_idle(dcs);
-        if (can_spec) {
-            uint32_t bar_len = m2a_cs_dwords(dcs) - bar_off;
-            if (bar_len >= 1u && bar_len <= 0xffffu) {
-                enc->spec_fb_barriers[enc->spec_fb_barrier_count].dw_off = bar_off;
-                enc->spec_fb_barriers[enc->spec_fb_barrier_count].dw_len = (uint16_t)bar_len;
-                enc->spec_fb_barriers[enc->spec_fb_barrier_count].is_war = 1u;
-                enc->spec_fb_barrier_count++;
-                spec_war = true;
+        if (speculative) {
+            uint32_t len = m2a_cs_dwords(dcs) - start;
+            if (!enc->spec_fb_barrier_overflow && len && len <= UINT16_MAX &&
+                enc->spec_fb_barrier_count < A7XX_MAX_SPEC_FB_BARRIERS) {
+                uint32_t idx = enc->spec_fb_barrier_count++;
+                enc->spec_fb_barriers[idx].dw_off = start;
+                enc->spec_fb_barriers[idx].dw_len = (uint16_t)len;
+                enc->spec_fb_barriers[idx].is_war = war;
+                spec_raw = raw;
+                spec_war = war;
             } else {
                 enc->spec_fb_barrier_overflow = true;
             }
-        } else if (may_demote && enc->gmem_spec_overlap_from_start) {
-            enc->spec_fb_barrier_overflow = true;
         }
         did_wfi = true;
-        enc->fb_war_barriers++;
         enc->pending_fb_read_mask = 0u;
+        if (raw) {
+            enc->fb_raw_barriers++;
+            enc->dirty_mrt_no_overlap_mask = 0u;
+            enc->dirty_mrt_mask = 0u;
+            if (!spec_raw) enc->tile_init_mask = 0u;
+        } else {
+            enc->fb_war_barriers++;
+        }
     }
     if (did_wfi && !spec_raw && !spec_war) {
         enc->gmem_pending_fb_read_mask = 0u;
@@ -3533,55 +3570,82 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
             if ((orig_dirty & flag) == 0u) {
                 continue;
             }
-            if (flag == A7XX_DIRTY_PIPELINE && enc->gfx.pipeline &&
-                enc->gfx.pipeline->state_iova != 0ULL && enc->gfx.pipeline->prog_dwords > 0u) {
-                slots[slot_cnt].gid = 0u;
-                slots[slot_cnt].dwords = enc->gfx.pipeline->prog_dwords;
-                slots[slot_cnt].enable_mask = M2A_A7XX_DS_ALL;
-                slots[slot_cnt].iova = enc->gfx.pipeline->state_iova;
-                slot_cnt++;
-                enc->gfx.cso_flushes++;
-                continue;
+            /* Pre-baked CSO state_bo is already translated at allocation time for the active gen. */
+            bool allow_raw_cso = true;
+            if (allow_raw_cso && flag == A7XX_DIRTY_PIPELINE && enc->gfx.pipeline &&
+                enc->gfx.pipeline->state_iova != 0ULL) {
+                uint32_t sd = enc->gfx.pipeline->state_dwords
+                                  ? enc->gfx.pipeline->state_dwords
+                                  : enc->gfx.pipeline->prog_dwords;
+                if (sd > 0u) {
+                    slots[slot_cnt].gid = 0u;
+                    slots[slot_cnt].dwords = sd;
+                    slots[slot_cnt].enable_mask = M2A_A7XX_DS_ALL;
+                    slots[slot_cnt].iova = enc->gfx.pipeline->state_iova;
+                    slot_cnt++;
+                    enc->gfx.cso_flushes++;
+                    continue;
+                }
             }
-            if (flag == A7XX_DIRTY_RAST && enc->gfx.rast &&
-                enc->gfx.rast->state_iova != 0ULL && enc->gfx.rast->pm4_dwords > 0u) {
-                slots[slot_cnt].gid = 1u;
-                slots[slot_cnt].dwords = enc->gfx.rast->pm4_dwords;
-                slots[slot_cnt].enable_mask = M2A_A7XX_DS_ALL;
-                slots[slot_cnt].iova = enc->gfx.rast->state_iova;
-                slot_cnt++;
-                enc->gfx.cso_flushes++;
-                continue;
+            if (allow_raw_cso && flag == A7XX_DIRTY_RAST && enc->gfx.rast &&
+                enc->gfx.rast->state_iova != 0ULL) {
+                uint32_t sd = enc->gfx.rast->state_dwords
+                                  ? enc->gfx.rast->state_dwords
+                                  : enc->gfx.rast->pm4_dwords;
+                if (sd > 0u) {
+                    slots[slot_cnt].gid = 1u;
+                    slots[slot_cnt].dwords = sd;
+                    slots[slot_cnt].enable_mask = M2A_A7XX_DS_ALL;
+                    slots[slot_cnt].iova = enc->gfx.rast->state_iova;
+                    slot_cnt++;
+                    enc->gfx.cso_flushes++;
+                    continue;
+                }
             }
-            if (flag == A7XX_DIRTY_BLEND && enc->gfx.blend &&
-                enc->gfx.blend->state_iova != 0ULL && enc->gfx.blend->pm4_dwords > 0u) {
-                slots[slot_cnt].gid = 2u;
-                slots[slot_cnt].dwords = enc->gfx.blend->pm4_dwords;
-                slots[slot_cnt].enable_mask = M2A_A7XX_DS_GMEM | M2A_A7XX_DS_SYSMEM;
-                slots[slot_cnt].iova = enc->gfx.blend->state_iova;
-                slot_cnt++;
-                enc->gfx.cso_flushes++;
-                continue;
+            if (allow_raw_cso && flag == A7XX_DIRTY_BLEND && enc->gfx.blend &&
+                enc->gfx.blend->state_iova != 0ULL) {
+                uint32_t sd = enc->gfx.blend->state_dwords
+                                  ? enc->gfx.blend->state_dwords
+                                  : enc->gfx.blend->pm4_dwords;
+                if (sd > 0u) {
+                    slots[slot_cnt].gid = 2u;
+                    slots[slot_cnt].dwords = sd;
+                    slots[slot_cnt].enable_mask = M2A_A7XX_DS_GMEM | M2A_A7XX_DS_SYSMEM;
+                    slots[slot_cnt].iova = enc->gfx.blend->state_iova;
+                    slot_cnt++;
+                    enc->gfx.cso_flushes++;
+                    continue;
+                }
             }
-            if (flag == A7XX_DIRTY_DS && enc->gfx.ds &&
-                enc->gfx.ds->state_iova != 0ULL && enc->gfx.ds->pm4_dwords > 0u) {
-                slots[slot_cnt].gid = 3u;
-                slots[slot_cnt].dwords = enc->gfx.ds->pm4_dwords;
-                slots[slot_cnt].enable_mask = M2A_A7XX_DS_GMEM | M2A_A7XX_DS_SYSMEM;
-                slots[slot_cnt].iova = enc->gfx.ds->state_iova;
-                slot_cnt++;
-                enc->gfx.cso_flushes++;
-                continue;
+            if (allow_raw_cso && flag == A7XX_DIRTY_DS && enc->gfx.ds &&
+                enc->gfx.ds->state_iova != 0ULL) {
+                uint32_t sd = enc->gfx.ds->state_dwords
+                                  ? enc->gfx.ds->state_dwords
+                                  : enc->gfx.ds->pm4_dwords;
+                if (sd > 0u) {
+                    slots[slot_cnt].gid = 3u;
+                    slots[slot_cnt].dwords = sd;
+                    slots[slot_cnt].enable_mask = M2A_A7XX_DS_GMEM | M2A_A7XX_DS_SYSMEM;
+                    slots[slot_cnt].iova = enc->gfx.ds->state_iova;
+                    slot_cnt++;
+                    enc->gfx.cso_flushes++;
+                    continue;
+                }
             }
-            if (flag == A7XX_DIRTY_VFD_ATTRS && enc->gfx.vi &&
-                enc->gfx.vi->state_iova != 0ULL && enc->gfx.vi->pm4_dwords > 0u) {
-                slots[slot_cnt].gid = 5u;
-                slots[slot_cnt].dwords = enc->gfx.vi->pm4_dwords;
-                slots[slot_cnt].enable_mask = M2A_A7XX_DS_ALL;
-                slots[slot_cnt].iova = enc->gfx.vi->state_iova;
-                slot_cnt++;
-                enc->gfx.cso_flushes++;
-                continue;
+            if (allow_raw_cso && flag == A7XX_DIRTY_VFD_ATTRS && enc->gfx.vi &&
+                enc->gfx.vi->state_iova != 0ULL) {
+                uint32_t sd = enc->gfx.vi->state_dwords
+                                  ? enc->gfx.vi->state_dwords
+                                  : enc->gfx.vi->pm4_dwords;
+                if (sd > 0u) {
+                    slots[slot_cnt].gid = 5u;
+                    slots[slot_cnt].dwords = sd;
+                    slots[slot_cnt].enable_mask = M2A_A7XX_DS_ALL;
+                    slots[slot_cnt].iova = enc->gfx.vi->state_iova;
+                    slot_cnt++;
+                    enc->gfx.cso_flushes++;
+                    continue;
+                }
             }
             if (emit_state_group_flag(enc, flag,
                                       pre_z_groups[i].gid, pre_z_groups[i].reserve_dw,
@@ -3681,7 +3745,10 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
         if (need_gmem_overlap) {
             if ((orig_dirty & A7XX_DIRTY_PIPELINE) != 0u || !enc->gmem_gid10_enabled) {
                 uint64_t ov_iova = ensure_gmem_overlap_state_iova(enc);
-                if (ov_iova != 0ULL) {
+                if (!ov_iova) {
+                    enc->encode_failed = true;
+                    return;
+                } else {
                     slots[slot_cnt].gid = 10u;
                     slots[slot_cnt].dwords = 2u;
                     slots[slot_cnt].enable_mask = M2A_A7XX_DS_GMEM;
@@ -3730,7 +3797,8 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
         if (!enc->use_gmem || !cur_fb_fetch || may_demote) {
             enc->dirty_mrt_mask |= cur_write_mask;
         }
-        if (!cur_self_overlap_fb && (!enc->gmem_gid10_enabled || may_demote)) {
+        bool hw_self_overlap = has_gmem_overlap;
+        if ((!cur_self_overlap_fb || !hw_self_overlap) && (!enc->gmem_gid10_enabled || may_demote)) {
             enc->dirty_mrt_no_overlap_mask |= cur_write_mask;
         }
         enc->pending_fb_read_mask |= cur_read_mask;
@@ -3777,7 +3845,8 @@ static void emit_draw_common(struct a7xx_render_encoder *enc, struct m2a_cs *dcs
     if (!enc->use_gmem || !cur_fb_fetch || may_demote) {
         enc->dirty_mrt_mask |= cur_write_mask;
     }
-    if (!cur_self_overlap_fb) {
+    bool hw_self_overlap_fb = adreno_cs_gen(dcs)->caps.has_gmem_overlap;
+    if (!cur_self_overlap_fb || !hw_self_overlap_fb) {
         enc->dirty_mrt_no_overlap_mask |= cur_write_mask;
     }
     enc->pending_fb_read_mask |= cur_read_mask;
@@ -3796,12 +3865,12 @@ void a7xx_render_draw(struct a7xx_render_encoder *enc, uint32_t vertex_count,
     struct m2a_cs *dcs = active_draw_cs(enc);
     uint32_t draw_idx = enc->gmem_draw_count;
     bool bc = (enc->pass && enc->pass->emit_draw_breadcrumbs);
-    if (!m2a_cs_reserve(dcs, (bc ? 14u : 10u) + 96u)) {
+    if (!m2a_cs_reserve(dcs, (bc ? 14u : 10u) + 96u + 40u)) {
         enc->encode_failed = true;
         return;
     }
     emit_draw_common(enc, dcs, first_vertex, first_instance);
-    if (enc->encode_failed || !m2a_cs_reserve(dcs, bc ? 14u : 10u)) {
+    if (enc->encode_failed || !m2a_cs_reserve(dcs, (bc ? 14u : 10u) + 40u)) {
         enc->encode_failed = true;
         return;
     }
@@ -3843,12 +3912,12 @@ void a7xx_render_draw_indexed(struct a7xx_render_encoder *enc,
     struct m2a_cs *dcs = active_draw_cs(enc);
     uint32_t draw_idx = enc->gmem_draw_count;
     bool bc = (enc->pass && enc->pass->emit_draw_breadcrumbs);
-    if (!m2a_cs_reserve(dcs, (bc ? 20u : 16u) + 96u)) {
+    if (!m2a_cs_reserve(dcs, (bc ? 20u : 16u) + 96u + 40u)) {
         enc->encode_failed = true;
         return;
     }
     emit_draw_common(enc, dcs, (uint32_t)vertex_offset, first_instance);
-    if (enc->encode_failed || !m2a_cs_reserve(dcs, bc ? 20u : 16u)) {
+    if (enc->encode_failed || !m2a_cs_reserve(dcs, (bc ? 20u : 16u) + 40u)) {
         enc->encode_failed = true;
         return;
     }
@@ -4318,9 +4387,6 @@ m2a_status_t a7xx_render_pass_end_with_stats(struct a7xx_render_encoder *enc,
         enc->draw_cs_bo != NULL && enc->draw_cs.start != NULL) {
         uint32_t total_dw = m2a_cs_dwords(&enc->draw_cs);
         for (uint32_t i = 0u; i < enc->spec_fb_barrier_count; i++) {
-            if (!enc->spec_fb_barriers[i].is_war) {
-                continue;
-            }
             uint32_t off = enc->spec_fb_barriers[i].dw_off;
             uint32_t len = enc->spec_fb_barriers[i].dw_len;
             if (len >= 1u && off + len <= total_dw) {
@@ -4366,15 +4432,17 @@ m2a_status_t a7xx_render_pass_end_with_stats(struct a7xx_render_encoder *enc,
         bool has_load = rp_has_preserved_load(pass);
         bool scissor_cull = can_skip && enc->has_draw_scissor && !enc->scissor_union_full;
         uint32_t cov_tiles = scissor_cull ? count_scissor_covered_tiles(enc) : enc->gmem.nbins;
+        bool allow_auto_bin = adreno_gen_ops_for_chip(chip)->caps.has_auto_hw_binning;
         bool activate_vsc = (enc->vsc_bo == NULL) && enc->want_vsc_draws &&
                             enc->gmem.hw_binning && enc->gmem.hw_binning_possible &&
                             enc->gmem.nbins > 1u && enc->gmem_draw_count > 0u &&
                             (pass->force_hw_binning ||
-                             ((!scissor_cull || cov_tiles > 1u) &&
+                             (allow_auto_bin && (!scissor_cull || cov_tiles > 1u) &&
                               ((can_skip && has_load && enc->gmem.nbins >= 4u) ||
                                (can_skip && enc->gmem.nbins >= 16u && enc->gmem_draw_count >= 1u) ||
                                (can_skip && enc->gmem.nbins >= 8u && enc->gmem_draw_count >= 2u) ||
-                               (enc->gmem.nbins >= 8u && enc->gmem_draw_count >= 3u))));
+                               (enc->gmem.nbins >= 8u && enc->gmem_draw_count >= 3u) ||
+                               (enc->gmem.nbins >= 2u && enc->gmem_draw_count >= 12u))));
         if (activate_vsc) {
             uint64_t vsc_bytes = (uint64_t)A7XX_VSC_PRIM_STRM_PITCH * M2A_A750_NUM_VSC_PIPES +
                                  (uint64_t)A7XX_VSC_DRAW_STRM_PITCH * M2A_A750_NUM_VSC_PIPES +
@@ -4655,6 +4723,9 @@ void a7xx_prof_emit_cb_start(struct m2a_cmdbuf *cb) {
     uint32_t end_dw[4] = { 0u, 0u, 0u, 0u };
     struct m2a_cs ecs;
     if (m2a_cs_init_external(&ecs, end_dw, 4u) == M2A_OK) {
+        struct m2a_device *dev = m2a_cmdbuf_device(cb);
+        const struct m2a_chip_info *chip = dev ? m2a_device_chip_info(dev) : NULL;
+        adreno_cs_bind_chip(&ecs, chip);
         a7xx_emit_prof_timestamp_no_wfi(&ecs, start_iova + 8ULL);
         if (m2a_cs_dwords(&ecs) == 4u) {
             m2a_cmdbuf_prof_set_end_dwords(cb, end_dw);
